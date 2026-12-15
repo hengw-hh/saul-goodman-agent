@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { init, makeOpenClawConfig, parseArgs } from './init-saul.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Control UI', () => {
+  const cfg = makeOpenClawConfig('saul-chat');
+  assert.equal(cfg.agents.defaults.model.primary, 'nine_router/saul-chat');
+  assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
+  assert.equal(cfg.tools.profile, 'minimal');
+  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember']);
+  assert.deepEqual(cfg.plugins.allow, ['saul']);
+  assert.deepEqual(cfg.gateway.controlUi.allowedOrigins, [
+    'http://127.0.0.1:18799',
+    'http://localhost:18799',
+  ]);
+  assert.throws(() => parseArgs(['--model', 'bad model']), /invalid_9router_model_id/);
+});
+
+test('init seeds Saul workspace, generates distinct secrets, and refuses to overwrite', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'saul-init-'));
+  try {
+    await cp(join(REPO_ROOT, 'workspace-seed'), join(root, 'workspace-seed'), { recursive: true });
+    let count = 0;
+    const result = await init('saul-chat', { root, randomFn: () => `secret-${++count}` });
+
+    const env = await readFile(result.env, 'utf8');
+    assert.match(env, /NINE_ROUTER_PORT=20138/);
+    assert.match(env, /OPENCLAW_PORT=18799/);
+    assert.match(env, /NINE_ROUTER_INITIAL_PASSWORD=secret-1/);
+    assert.match(env, /OPENCLAW_GATEWAY_TOKEN=secret-5/);
+    assert.match(env, /SAUL_9ROUTER_API_KEY=\n/);
+
+    const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');
+    assert.match(soul, /Saul Goodman/);
+    const identity = await readFile(join(result.workspace, 'IDENTITY.md'), 'utf8');
+    assert.match(identity, /Jimmy McGill/);
+
+    await assert.rejects(() => init('other-model', { root }), /existing_saul_file_refusing_overwrite/);
+    assert.equal(await readFile(result.env, 'utf8'), env);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

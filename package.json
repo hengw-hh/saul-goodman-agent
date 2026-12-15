@@ -1,0 +1,14 @@
+{
+  "name": "saul-goodman-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted Saul Goodman (Jimmy McGill) OpenClaw + 9Router Lab Agent with scoped client memory and prompt-injection guards.",
+  "packageManager": "pnpm@11.19.0",
+  "scripts": {
+    "build": "pnpm --filter @saul/plugin build",
+    "typecheck": "pnpm --filter @saul/plugin typecheck",
+    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs",
+    "init": "node scripts/init-saul.mjs",
+    "check:secrets": "node scripts/check-secrets.mjs"
+  }
+}

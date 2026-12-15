@@ -1,0 +1,28 @@
+{
+  "id": "saul",
+  "name": "Saul Goodman client memory",
+  "description": "Scoped client memory persistence (saul_remember) with owner/group isolation, secret/PII filtering, and anti-prompt-injection turn taint guards.",
+  "version": "0.1.0",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "timezoneOffsetHours": {
+        "type": "integer",
+        "minimum": -12,
+        "maximum": 14
+      }
+    },
+    "additionalProperties": false
+  },
+  "skills": [
+    "skills/saul-memory"
+  ],
+  "contracts": {
+    "tools": [
+      "saul_remember"
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local secrets, runtime state, and workspace memory (never commit)
+.env
+.env.*
+!.env.example
+infra/.env
+infra/.env.*
+!infra/.env.example
+.local/
+MEMORY.md
+USER.md
+DREAMS.md
+memory/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+// Safe-once bootstrap for Saul Goodman OpenClaw + 9Router Lab.
+// Generates private local secrets, OpenClaw config, and seeds Saul's workspace without overwriting existing files.
+import { randomBytes } from 'node:crypto';
+import { mkdir, open, readFile, stat, unlink } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const random = () => randomBytes(32).toString('hex');
+
+const SEED_FILES = [
+  ['SOUL.seed.md', 'SOUL.md'],
+  ['IDENTITY.seed.md', 'IDENTITY.md'],
+  ['AGENTS.seed.md', 'AGENTS.md'],
+  ['MEMORY.seed.md', 'MEMORY.md'],
+  ['USER.seed.md', 'USER.md'],
+];
+
+export function parseArgs(argv) {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) return { help: true };
+  if (argv.length !== 2 || argv[0] !== '--model') {
+    throw Error('usage: node scripts/init-saul.mjs --model YOUR_9ROUTER_MODEL');
+  }
+  const model = argv[1];
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$/u.test(model)) throw Error('invalid_9router_model_id');
+  return { model };
+}
+
+export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
+  return {
+    gateway: {
+      mode: 'local',
+      bind: 'lan',
+      port: 18789,
+      auth: { mode: 'token' },
+      controlUi: {
+        enabled: true,
+        allowedOrigins: [`http://127.0.0.1:${openclawPort}`, `http://localhost:${openclawPort}`],
+      },
+    },
+    agents: {
+      defaults: {
+        workspace: '/home/node/.openclaw/workspace',
+        model: { primary: `nine_router/${model}` },
+        userTimezone: 'Asia/Shanghai',
+      },
+    },
+    models: {
+      mode: 'merge',
+      providers: {
+        nine_router: {
+          baseUrl: 'http://nine-router:20128/v1',
+          apiKey: { source: 'env', provider: 'default', id: 'SAUL_9ROUTER_API_KEY' },
+          api: 'openai-completions',
+          models: [
+            {
+              id: model,
+              name: model,
+              reasoning: false,
+              input: ['text'],
+              contextWindow: 128000,
+              maxTokens: 8192,
+            },
+          ],
+        },
+      },
+    },
+    tools: {
+      profile: 'minimal',
+      alsoAllow: ['saul_remember'],
+    },
+    plugins: {
+      enabled: true,
+      allow: ['saul'],
+      entries: {
+        saul: {
+          enabled: true,
+          config: { timezoneOffsetHours: 8 },
+        },
+      },
+    },
+    tts: { auto: 'off' },
+  };
+}
+
+async function writeNew(path, text, mode = 0o600) {
+  const handle = await open(path, 'wx', mode);
+  try {
+    await handle.writeFile(text, 'utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function init(model, { root = ROOT, randomFn = random } = {}) {
+  const env = join(root, 'infra', '.env');
+  const local = join(root, '.local');
+  const workspace = join(local, 'workspace');
+  const config = join(local, 'openclaw.json');
+  const seedDir = join(root, 'workspace-seed');
+
+  const workspaceTargets = SEED_FILES.map(([, dest]) => join(workspace, dest));
+  for (const path of [env, config, ...workspaceTargets]) {
+    try {
+      await stat(path);
+      throw Error(`existing_saul_file_refusing_overwrite: ${path}`);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+
+  await mkdir(dirname(env), { recursive: true });
+  await mkdir(workspace, { recursive: true, mode: 0o700 });
+
+  const created = [];
+  try {
+    const values = {
+      NINE_ROUTER_PORT: '20138',
+      NINE_ROUTER_INITIAL_PASSWORD: randomFn(),
+      NINE_ROUTER_JWT_SECRET: randomFn(),
+      NINE_ROUTER_API_KEY_SECRET: randomFn(),
+      NINE_ROUTER_MACHINE_ID_SALT: randomFn(),
+      OPENCLAW_PORT: '18799',
+      OPENCLAW_GATEWAY_TOKEN: randomFn(),
+      SAUL_9ROUTER_API_KEY: '',
+      TIMEZONE: 'Asia/Shanghai',
+    };
+    await writeNew(
+      env,
+      `${Object.entries(values)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n')}\n`,
+    );
+    created.push(env);
+
+    await writeNew(config, `${JSON.stringify(makeOpenClawConfig(model), null, 2)}\n`);
+    created.push(config);
+
+    for (const [srcName, destName] of SEED_FILES) {
+      const seedText = await readFile(join(seedDir, srcName), 'utf8');
+      const destPath = join(workspace, destName);
+      await writeNew(destPath, seedText, 0o644);
+      created.push(destPath);
+    }
+  } catch (error) {
+    for (const path of created.reverse()) await unlink(path).catch(() => {});
+    throw error;
+  }
+
+  return { env, config, workspace, seeded: workspaceTargets };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const options = parseArgs(process.argv.slice(2));
+    if (options.help) {
+      console.log(
+        'node scripts/init-saul.mjs --model YOUR_9ROUTER_MODEL\nCreates private infra/.env, .local/openclaw.json, and seeds .local/workspace/ (no overwrites).',
+      );
+    } else {
+      const output = await init(options.model);
+      console.log('SAUL_BOOTSTRAP=created');
+      console.log(`PRIVATE_ENV=${output.env}`);
+      console.log(`PRIVATE_OPENCLAW_CONFIG=${output.config}`);
+      console.log(`SEEDED_WORKSPACE=${output.workspace}`);
+      console.log('Secrets are not printed. Configure SAUL_9ROUTER_API_KEY in infra/.env after creating a key in 9Router.');
+    }
+  } catch (error) {
+    console.error(`SAUL_BOOTSTRAP_FAILED=${error.message}`);
+    process.exitCode = 1;
+  }
+}

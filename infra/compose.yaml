@@ -1,0 +1,76 @@
+name: saul-goodman
+
+services:
+  nine-router:
+    image: decolua/9router:0.6.1@sha256:1490de1ceac4e4f24b2ef7b17cd6b1100f9438868f4f23e9329fadc543785b84
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:${NINE_ROUTER_PORT:-20138}:20128"
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: "20128"
+      DATA_DIR: /app/data
+      BASE_URL: http://nine-router:20128
+      NEXT_PUBLIC_BASE_URL: http://127.0.0.1:${NINE_ROUTER_PORT:-20138}
+      INITIAL_PASSWORD: ${NINE_ROUTER_INITIAL_PASSWORD:?Run node scripts/init-saul.mjs first}
+      JWT_SECRET: ${NINE_ROUTER_JWT_SECRET:?Run node scripts/init-saul.mjs first}
+      API_KEY_SECRET: ${NINE_ROUTER_API_KEY_SECRET:?Run node scripts/init-saul.mjs first}
+      MACHINE_ID_SALT: ${NINE_ROUTER_MACHINE_ID_SALT:?Run node scripts/init-saul.mjs first}
+      REQUIRE_API_KEY: "true"
+      ENABLE_REQUEST_LOGS: "false"
+      OBSERVABILITY_ENABLED: "true"
+    volumes:
+      - saul-nine-router-data:/app/data
+    networks: [saul-backend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:20128/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 60s
+    cap_drop: [NET_RAW, NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+
+  openclaw:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.openclaw
+    restart: unless-stopped
+    init: true
+    depends_on:
+      nine-router:
+        condition: service_healthy
+    command: ["node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"]
+    environment:
+      HOME: /home/node
+      OPENCLAW_STATE_DIR: /home/node/.openclaw
+      OPENCLAW_CONFIG_PATH: /home/node/.openclaw/openclaw.json
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?Run node scripts/init-saul.mjs first}
+      SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
+      NODE_ENV: production
+      TZ: ${TIMEZONE:-Asia/Shanghai}
+    volumes:
+      - saul-openclaw-state:/home/node/.openclaw
+      - ../.local/openclaw.json:/home/node/.openclaw/openclaw.json:ro
+      - ../.local/workspace:/home/node/.openclaw/workspace
+    ports:
+      - "127.0.0.1:${OPENCLAW_PORT:-18799}:18789"
+    networks: [saul-backend]
+    cap_drop: [NET_RAW, NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  saul-nine-router-data:
+  saul-openclaw-state:
+
+networks:
+  saul-backend:
+    internal: false

@@ -1,0 +1,19 @@
+# Multi-stage build: bundle the native @saul/plugin extension into pinned OpenClaw 2026.9.4.
+FROM node:24-bookworm-slim AS builder
+WORKDIR /src
+RUN npm install --global pnpm@11.19.0
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY plugins/saul ./plugins/saul
+RUN pnpm install --frozen-lockfile --filter @saul/plugin... && pnpm build
+
+FROM ghcr.io/openclaw/openclaw:2026.9.4@sha256:cc596b846506a5f4cfcee111394a2725f375f01cca2ebb492a161fd1b747f101
+USER root
+WORKDIR /app
+COPY --from=builder /src/plugins/saul/dist/index.js /app/dist/extensions/saul/dist/index.js
+COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/saul/dist/index.js.map
+COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
+COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
+COPY plugins/saul/skills /app/dist/extensions/saul/skills
+RUN mkdir -p /home/node/.openclaw/workspace \
+    && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul
+USER node

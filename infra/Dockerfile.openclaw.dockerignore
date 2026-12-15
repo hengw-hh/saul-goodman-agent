@@ -1,0 +1,10 @@
+# Deny by default. Build context must never transfer local secrets or runtime memories.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!plugins/
+!plugins/saul/
+!plugins/saul/**
+!infra/
+!infra/Dockerfile.openclaw
