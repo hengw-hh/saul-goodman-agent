@@ -8,3 +8,4 @@ export const LIVE_WEB_VERSION_MARKER='saul-whatsapp-live-web-version-v1';
 export const RECONNECT_MARKER='saul-whatsapp-transient-reconnect-v1';
 export const VOICE_FAILURE_MARKER='saul-whatsapp-voice-asr-failure-v1';
 export const DELIVERY_PLAN_MARKER='saul-whatsapp-delivery-plan-v1';
+export const ANTI_LOOP_MARKER='saul-whatsapp-anti-loop-v1';

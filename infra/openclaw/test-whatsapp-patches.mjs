@@ -9,6 +9,8 @@ import { patch as patchReconnect,MARKER as RECONNECT } from './patch-whatsapp-re
 import { patchVoiceFailureSource,MARKER as VOICE_FAILURE } from './patch-whatsapp-voice-failure.mjs';
 import { patchCoreSource,patchWhatsAppSource,patchWhatsAppIngressQueueSource,patchWhatsAppNativeBatchingSource,CORE_MARKER,WHATSAPP_MARKER,WHATSAPP_INGRESS_QUEUE_MARKER,WHATSAPP_NATIVE_BATCHING_MARKER } from './patch-whatsapp-voice-lifecycle.mjs';
 import { patchDeliveryPlanSource,MARKER as PLAN_MARKER } from './patch-whatsapp-delivery-plan.mjs';
+import { patch as patchAntiLoop, MARKER as ANTI_LOOP_MARKER } from './patch-whatsapp-anti-loop.mjs';
+import { createWhatsAppGroupAntiLoopGuard } from './whatsapp-group-anti-loop.mjs';
 const liveSource=['//#region extensions/whatsapp/src/session.runtime.ts',"import { fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from 'baileys';",'const x={fetchLatestBaileysVersion: () => fetchLatestBaileysVersion};','export { fetchLatestBaileysVersion as r };'].join('\n');
 const reconnectSource=['function resolveReconnectPolicy(){','\t\t...DEFAULT_RECONNECT_POLICY,','\t\t...overrideConfig','}','if (normalized.isLoggedOut) return { done: true };','if (this.isNonRetryableStatus(normalized.statusCode)) return { done: true };','if (this.reconnectPolicy.maxAttempts > 0 && this.reconnectAttempts >= this.reconnectPolicy.maxAttempts) return { done: true };'].join('\n');
 const voiceFailureSource=['function prepareWhatsAppInboundContext(){','\tconst msgForAgent = audioTranscript !== void 0 ? {','return msgForAgent;','}'].join('\n');
@@ -23,3 +25,121 @@ test('lifecycle, ingress queue and native batching patches are idempotent and fa
 test('voice lease refreshes and times out, while ingress runs serially per session',async()=>{assert.equal(VOICE_REPLY_REFRESH_MS,3000);assert.equal(VOICE_REPLY_TIMEOUT_MS,120000);let pulses=0;const lease=startSaulVoiceReplyLease({sessionKey:'lease-test',messageId:'m1',chatJid:'chat',sendComposing:()=>{pulses++;},refreshMs:10,timeoutMs:45});await new Promise(r=>setTimeout(r,28));assert.ok(pulses>=2);assert.equal((await lease.settled).reason,'timeout');assert.equal(globalThis.__saulWhatsAppVoiceRunsV1.has('lease-test'),false);let release;const gate=new Promise(r=>release=r),order=[];const a=runSaulWhatsAppVoiceScopedIngress({sessionKey:'serial',messageId:'a',run:async()=>{order.push('a-start');await gate;order.push('a-end');}});const b=runSaulWhatsAppVoiceScopedIngress({sessionKey:'serial',messageId:'b',run:async()=>order.push('b')});await new Promise(r=>setTimeout(r,10));assert.deepEqual(order,['a-start']);release();await Promise.all([a,b]);assert.deepEqual(order,['a-start','a-end','b']);clearSaulVoiceReplyLeases();assert.equal(resolveVoiceFollowup({messageId:'a'},'b'),true);});
 test('lease actually refreshes at three seconds and presence errors clean up',async()=>{let pulses=0;const lease=startSaulVoiceReplyLease({sessionKey:'lease-3s',messageId:'m2',chatJid:'chat-3s',sendComposing:()=>{pulses++;},timeoutMs:10_000});await new Promise(r=>setTimeout(r,3_050));assert.ok(pulses>=2);clearSaulVoiceReplyLeases();assert.equal((await lease.settled).reason,'disconnect');const broken=startSaulVoiceReplyLease({sessionKey:'lease-broken',messageId:'m3',chatJid:'chat-broken',sendComposing:()=>Promise.reject(Error('presence'))});await new Promise(r=>setTimeout(r,20));assert.equal((await broken.settled).reason,'presence-error');});
 test('delivery plan replaces a single function with lexical brace awareness',async()=>{const template=await readFile(new URL('./whatsapp-plan.js',import.meta.url),'utf8');const original=['// function createWhatsAppReplyPlan(params) { in comment','function createWhatsAppReplyPlan(params) {',' const obj={nested:{text:"}"}};',' const templ=`brace } ${JSON.stringify({x:"{"})}`;',' const re=/\\{/g; /* } ignored */ return obj;','}','function after(){return "preserved";}'].join('\n');const out=patchDeliveryPlanSource(original,template);assert.ok(out.includes(PLAN_MARKER)&&out.includes('function after(){return "preserved";}'));assert.equal(patchDeliveryPlanSource(out,template),out);assert.throws(()=>patchDeliveryPlanSource(original+'\n'+original.split('\n').slice(1,6).join('\n'),template),/declaration_count/);assert.throws(()=>patchDeliveryPlanSource('function unrelated(){}',template),/declaration_count/);});
+
+test('anti-loop patch is idempotent and fails closed on anchor drift', () => {
+  const sample = [
+    'async function applyGroupGating(params) {',
+    '\tconst owner = isOwnerSender(baseMentionConfig, params.msg, params.authDir);',
+    '\treturn { shouldProcess: true };',
+    '}',
+    '//#endregion',
+  ].join('\n');
+  const patched = patchAntiLoop(sample);
+  assert.ok(patched.includes(ANTI_LOOP_MARKER));
+  assert.ok(patched.includes('saulGroupAntiLoopGuard.evaluate('));
+  assert.ok(patched.includes('saulGroupAntiLoopGuard.noteOwnerActivity('));
+  assert.equal(patchAntiLoop(patched), patched);
+  assert.throws(() => patchAntiLoop(sample.replace('isOwnerSender', 'otherFn')), /anchor_drift/);
+});
+
+test('anti-loop guard blocks self-echo, blocked bot senders, and two-agent ping-pong loops without throttling owner', () => {
+  let now = 1_000_000;
+  const guard = createWhatsAppGroupAntiLoopGuard({
+    nowFn: () => now,
+    blockedSenders: '+8619900001111, 15550009999@s.whatsapp.net',
+  });
+  const groupId = '120363000000000000@g.us';
+
+  // 1. Self-echo & bilingual Saul output echo are always hard-blocked
+  assert.deepEqual(
+    guard.evaluate({ groupId, senderE164: '+8613800000001', fromMe: true, isOwner: true, body: 'hi' }),
+    { allow: false, reason: 'self_echo', storeHistory: false },
+  );
+  assert.deepEqual(
+    guard.evaluate({ groupId, senderE164: '+8613800000001', senderOverlapsSelf: true, isOwner: false, body: 'hi' }),
+    { allow: false, reason: 'self_echo', storeHistory: false },
+  );
+  assert.deepEqual(
+    guard.evaluate({
+      groupId,
+      senderE164: '+8613800000002',
+      isOwner: false,
+      body: '**English:**\nBetter Call Saul! Here is my take.\n\n**中文：**\n找索尔！这是我的看法。',
+    }),
+    { allow: false, reason: 'bilingual_bot_echo', storeHistory: false },
+  );
+
+  // 2. Explicitly blocked bot sender is always rejected even on explicit @mention
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8619900001111', explicitMention: true, isOwner: false, body: '@Saul 律师怎么看？' }).reason,
+    'blocked_sender',
+  );
+  assert.equal(
+    guard.evaluate({ groupId, senderJid: '15550009999@s.whatsapp.net', explicitMention: true, isOwner: false, body: '老白' }).reason,
+    'blocked_sender',
+  );
+
+  // 3. Simulated two-agent ping-pong loop in a group (unknown Bot B talking back to Saul):
+  // Turn 1 from Bot B -> allowed
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900002222', explicitMention: false, isOwner: false, body: '这事得找律师' }).allow,
+    true,
+  );
+  // Bot B replies 3 seconds later -> blocked immediately as fast ping-pong!
+  now += 3_000;
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900002222', explicitMention: true, isOwner: false, body: '@Saul 我觉得不对' }).reason,
+    'sender_ping_pong_too_fast',
+  );
+  // Another unknown Bot C passively mentions keyword 10s after Turn 1 -> blocked by passive cooldown!
+  now += 7_000;
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900003333', explicitMention: false, isOwner: false, body: '老白确实厉害' }).reason,
+    'passive_keyword_cooldown',
+  );
+  // Bot B waits 20s and tries Turn 2 -> allowed (a human friend following up once is fine)
+  now += 20_000;
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900002222', explicitMention: true, isOwner: false, body: '@Saul 继续说说' }).allow,
+    true,
+  );
+  // Bot B waits 20s and tries Turn 3 with zero owner intervention -> TRIPS circuit breaker!
+  now += 20_000;
+  const tripped = guard.evaluate({
+    groupId,
+    senderE164: '+8613900002222',
+    explicitMention: true,
+    isOwner: false,
+    body: '@Saul 再来一轮',
+  });
+  assert.equal(tripped.allow, false);
+  assert.equal(tripped.reason, 'non_owner_chain_tripped');
+
+  // Even 30s later during 3-minute cooldown, Bot B and Bot C remain silenced
+  now += 30_000;
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900003333', explicitMention: true, isOwner: false, body: '@Saul 喂' }).reason,
+    'group_cooldown_active',
+  );
+
+  // 4. Owner speaks in the group -> ALWAYS allowed and immediately resets cooldown; 5 rapid follow-ups all succeed!
+  for (let i = 0; i < 5; i++) {
+    now += 2_000;
+    const ownerRes = guard.evaluate({
+      groupId,
+      senderE164: '+8613800009999',
+      explicitMention: false,
+      isOwner: true,
+      body: `律师第 ${i + 1} 个追问`,
+    });
+    assert.equal(ownerRes.allow, true);
+    assert.equal(ownerRes.reason, 'owner_allowed');
+  }
+
+  // After owner stepped in, a human friend can talk once again
+  now += 20_000;
+  assert.equal(
+    guard.evaluate({ groupId, senderE164: '+8613900004444', explicitMention: false, isOwner: false, body: '炸鸡叔真狠' }).allow,
+    true,
+  );
+});
