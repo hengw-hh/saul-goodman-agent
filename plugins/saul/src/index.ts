@@ -1,4 +1,5 @@
 import { definePluginEntry } from 'openclaw/plugin-sdk/core';
+import { registerSaulDailyBriefing } from './daily-briefing.js';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
@@ -73,6 +74,7 @@ const entry = definePluginEntry({
     registerSaulRecall(api, { ragConfig });
     registerSaulVoice(api, voiceConfig);
     registerSaulWebLookup(api);
+    registerSaulDailyBriefing(api, { timezoneOffsetHours });
     registerSaulWhatsAppDelivery(api, voiceConfig);
   },
 });

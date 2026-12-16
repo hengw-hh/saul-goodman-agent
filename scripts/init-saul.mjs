@@ -101,7 +101,7 @@ export function makeOpenClawConfig(
     },
     tools: {
       profile: 'minimal',
-      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup'],
+      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing'],
       deny: ['tts', 'message'],
       media: {
         models: [
