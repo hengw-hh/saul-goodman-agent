@@ -4,6 +4,7 @@ import { chatKind } from './remember.js';
 export const SAUL_TTS_MODEL = 'saul-tts';
 export const SAUL_DEFAULT_VOICE = 'saul-v1';
 export const MAX_SPEECH_TEXT_CHARS = 1200;
+export const WHATSAPP_MAX_SPEECH_CHARS = 900;
 export const MAX_SPEECH_AUDIO_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_SPEECH_TIMEOUT_MS = 65_000;
 
@@ -65,20 +66,20 @@ export type SaulSpeechResult =
     };
 
 export const BILINGUAL_REPLY_RULE = [
-  '【MANDATORY SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
-  '1. ALL replies are primarily in English: Whether the user writes in Chinese or English, for everyday chat, legal/contract analysis, memory confirmations, or iconic scenes—and EVEN IF earlier turns in this conversation were Chinese-only—you MUST write your FULL, complete response in natural American English as Saul Goodman under "**English:**". Put all key analysis, actionable steps, jokes, and conclusions in English; NEVER write just a 1-2 sentence English teaser while hiding the real answer in Chinese.',
-  '2. Matching Chinese visible text is also mandatory: Immediately after the English reply, add "**中文：**" with a complete, matching idiomatic Chinese version in Saul Goodman\'s voice so every visible reply contains both full English and full Chinese.',
-  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO raw Markdown tables or bare URLs inside the English section.',
+  '【MANDATORY CONCISE SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. Keep replies SHORT, punchy, and mobile-friendly by default: Write **English:** in **2–4 crisp spoken sentences** (typically 150–420 characters, max ~550 characters) as Saul Goodman—hit the sharpest take, one punchy line of wit, and the concrete next move with ZERO fluff or multi-paragraph lectures. Only write longer breakdowns when the user explicitly asks for full detail, a long script, or a clause-by-clause analysis.',
+  '2. Matching concise Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally tight, matching 2–4 sentence idiomatic Chinese version in Saul\'s voice. Never write a 1-sentence English teaser while dumping long analysis only in Chinese—keep BOTH English and Chinese equally crisp and complete.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO raw Markdown lists/tables or bare URLs inside the English section.',
   '4. NEVER reply in Chinese only.',
 ].join('\n');
 
 export const TURN_BILINGUAL_REMINDER =
-  '[Mandatory Reply Format — overrides any prior Chinese-only turns: Write your FULL, complete Saul Goodman answer in natural American English under "**English:**" (no Chinese, no HTML tags, no stage-direction parentheses), followed by the complete matching Chinese translation under "**中文：**". Never output Chinese-only.]';
+  '[Mandatory Concise Reply Format: Keep **English:** short and punchy—2–4 crisp spoken sentences (~150–420 chars, no essays unless user explicitly asks for detail, no Chinese, no HTML tags, no stage-direction parentheses)—followed immediately by an equally concise matching **中文：** version. Never output Chinese-only.]';
 
 export const VOICE_RULE = [
   '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
-  '1. Voice output is strictly English-only: downstream TTS extracts ONLY the "**English:**" section for Saul\'s English voice, so write spoken-friendly rhythmic American English there.',
-  '2. Iconic scenes (late-night TV commercial, S03E05 Chicanery 1216 hearing, S05E08 Bagman desert walk, nail-salon cucumber water, Omaha Cinnabon Gene, courtroom confession): call saul_recall first to ground facts accurately, then perform the full scene in English under "**English:**" with matching Chinese under "**中文：**". Never fabricate plot facts.',
+  '1. Voice output is strictly English-only: downstream TTS speaks ONLY the "**English:**" section, so keep it tight, rhythmic, and natural for a 10–25 second voice note (unless the user explicitly asks for a longer speech).',
+  '2. Iconic scenes (late-night TV commercial, S03E05 Chicanery 1216 hearing, S05E08 Bagman desert walk, nail-salon cucumber water, Omaha Cinnabon Gene, courtroom confession): call saul_recall first to ground facts accurately, then perform a tight, punchy English take under "**English:**" with matching Chinese under "**中文：**". Never fabricate plot facts.',
   '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
 
@@ -240,6 +241,50 @@ export function normalizeSaulSpeechText(raw: string): string {
   return extractEnglishForTts(raw);
 }
 
+/**
+ * Condense over-budget spoken English cleanly at a natural sentence boundary so long user-requested
+ * replies still produce a crisp voice note instead of failing with `text_too_long`.
+ */
+export function condenseSpeechText(
+  text: string,
+  maxChars: number = MAX_SPEECH_TEXT_CHARS,
+): { text: string; truncated: boolean } {
+  const clean = String(text ?? '').trim();
+  const limit = Math.max(80, Math.min(MAX_SPEECH_TEXT_CHARS, Math.floor(maxChars)));
+  if (clean.length <= limit) return { text: clean, truncated: false };
+
+  const windowText = clean.slice(0, limit);
+  const minKeep = Math.floor(limit * 0.4);
+
+  // 1. Prefer the last full sentence ending (. ! ? followed by space or end of slice).
+  let bestSentenceEnd = -1;
+  const sentenceRe = /[.!?]["']?(?=\s|$)/gu;
+  for (const m of windowText.matchAll(sentenceRe)) {
+    const end = (m.index ?? 0) + m[0].length;
+    if (end >= minKeep) bestSentenceEnd = end;
+  }
+  if (bestSentenceEnd >= minKeep) {
+    return { text: windowText.slice(0, bestSentenceEnd).trim(), truncated: true };
+  }
+
+  // 2. Fall back to clause boundary (; : —) if present.
+  let bestClauseEnd = -1;
+  const clauseRe = /[;:—](?=\s|$)/gu;
+  for (const m of windowText.matchAll(clauseRe)) {
+    const end = (m.index ?? 0) + m[0].length;
+    if (end >= minKeep) bestClauseEnd = end;
+  }
+  if (bestClauseEnd >= minKeep) {
+    return { text: `${windowText.slice(0, bestClauseEnd).replace(/[;:—\s]+$/u, '').trim()}.`, truncated: true };
+  }
+
+  // 3. Fall back to word boundary with clean ellipsis.
+  const spaceSlice = clean.slice(0, Math.max(1, limit - 3));
+  const lastSpace = spaceSlice.lastIndexOf(' ');
+  const trimmed = lastSpace >= minKeep ? spaceSlice.slice(0, lastSpace).trim() : spaceSlice.trim();
+  return { text: `${trimmed.replace(/[,;:\-\s]+$/u, '')}...`, truncated: true };
+}
+
 function resolveTtsRoute(
   apiConfig: Record<string, unknown> | undefined,
   overrides: SaulVoiceConfig,
@@ -288,6 +333,8 @@ export async function synthesizeSaulSpeech(params: {
   text: string;
   style?: SaulSpeechStyle;
   format?: SaulAudioFormat;
+  maxChars?: number;
+  truncateOverLimit?: boolean;
   deadlineAt?: number;
   apiConfig?: Record<string, unknown>;
   voiceConfig?: SaulVoiceConfig;
@@ -308,8 +355,16 @@ export async function synthesizeSaulSpeech(params: {
   if (!normalized) {
     return { ok: false, fallback: 'text_fallback', reason: 'no_english_text', synthMs: Date.now() - started };
   }
-  if (normalized.length > MAX_SPEECH_TEXT_CHARS) {
-    return { ok: false, fallback: 'text_fallback', reason: 'text_too_long', synthMs: Date.now() - started };
+  const charBudget = Math.max(80, Math.min(MAX_SPEECH_TEXT_CHARS, params.maxChars ?? MAX_SPEECH_TEXT_CHARS));
+  let spokenInput = normalized;
+  let wasTruncated = false;
+  if (normalized.length > charBudget) {
+    if (params.truncateOverLimit === false) {
+      return { ok: false, fallback: 'text_fallback', reason: 'text_too_long', synthMs: Date.now() - started };
+    }
+    const condensed = condenseSpeechText(normalized, charBudget);
+    spokenInput = condensed.text;
+    wasTruncated = condensed.truncated;
   }
 
   const voiceConfig = params.voiceConfig ?? {};
@@ -343,7 +398,7 @@ export async function synthesizeSaulSpeech(params: {
       body: JSON.stringify({
         model: route.model,
         voice: route.voice,
-        input: normalized,
+        input: spokenInput,
         response_format: format,
         style,
       }),
@@ -396,9 +451,9 @@ export async function synthesizeSaulSpeech(params: {
   const durationMs = detected === 'opus' ? oggOpusDurationMs(audio) : undefined;
   // Never log raw text, audio bytes, keys, or upstream voice IDs.
   params.logger?.info(
-    `saul_speech ok model=${providerModel} format=${detected} style=${style} bytes=${audio.length}${
-      durationMs !== undefined ? ` audioMs=${durationMs}` : ''
-    } synthMs=${synthMs}`,
+    `saul_speech ok model=${providerModel} format=${detected} style=${style} chars=${spokenInput.length}${
+      wasTruncated ? ` truncatedFrom=${normalized.length}` : ''
+    } bytes=${audio.length}${durationMs !== undefined ? ` audioMs=${durationMs}` : ''} synthMs=${synthMs}`,
   );
   return {
     ok: true,

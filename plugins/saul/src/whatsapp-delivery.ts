@@ -5,6 +5,7 @@ import {
   extractEnglishForTts,
   selectSaulSpeechStyle,
   synthesizeSaulSpeech,
+  WHATSAPP_MAX_SPEECH_CHARS,
   type SaulSpeechResult,
   type SaulVoiceConfig,
   type SaulWhatsAppVoicePolicy,
@@ -45,6 +46,7 @@ export interface SaulWhatsAppDeliveryDeps {
   synthesizeFn?: typeof synthesizeSaulSpeech;
   waveformFn?: typeof opusWaveform;
   voicePolicy?: WhatsAppVoicePolicy;
+  maxSpeechChars?: number;
   apiConfig?: Record<string, unknown>;
   env?: NodeJS.ProcessEnv;
 }
@@ -188,6 +190,8 @@ export function createSaulWhatsAppDeliveryBoundary(
                 text: replyText,
                 style,
                 format: 'opus',
+                maxChars: deps.maxSpeechChars ?? WHATSAPP_MAX_SPEECH_CHARS,
+                truncateOverLimit: true,
                 apiConfig: deps.apiConfig ?? api.config,
                 voiceConfig,
                 env: deps.env,
