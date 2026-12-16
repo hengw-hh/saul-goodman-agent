@@ -40,7 +40,17 @@ export const MAX_AUDIO = 12 * 1024 * 1024;
 export const FREE_CLOUD_COOLDOWN_MS = 5 * 60_000;
 export const FREE_CLOUD_MAX_COOLDOWN_MS = 15 * 60_000;
 export const FREE_CLOUD_FAILURE_THRESHOLD = 2;
-export const STYLES = new Set(['default', 'pitch', 'courtroom', 'sharp', 'witty', 'serious', 'empathetic']);
+export const STYLES = new Set([
+  'default',
+  'pitch',
+  'indignant',
+  'courtroom',
+  'sharp',
+  'witty',
+  'whisper',
+  'serious',
+  'empathetic',
+]);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 function loadSaulStyleProfile() {
@@ -83,6 +93,52 @@ const STYLE_PROMPTS = {
     STYLE_PROFILE?.emotions?.empathetic ||
     'Sticking up for the little guy mode: warm steady opening shifting into practical loyal energy.',
 };
+const DEFAULT_S3_CUES = {
+  default: { open: '[confident, lively]', temperature: 0.85, top_p: 0.85 },
+  pitch: { open: '[excited, upbeat]', mid: '[excited]', temperature: 0.88, top_p: 0.88 },
+  indignant: { open: '[indignant, sharp]', mid: '[sarcastic]', temperature: 0.86, top_p: 0.86 },
+  courtroom: { open: '[indignant, sharp]', temperature: 0.84, top_p: 0.85 },
+  sharp: { open: '[indignant, sharp]', temperature: 0.84, top_p: 0.85 },
+  witty: { open: '[sarcastic]', mid: '[chuckle]', temperature: 0.88, top_p: 0.88 },
+  whisper: { open: '[whispering]', temperature: 0.8, top_p: 0.85 },
+  serious: { open: '[serious]', temperature: 0.72, top_p: 0.8 },
+  empathetic: { open: '[warm, reassuring]', temperature: 0.75, top_p: 0.82 },
+};
+
+/**
+ * Format clean English speech text with ASR-verified Fish Audio S3 square-bracket acting cues.
+ * Visible WhatsApp/Web chat text stays 100% tag-free; cues are injected ONLY for S3 models
+ * (never for legacy speech-1.6 fallback, which receives plain text).
+ */
+export function buildS3ExpressivePayload(cleanText, style = 'default') {
+  const cues = STYLE_PROFILE?.s3VoiceCues?.[style] || DEFAULT_S3_CUES[style] || DEFAULT_S3_CUES.default;
+  const openTag = typeof cues.open === 'string' && /^\[[a-z,\s-]{2,32}\]$/iu.test(cues.open) ? cues.open : '[confident, lively]';
+  const midTag = typeof cues.mid === 'string' && /^\[[a-z,\s-]{2,32}\]$/iu.test(cues.mid) ? cues.mid : '';
+
+  let expressive = cleanText;
+  if (midTag) {
+    // Optionally drop one expressive beat before the final sentence on 3+ sentence replies.
+    const sentences = cleanText.match(/[^.!?]+[.!?]+(?:\s+|$)/gu);
+    if (sentences && sentences.length >= 3) {
+      const head = sentences.slice(0, -1).join('').trimEnd();
+      const tail = sentences[sentences.length - 1].trimStart();
+      const candidate = `${openTag} ${head} ${midTag} ${tail}`;
+      if (candidate.length <= MAX_TEXT) {
+        expressive = candidate;
+      }
+    }
+  }
+  if (expressive === cleanText) {
+    const candidate = `${openTag} ${cleanText}`;
+    expressive = candidate.length <= MAX_TEXT ? candidate : cleanText;
+  }
+  return {
+    text: expressive,
+    temperature: typeof cues.temperature === 'number' ? cues.temperature : 0.85,
+    top_p: typeof cues.top_p === 'number' ? cues.top_p : 0.85,
+  };
+}
+
 function styleInstruction(style) {
   return `${DEFAULT_PERSONA} ${STYLE_PROMPTS[style] || STYLE_PROMPTS.default}`;
 }
@@ -486,6 +542,8 @@ export function createTtsServer({
         }
         try {
           const fishModel = model.replace(/^fish-audio\//, '');
+          const isS3 = fishModel.startsWith('s3');
+          const s3Payload = isS3 ? buildS3ExpressivePayload(text, style) : null;
           const r = await fetchFn(url, {
             method: 'POST',
             redirect: 'error',
@@ -497,11 +555,12 @@ export function createTtsServer({
               accept: 'audio/ogg, audio/*',
             },
             body: JSON.stringify({
-              text,
+              text: s3Payload ? s3Payload.text : text,
               reference_id: voiceId,
               format,
               latency: 'balanced',
               ...(format === 'opus' ? { opus_bitrate: CLOUD_OPUS_BITRATE } : {}),
+              ...(s3Payload ? { temperature: s3Payload.temperature, top_p: s3Payload.top_p } : {}),
               style: styleInstruction(style),
             }),
           });
