@@ -4,6 +4,7 @@ import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
 import { registerSaulVoice, type SaulVoiceConfig } from './voice.js';
 import { registerSaulWebLookup } from './web-lookup.js';
+import { registerSaulWhatsAppDelivery } from './whatsapp-delivery.js';
 
 interface SaulPluginRawConfig {
   timezoneOffsetHours?: number;
@@ -69,6 +70,7 @@ const entry = definePluginEntry({
     registerSaulRecall(api, { ragConfig });
     registerSaulVoice(api, voiceConfig);
     registerSaulWebLookup(api);
+    registerSaulWhatsAppDelivery(api, voiceConfig);
   },
 });
 

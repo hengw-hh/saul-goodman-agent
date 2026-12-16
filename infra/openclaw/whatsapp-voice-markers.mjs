@@ -1,0 +1,10 @@
+export const VOICE_RUNS_GLOBAL='__saulWhatsAppVoiceRunsV1';
+export const DELIVERY_BOUNDARY_GLOBAL='__saulDeliveryBoundaryV1';
+export const CORE_MARKER='saul-whatsapp-voice-followup-v1';
+export const WHATSAPP_MARKER='saul-whatsapp-voice-typing-lifecycle-v1';
+export const WHATSAPP_INGRESS_QUEUE_MARKER='saul-whatsapp-voice-ingress-queue-v1';
+export const WHATSAPP_NATIVE_BATCHING_MARKER='saul-whatsapp-native-debounce-v1';
+export const LIVE_WEB_VERSION_MARKER='saul-whatsapp-live-web-version-v1';
+export const RECONNECT_MARKER='saul-whatsapp-transient-reconnect-v1';
+export const VOICE_FAILURE_MARKER='saul-whatsapp-voice-asr-failure-v1';
+export const DELIVERY_PLAN_MARKER='saul-whatsapp-delivery-plan-v1';

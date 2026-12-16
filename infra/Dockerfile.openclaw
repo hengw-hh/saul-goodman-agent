@@ -1,4 +1,4 @@
-# Multi-stage build: bundle the native @saul/plugin extension into pinned OpenClaw 2026.9.4.
+# Multi-stage build: bundle @saul/plugin + pinned @openclaw/whatsapp@2026.9.4 + Saul WhatsApp patches into OpenClaw 2026.9.4.
 FROM node:24-bookworm-slim AS builder
 WORKDIR /src
 RUN npm install --global pnpm@11.19.0
@@ -9,19 +9,34 @@ RUN pnpm install --frozen-lockfile --filter @saul/plugin... && pnpm build
 FROM ghcr.io/openclaw/openclaw:2026.9.4@sha256:cc596b846506a5f4cfcee111394a2725f375f01cca2ebb492a161fd1b747f101
 USER root
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/libexec/saul /home/node/.openclaw/workspace /home/node/.openclaw/rag \
+    && mv /usr/bin/ffmpeg /usr/libexec/saul/ffmpeg.real \
+    && mv /usr/bin/ffprobe /usr/libexec/saul/ffprobe.real
+RUN mkdir -p /opt/saul-wa-stage \
+    && npm install --prefix /opt/saul-wa-stage --no-save --omit=dev @openclaw/whatsapp@2026.9.4 \
+    && rm -rf /app/dist/extensions/whatsapp \
+    && mv /opt/saul-wa-stage/node_modules/@openclaw/whatsapp /app/dist/extensions/whatsapp \
+    && rm -rf /opt/saul-wa-stage/node_modules/@openclaw \
+    && mkdir -p /app/dist/extensions/whatsapp/node_modules \
+    && cp -a /opt/saul-wa-stage/node_modules/. /app/dist/extensions/whatsapp/node_modules/ \
+    && ln -sfn /app /app/dist/extensions/whatsapp/node_modules/openclaw \
+    && rm -rf /opt/saul-wa-stage
 COPY --from=builder /src/plugins/saul/dist/index.js /app/dist/extensions/saul/dist/index.js
 COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/saul/dist/index.js.map
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills
-COPY infra/openclaw/ffmpeg-clean-env.cjs /usr/local/lib/saul/ffmpeg-clean-env.cjs
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /usr/libexec/saul /home/node/.openclaw/workspace /home/node/.openclaw/rag \
-    && mv /usr/bin/ffmpeg /usr/libexec/saul/ffmpeg.real \
-    && mv /usr/bin/ffprobe /usr/libexec/saul/ffprobe.real \
-    && cp /usr/local/lib/saul/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
-    && cp /usr/local/lib/saul/ffmpeg-clean-env.cjs /usr/bin/ffprobe \
+COPY infra/openclaw /opt/saul/openclaw
+RUN cp /opt/saul/openclaw/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
+    && cp /opt/saul/openclaw/ffmpeg-clean-env.cjs /usr/bin/ffprobe \
     && chmod 0755 /usr/bin/ffmpeg /usr/bin/ffprobe \
-    && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul
+    && node /opt/saul/openclaw/patch-whatsapp-live-web-version.mjs --whatsapp-root /app/dist/extensions/whatsapp --apply \
+    && node /opt/saul/openclaw/patch-whatsapp-live-web-version.mjs --whatsapp-root /app/dist/extensions/whatsapp --verify \
+    && node /opt/saul/openclaw/patch-whatsapp-reconnect.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-voice-failure.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-voice-lifecycle.mjs --core-root /app/dist --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-delivery-plan.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul /app/dist/extensions/whatsapp
 USER node

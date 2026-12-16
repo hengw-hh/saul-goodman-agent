@@ -31,7 +31,19 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
     'http://localhost:18799',
   ]);
   assert.equal(cfg.gateway.http.endpoints.chatCompletions.enabled, true);
+  assert.equal(cfg.channels, undefined);
   assert.throws(() => parseArgs(['--model', 'bad model']), /invalid_9router_model_id/);
+
+  const waCfg = makeOpenClawConfig('saul-chat', {
+    whatsappEnabled: true,
+    whatsappAllowFrom: ['+15055034455', 'invalid-phone'],
+  });
+  assert.deepEqual(waCfg.plugins.allow, ['saul', 'whatsapp']);
+  assert.equal(waCfg.channels.whatsapp.enabled, true);
+  assert.equal(waCfg.channels.whatsapp.dmPolicy, 'allowlist');
+  assert.equal(waCfg.channels.whatsapp.groupPolicy, 'disabled');
+  assert.equal(waCfg.channels.whatsapp.selfChatMode, false);
+  assert.deepEqual(waCfg.channels.whatsapp.allowFrom, ['+15055034455']);
 });
 
 test('init seeds Saul workspace, generates distinct secrets, and refuses to overwrite', async () => {
