@@ -13,12 +13,24 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.agents.defaults.model.primary, 'nine_router/saul-chat');
   assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
   assert.equal(cfg.tools.profile, 'minimal');
-  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember']);
+  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember', 'saul_recall', 'saul_web_lookup']);
+  assert.deepEqual(cfg.tools.deny, ['tts', 'message']);
+  assert.equal(cfg.tools.media.audio.enabled, true);
+  assert.equal(cfg.tools.media.audio.maxBytes, 6291456);
+  assert.equal(cfg.tools.media.models[0].model, 'saul-asr');
+  assert.equal(cfg.tts.auto, 'off');
+  assert.equal(cfg.tts.providers.openai.model, 'saul-tts');
+  assert.equal(cfg.tts.providers.openai.voice, 'saul-v1');
   assert.deepEqual(cfg.plugins.allow, ['saul']);
+  assert.equal(cfg.plugins.entries.saul.config.ragTopK, 2);
+  assert.equal(cfg.plugins.entries.saul.config.ragMinScore, 0.46);
+  assert.equal(cfg.plugins.entries.saul.config.ragMinVectorScore, 0.47);
+  assert.equal(cfg.plugins.entries.saul.config.voiceEnabled, true);
   assert.deepEqual(cfg.gateway.controlUi.allowedOrigins, [
     'http://127.0.0.1:18799',
     'http://localhost:18799',
   ]);
+  assert.equal(cfg.gateway.http.endpoints.chatCompletions.enabled, true);
   assert.throws(() => parseArgs(['--model', 'bad model']), /invalid_9router_model_id/);
 });
 
@@ -35,6 +47,10 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /NINE_ROUTER_INITIAL_PASSWORD=secret-1/);
     assert.match(env, /OPENCLAW_GATEWAY_TOKEN=secret-5/);
     assert.match(env, /SAUL_9ROUTER_API_KEY=\n/);
+    assert.match(env, /SAUL_EMBEDDING_MODEL=bge-m3/);
+    assert.match(env, /SAUL_ASR_BRIDGE_KEY=secret-6/);
+    assert.match(env, /SAUL_TTS_BRIDGE_KEY=secret-7/);
+    assert.match(env, /SAUL_TTS_FISH_VOICE_ID=\n/);
 
     const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');
     assert.match(soul, /Saul Goodman/);

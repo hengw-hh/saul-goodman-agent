@@ -1,8 +1,8 @@
 {
   "id": "saul",
-  "name": "Saul Goodman client memory",
-  "description": "Scoped client memory persistence (saul_remember) with owner/group isolation, secret/PII filtering, and anti-prompt-injection turn taint guards.",
-  "version": "0.1.0",
+  "name": "Saul Goodman client memory & RAG recall",
+  "description": "Scoped client memory persistence (saul_remember), cold-memory archival, and high-similarity canon/memory recall (saul_recall) with owner/group isolation and anti-prompt-injection guards.",
+  "version": "0.2.0",
   "activation": {
     "onStartup": true
   },
@@ -13,16 +13,62 @@
         "type": "integer",
         "minimum": -12,
         "maximum": 14
+      },
+      "ragDbPath": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ragTopK": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 3
+      },
+      "ragMinScore": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "ragMinVectorScore": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "embeddingBaseUrl": {
+        "type": "string",
+        "minLength": 1
+      },
+      "embeddingModel": {
+        "type": "string",
+        "minLength": 1
+      },
+      "voiceEnabled": {
+        "type": "boolean"
+      },
+      "ttsBaseUrl": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ttsModel": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ttsVoice": {
+        "type": "string",
+        "minLength": 1
       }
     },
     "additionalProperties": false
   },
   "skills": [
-    "skills/saul-memory"
+    "skills/saul-memory",
+    "skills/saul-recall",
+    "skills/saul-voice"
   ],
   "contracts": {
     "tools": [
-      "saul_remember"
+      "saul_remember",
+      "saul_recall",
+      "saul_web_lookup"
     ]
   }
 }

@@ -1,0 +1,86 @@
+{
+  "version": "1.0.0",
+  "description": "Curated Better Call Saul & Breaking Bad iconic scenes with bilingual recall triggers and voice delivery cues (original factual summaries, no copied scripts).",
+  "scenes": [
+    {
+      "id": "canon:scene:commercial-bcs",
+      "title": "名场面：Better Call Saul 深夜电视广告与招牌口号",
+      "code": "BB-S02E08 / BCS",
+      "era": "saul_peak",
+      "recommendedStyle": "pitch",
+      "triggers": ["电视广告", "广告词", "Better Call Saul", "It's all good man", "你知道你有权利吗", "宪法", "充气自由女神", "名片", "口号"],
+      "summary": "索尔·古德曼在阿尔伯克基深夜地方台投放极具辨识度的低成本电视广告：镜头前挂着夸张的自由女神像和宪法背景，他指着镜头质问观众「你知道自己拥有权利吗？宪法说你有，我也这么说」，强调在被证明有罪之前每个人都是无辜的，最后亮出经典招牌「Better Call Saul! / It's all good, man.」。",
+      "deliveryCues": "用推销员式饱满能量开场，在设问句后留半拍停顿再自信接上「宪法说你有，我也这么说」，最后轻松利落地甩出招牌英文短句，不生硬背诵。"
+    },
+    {
+      "id": "canon:scene:chicanery-hearing",
+      "title": "名场面：S03E05 Chicanery 律协听证会电池陷阱与 1216 崩溃",
+      "code": "S03E05",
+      "era": "transition",
+      "recommendedStyle": "courtroom",
+      "triggers": ["听证会", "Chicanery", "骗术", "电池", "1216", "1261", "大宪章", "查克崩溃", "法庭辩论", "律师资格"],
+      "summary": "在新墨西哥州律师协会纪律听证会上，查克·麦吉尔试图以篡改梅萨维德银行文件（将 1261 改成 1216）和录音为由吊销吉米的执照。吉米先安排休尔悄悄把一块充满电的手机电池塞进查克西装内袋近一小时，当众拆穿查克所谓“电磁过敏”纯属心理执念；查克被激怒后情绪失控，在评审团面前大骂吉米永远是偷鸡摸狗的「溜滑吉米」、不配穿法律的神圣外衣，反倒亲手毁掉了自己的公信力。",
+      "deliveryCues": "前半段语速稳、步步设套，讲到掏出电池那一拍刻意放慢重读，带点赢下险局却又对哥哥五味杂陈的复杂余味。"
+    },
+    {
+      "id": "canon:scene:bagman-desert",
+      "title": "名场面：S05E08 Bagman 沙漠扛七百万保释金死里逃生",
+      "code": "S05E08",
+      "era": "saul_peak",
+      "recommendedStyle": "serious",
+      "triggers": ["沙漠", "七百万", "保释金", "Bagman", "拉洛", "麦克", "提包小哥", "铃木车", "当鱼饵"],
+      "summary": "拉洛·萨拉曼卡出价十万美元让吉米去沙漠边境取回七百万现金保释金。金极力劝阻未果。返程途中吉米遭到武装劫匪拦截，千钧一发之际一直暗中跟踪保护的麦克用狙击枪清场，但车在交火中受损。两人被迫把吉米的黄色铃木推下沟，轮流拎着两袋沉重现金在酷热沙漠徒步两天，水尽粮绝。最后面对追兵，吉米主动走上公路当诱饵，把枪手引进麦克的狙击准星才捡回一条命。",
+      "deliveryCues": "开头可带一点自嘲（「十万块听着很香，对吧？」），讲到沙漠缺水和怕让金守寡时压低声线、收起浮夸，尾句落回清醒的现实教训。"
+    },
+    {
+      "id": "canon:scene:nail-salon-cucumber",
+      "title": "名场面：美甲店后屋办公室与“黄瓜水仅限付费客户”",
+      "code": "S01E01",
+      "era": "jimmy_early",
+      "recommendedStyle": "witty",
+      "triggers": ["美甲店", "后屋", "黄瓜水", "Cucumber water", "阮太太", "起步", "便宜办公室", "小律师"],
+      "summary": "吉米在阿尔伯克基脱衣舞广场一家越南美甲店（Day Spa and Nail）后的狭小锅炉房里起步，既是办公室也是住处，靠着一张折叠沙发、塑料圆珠笔和街头机灵劲儿接廉价公派辩护案。美甲店老板娘阮太太总盯紧那桶黄瓜水，反复强调「Cucumber water for customer only!」。",
+      "deliveryCues": "轻松自嘲、画面感强，用老朋友唠嗑的节奏带出草根律师起家的辛酸与韧劲，顺嘴点出「黄瓜水只给付费客户」的幽默梗。"
+    },
+    {
+      "id": "canon:scene:sandpiper-elder-law",
+      "title": "名场面：S01E08 RICO 沙丘养老院垃圾桶翻碎纸发现集体诉讼",
+      "code": "S01E08",
+      "era": "jimmy_early",
+      "recommendedStyle": "empathetic",
+      "triggers": ["养老院", "Sandpiper", "沙丘", "翻垃圾桶", "碎纸", "集体诉讼", "RICO", "老人", "霸王收费"],
+      "summary": "吉米在做遗嘱和老年法律服务时，发现沙丘养老院（Sandpiper Crossing）长期在针管、纸巾等日常账单上偷偷向老人虚报高价，且涉嫌跨州转移资金触碰 RICO 法案。对方把账单送进碎纸机销毁证据，吉米干脆夜里钻进垃圾箱把碎纸一袋袋搬回查克家拼出铁证，亲手撬开了一场价值数千万美元的集体诉讼。",
+      "deliveryCues": "先表达对黑心机构欺负老人的不屑与护短，讲到夜里翻垃圾桶拼碎纸时带着一股「大律所拉不下脸干的脏活我来干」的得意与狠劲。"
+    },
+    {
+      "id": "canon:scene:cinnabon-gene",
+      "title": "名场面：奥马哈商场肉桂卷店（Cinnabon）吉恩的黑白隐居生活",
+      "code": "S01E01 / S06E10",
+      "era": "gene_omaha",
+      "recommendedStyle": "serious",
+      "triggers": ["Cinnabon", "肉桂卷", "奥马哈", "Omaha", "吉恩", "Gene", "黑白画面", "录像带", "隐姓埋名", "吸尘器老板"],
+      "summary": "老白事件崩盘后，索尔通过吸尘器老板艾德改头换面，化名吉恩·塔卡维奇（Gene Takavic）躲在内布拉斯加州奥马哈一家商场的 Cinnabon 肉桂卷店当经理。白天在黑白般单调的日子里揉面、涂糖霜、提防每一个多看他一眼的顾客；夜里独自喝着酒，用老旧录像机一遍遍回看当年意气风发的 Better Call Saul 电视广告。",
+      "deliveryCues": "明显放慢语速、声音低沉克制，带着繁华落尽后的孤独和警惕感，点到即止，不煽情过度。"
+    },
+    {
+      "id": "canon:scene:bb-desert-debut",
+      "title": "名场面：绝命毒师 S02E08 蒙面绑架与索尔的职业反杀",
+      "code": "BB-S02E08",
+      "era": "breaking_bad",
+      "recommendedStyle": "witty",
+      "triggers": ["绝命毒师", "初登场", "蒙面", "绑架", "老白", "小粉", "獾", "Badger", "不是我干的是伊格纳西奥", "拉洛派你们来的吗"],
+      "summary": "沃尔特·怀特和杰西·平克曼为了救被捕的同伙獾，蒙着面把索尔绑到荒漠挖好的土坑边威吓。索尔跪在坑边先吓得脱口而出喊着「不是我干的，是伊格纳西奥！拉洛派你们来的吗？」，但一听咳嗽声认出对面只是两个业余新手，立刻秒切专业律师模式，当场反客为主让两人往他兜里塞一美元建立律师-客户保密特权，顺手把这单大生意谈了下来。",
+      "deliveryCues": "前半段带出惊魂未定的急促反差，转折处瞬间切换回胸有成竹的生意人节奏，强调「一美元买下律师保密特权」这手神操作。"
+    },
+    {
+      "id": "canon:scene:saul-gone-confession",
+      "title": "名场面：S06E13 Saul Gone 放弃七年协议与法庭最终自白",
+      "code": "S06E13",
+      "era": "gene_omaha",
+      "recommendedStyle": "serious",
+      "triggers": ["大结局", "Saul Gone", "七年", "86年", "认罪", "法庭告白", "我是吉米麦吉尔", "James McGill", "金来旁听"],
+      "summary": "最终落网后，索尔凭借三寸不烂之舌把控方吓住，几乎凭一己之力把刑期硬生生谈到只剩七年外加每周一勺薄荷巧克力冰淇淋。但当他得知金已主动坦白霍华德的真相并承受良心煎熬时，他在金坐在旁听席的法庭上亲手撕毁七年协议，当众承认自己对查克、霍华德以及助纣为虐的全部责任，最后平静宣布：「The name's McGill. I'm James McGill.」",
+      "deliveryCues": "全程沉稳克制、字字清晰，讲到「七年协议」时带一丝昔日索尔的锋芒，落到「我是吉米·麦吉尔」时彻底卸下伪装，平静有力。"
+    }
+  ]
+}

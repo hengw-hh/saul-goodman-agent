@@ -7,7 +7,18 @@
   "scripts": {
     "build": "pnpm --filter @saul/plugin build",
     "typecheck": "pnpm --filter @saul/plugin typecheck",
-    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs",
+    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs scripts/test-provision-9router-speech.mjs scripts/rag/test-rag-pipeline.mjs apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-patches.mjs",
+    "test:rag": "node --test scripts/rag/test-rag-pipeline.mjs",
+    "test:web": "node --test apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs",
+    "test:voice": "node --test infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-patches.mjs scripts/test-provision-9router-speech.mjs",
+    "speech:provision": "node scripts/provision-9router-speech.mjs",
+    "web": "node apps/saul-web/server.mjs",
+    "rag:fetch": "node scripts/rag/fetch-bcs.mjs",
+    "rag:clean": "node scripts/rag/clean-bcs.mjs",
+    "rag:distill": "node scripts/rag/distill-zh.mjs",
+    "rag:ingest": "node scripts/rag/ingest.mjs",
+    "rag:reindex": "node scripts/rag/ingest.mjs --reindex",
+    "rag:query": "node scripts/rag/query-test.mjs",
     "init": "node scripts/init-saul.mjs",
     "check:secrets": "node scripts/check-secrets.mjs"
   }

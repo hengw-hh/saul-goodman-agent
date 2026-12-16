@@ -1,0 +1,16 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createAsrServer,MAX_BODY } from './asr-bridge.mjs';
+
+const KEY='bridge-secret-that-is-long-enough-for-test';
+function wav(id=0){const b=Buffer.alloc(48);b.write('RIFF');b.write('WAVE',8);b.write('fmt ',12);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(16000,24);b.writeUInt32LE(32000,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(4,40);b[44]=id;return b;}
+async function fixture(options={}){const server=createAsrServer({bridgeKey:KEY,upstreamKey:'upstream-secret-long-enough',fetchFn:async()=>new Response(JSON.stringify({output:{text:'test transcript'}}),{status:200}),convert:async b=>b,...options});server.listen(0,'127.0.0.1');await once(server,'listening');const base=`http://127.0.0.1:${server.address().port}`;return {server,base,close:()=>new Promise(r=>server.close(r))};}
+function form(id=0){const f=new FormData();f.set('model','saul-asr');f.set('file',new Blob([wav(id)],{type:'audio/wav'}),'audio.wav');return f;}
+async function ask(base,{key=KEY,body=form(),headers={}}={}){return fetch(`${base}/v1/audio/transcriptions`,{method:'POST',headers:{...(key?{authorization:`Bearer ${key}`} :{}),...headers},body});}
+
+test('ASR authentication, multipart validation, payload cap and safe logs',async()=>{let logs=[];const x=await fixture({log:s=>logs.push(s)});try{assert.equal((await ask(x.base,{key:'bad'})).status,401);const large=new FormData();large.set('model','saul-asr');large.set('file',new Blob([Buffer.alloc(MAX_BODY)],{type:'audio/wav'}),'large.wav');assert.equal((await ask(x.base,{body:large})).status,413);const f=new FormData();f.set('model','saul-asr');f.set('file',new Blob(['not audio'],{type:'text/plain'}),'x.txt');assert.equal((await ask(x.base,{body:f})).status,415);const good=await ask(x.base);assert.equal(good.status,200);assert.deepEqual(await good.json(),{text:'test transcript'});assert.ok(logs.every(s=>!s.includes('bridge-secret')&&!s.includes('upstream-secret')&&!s.includes('test transcript')));}finally{await x.close();}});
+
+test('ASR caches identical audio and coalesces simultaneous work',async()=>{let calls=0,release;const gate=new Promise(r=>release=r);const x=await fixture({fetchFn:async()=>{calls++;await gate;return new Response(JSON.stringify({output:{text:'cached result'}}));}});try{const a=ask(x.base),b=ask(x.base);await new Promise(r=>setTimeout(r,30));release();const [ra,rb]=await Promise.all([a,b]);assert.equal(ra.status,200);assert.equal(rb.status,200);assert.equal(calls,1);await (await ask(x.base)).arrayBuffer();assert.equal(calls,1);}finally{release?.();await x.close();}});
+
+test('ASR limits concurrent unique transcriptions to eight',async()=>{let unblock;const gate=new Promise(r=>unblock=r);let serial=0;const x=await fixture({fetchFn:async()=>{serial++;await gate;return new Response(JSON.stringify({output:{text:'ok'}}));}});try{const pending=Array.from({length:9},(_,i)=>ask(x.base,{body:form(i+1)}));await new Promise(r=>setTimeout(r,40));unblock();const responses=await Promise.all(pending);assert.equal(responses.filter(r=>r.status===503).length,1);assert.equal(serial,8);}finally{unblock?.();await x.close();}});

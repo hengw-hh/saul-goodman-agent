@@ -1,0 +1,421 @@
+import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+import { chatKind } from './remember.js';
+
+export const SAUL_TTS_MODEL = 'saul-tts';
+export const SAUL_DEFAULT_VOICE = 'saul-v1';
+export const MAX_SPEECH_TEXT_CHARS = 1200;
+export const MAX_SPEECH_AUDIO_BYTES = 12 * 1024 * 1024;
+export const DEFAULT_SPEECH_TIMEOUT_MS = 65_000;
+
+export type SaulSpeechStyle = 'default' | 'pitch' | 'courtroom' | 'witty' | 'serious' | 'empathetic';
+export type SaulAudioFormat = 'opus' | 'mp3' | 'wav';
+
+export const SAUL_SPEECH_STYLES = new Set<SaulSpeechStyle>([
+  'default',
+  'pitch',
+  'courtroom',
+  'witty',
+  'serious',
+  'empathetic',
+]);
+
+const MIME_BY_FORMAT: Record<SaulAudioFormat, string> = {
+  opus: 'audio/ogg; codecs=opus',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+};
+
+export interface SaulVoiceConfig {
+  voiceEnabled?: boolean;
+  ttsBaseUrl?: string;
+  ttsModel?: string;
+  ttsVoice?: string;
+  ttsTimeoutMs?: number;
+  apiKey?: string;
+  fetchImpl?: typeof globalThis.fetch;
+}
+
+export type SaulSpeechResult =
+  | {
+      ok: true;
+      audio: Buffer;
+      format: SaulAudioFormat;
+      mimeType: string;
+      durationMs?: number;
+      providerModel: string;
+      synthMs: number;
+    }
+  | {
+      ok: false;
+      fallback: 'text_fallback';
+      reason:
+        | 'empty_text'
+        | 'no_english_text'
+        | 'text_too_long'
+        | 'invalid_style'
+        | 'route_invalid'
+        | 'credential_unavailable'
+        | 'deadline_exceeded'
+        | 'provider_failed'
+        | 'audio_invalid';
+      synthMs: number;
+    };
+
+export const BILINGUAL_REPLY_RULE = [
+  '【MANDATORY SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. ALL replies are primarily in English: Whether the user writes in Chinese or English, for everyday chat, legal/contract analysis, memory confirmations, or iconic scenes—and EVEN IF earlier turns in this conversation were Chinese-only—you MUST write your FULL, complete response in natural American English as Saul Goodman under "**English:**". Put all key analysis, actionable steps, jokes, and conclusions in English; NEVER write just a 1-2 sentence English teaser while hiding the real answer in Chinese.',
+  '2. Matching Chinese visible text is also mandatory: Immediately after the English reply, add "**中文：**" with a complete, matching idiomatic Chinese version in Saul Goodman\'s voice so every visible reply contains both full English and full Chinese.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO raw Markdown tables or bare URLs inside the English section.',
+  '4. NEVER reply in Chinese only.',
+].join('\n');
+
+export const TURN_BILINGUAL_REMINDER =
+  '[Mandatory Reply Format — overrides any prior Chinese-only turns: Write your FULL, complete Saul Goodman answer in natural American English under "**English:**" (no Chinese, no HTML tags, no stage-direction parentheses), followed by the complete matching Chinese translation under "**中文：**". Never output Chinese-only.]';
+
+export const VOICE_RULE = [
+  '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
+  '1. Voice output is strictly English-only: downstream TTS extracts ONLY the "**English:**" section for Saul\'s English voice, so write spoken-friendly rhythmic American English there.',
+  '2. Iconic scenes (late-night TV commercial, S03E05 Chicanery 1216 hearing, S05E08 Bagman desert walk, nail-salon cucumber water, Omaha Cinnabon Gene, courtroom confession): call saul_recall first to ground facts accurately, then perform the full scene in English under "**English:**" with matching Chinese under "**中文：**". Never fabricate plot facts.',
+  '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
+].join('\n');
+
+/** Pick the most fitting Saul Fish Audio delivery style from bilingual text/scene cues. */
+export function selectSaulSpeechStyle(text: string, hint?: string): SaulSpeechStyle {
+  if (hint && SAUL_SPEECH_STYLES.has(hint as SaulSpeechStyle)) return hint as SaulSpeechStyle;
+  const s = String(text ?? '');
+  if (/(better call saul|showtime|constitution|have rights|commercial|statue of liberty|505-503-4455|宪法|广告|咨询费|自由女神)/iu.test(s)) return 'pitch';
+  if (/(chicanery|1216|magna carta|bar hearing|courtroom|objection|deposition|breach|听证会|法庭|大宪章|举证|驳回|反对|违约条款|催款函)/iu.test(s)) return 'courtroom';
+  if (/(omaha|cinnabon|gene takavic|chuck|bagman|desert|86 years|james mcgill|奥马哈|肉桂卷|吉恩|查克|沙漠|守寡|86年|我是吉米)/iu.test(s)) return 'serious';
+  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米)/iu.test(s)) return 'witty';
+  if (/(breathe|sky isn't falling|landlord|deposit|sandpiper|unfair|别急|深呼吸|天还没塌|押金|欺负|委屈|养老院)/iu.test(s)) return 'empathetic';
+  return 'default';
+}
+
+/** Parse exact Ogg Opus playback duration in ms from the last OggS page granule position (48 kHz). */
+export function oggOpusDurationMs(audio: Buffer): number | undefined {
+  const idx = audio.lastIndexOf('OggS');
+  if (idx < 0 || idx + 14 > audio.length) return undefined;
+  const granule = audio.readBigInt64LE(idx + 6);
+  if (granule <= 0n) return undefined;
+  return Math.round(Number(granule) / 48);
+}
+
+export function detectAudioFormat(audio: Buffer): SaulAudioFormat | null {
+  if (!Buffer.isBuffer(audio) || audio.length < 32) return null;
+  if (audio.subarray(0, 4).toString('ascii') === 'OggS') return 'opus';
+  if (
+    audio.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    audio.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return 'wav';
+  }
+  if (
+    audio.subarray(0, 3).toString('ascii') === 'ID3' ||
+    (audio[0] === 0xff && (audio[1] & 0xe0) === 0xe0)
+  ) {
+    return 'mp3';
+  }
+  return null;
+}
+
+const CJK_CHAR_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/u;
+const CJK_AND_FULLWIDTH_RE = /[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]+/gu;
+const ENGLISH_WORD_RE = /[A-Za-z]{2,}/u;
+const EN_HEADER_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu;
+const EN_HEADER_ONLY_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*$/iu;
+const ZH_HEADER_RE = /^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu;
+
+export function containsCjk(text: string): boolean {
+  return CJK_CHAR_RE.test(String(text ?? ''));
+}
+
+/** Strip Markdown, code blocks, raw URLs, and inline bracketed tags so cloud TTS never reads syntax aloud. */
+export function stripMarkdownForTts(raw: string): string {
+  return String(raw ?? '')
+    .replace(/```[\s\S]*?```/gu, '\n')
+    .replace(/`([^`]+)`/gu, '$1')
+    .replace(/!\[[^\]]*\]\([^)]+\)/gu, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
+    .replace(/https?:\/\/\S+/gu, ' ')
+    .replace(/<\|[^|]*\|>/gu, ' ')
+    .replace(/<\/?[a-z][a-z0-9-]*(?:\s[^>]*)?>/giu, ' ')
+    .replace(/\[[^[\]\r\n]{1,40}\]/gu, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gmu, '')
+    .replace(/^\s*(?:[-*+>]+|\d+[.)])\s+/gmu, '')
+    .replace(/^\s*([-*_])(\s*\1){2,}\s*$/gmu, '')
+    .replace(/[*_~]+/gu, '')
+    .replace(/[ \t]+/gu, ' ')
+    .replace(/\n{2,}/gu, '\n')
+    .trim();
+}
+
+function cleanEnglishSpeechLine(line: string): string {
+  return line
+    .replace(/（[^（）\r\n]{1,80}）/gu, ' ')
+    .replace(/\([^()\r\n]{1,60}\)/gu, (m) =>
+      CJK_CHAR_RE.test(m) || /^\((?:pauses?|smiles?|grins?|laughs?|chuckles?|sighs?|winks?|leans?\b|points?\b|taps?\b|whisper|aside|beat\b|dramatic)/iu.test(m)
+        ? ' '
+        : m,
+    )
+    .replace(CJK_AND_FULLWIDTH_RE, ' ')
+    .replace(/——+/gu, ' — ')
+    .replace(/…+/gu, '...')
+    .replace(/\bHHM\b/gu, 'H H M')
+    .replace(/\bABQ\b/gu, 'Albuquerque')
+    .replace(/[“”]/gu, '"')
+    .replace(/[‘’]/gu, "'")
+    .replace(/^[.,;:!?—\-\s]+(?=[A-Za-z0-9"'])/u, '')
+    .replace(/\s+([.,;:!?])/gu, '$1')
+    .replace(/[ \t]{2,}/gu, ' ')
+    .trim();
+}
+
+/**
+ * Extract pure English spoken speech from bilingual Saul replies.
+ * Drops Chinese sections, bilingual labels (English:/中文：), stage directions, and any stray CJK characters.
+ * Returns empty string if no speakable English text is present.
+ */
+export function extractEnglishForTts(raw: string): string {
+  const cleaned = stripMarkdownForTts(raw);
+  if (!cleaned) return '';
+
+  const lines = cleaned.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
+  const pureEnglishLines: string[] = [];
+  let inChineseSection = false;
+
+  for (const originalLine of lines) {
+    if (ZH_HEADER_RE.test(originalLine)) {
+      inChineseSection = true;
+      continue;
+    }
+    if (EN_HEADER_ONLY_RE.test(originalLine)) {
+      inChineseSection = false;
+      continue;
+    }
+    let line = originalLine;
+    if (EN_HEADER_RE.test(line)) {
+      inChineseSection = false;
+      line = line.replace(EN_HEADER_RE, '').trim();
+      if (!line) continue;
+    }
+    if (inChineseSection) {
+      // Stay inside an explicit Chinese section until an explicit English header resumes it.
+      continue;
+    }
+    if (!CJK_CHAR_RE.test(line) && ENGLISH_WORD_RE.test(line)) {
+      const normalized = cleanEnglishSpeechLine(line);
+      if (normalized && ENGLISH_WORD_RE.test(normalized)) {
+        pureEnglishLines.push(normalized);
+      }
+    }
+  }
+
+  let result = pureEnglishLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
+  if (!result) {
+    // Fallback for single-line mixed replies: strip Chinese sections/characters and keep clean English segments.
+    const fallbackLines: string[] = [];
+    for (const originalLine of lines) {
+      if (ZH_HEADER_RE.test(originalLine)) break;
+      const withoutLabel = originalLine.replace(EN_HEADER_RE, '');
+      const normalized = cleanEnglishSpeechLine(withoutLabel);
+      if (normalized && ENGLISH_WORD_RE.test(normalized)) {
+        fallbackLines.push(normalized);
+      }
+    }
+    result = fallbackLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
+  }
+
+  // Final hard guard: guarantee zero CJK characters and at least one real English word.
+  result = result.replace(CJK_AND_FULLWIDTH_RE, ' ').replace(/\s{2,}/gu, ' ').trim();
+  if (!result || CJK_CHAR_RE.test(result) || !ENGLISH_WORD_RE.test(result)) {
+    return '';
+  }
+  return result;
+}
+
+export function normalizeSaulSpeechText(raw: string): string {
+  return extractEnglishForTts(raw);
+}
+
+function resolveTtsRoute(
+  apiConfig: Record<string, unknown> | undefined,
+  overrides: SaulVoiceConfig,
+  env: NodeJS.ProcessEnv,
+): { baseUrl: string; apiKey: string | undefined; model: string; voice: string; timeoutMs: number } | null {
+  const openaiCfg = (
+    (apiConfig?.tts as Record<string, unknown> | undefined)?.providers as Record<string, unknown> | undefined
+  )?.openai as Record<string, unknown> | undefined;
+
+  const baseUrl =
+    overrides.ttsBaseUrl ??
+    (typeof openaiCfg?.baseUrl === 'string' ? openaiCfg.baseUrl : undefined) ??
+    env.SAUL_TTS_BASE_URL;
+  if (!baseUrl || !/^https?:\/\//u.test(baseUrl)) return null;
+
+  let apiKey = overrides.apiKey;
+  if (!apiKey) {
+    const cred = openaiCfg?.apiKey;
+    if (typeof cred === 'string' && cred.trim()) {
+      apiKey = cred.trim();
+    } else if (cred && typeof cred === 'object' && (cred as Record<string, unknown>).source === 'env') {
+      const id = String((cred as Record<string, unknown>).id ?? '');
+      apiKey = id ? env[id] : undefined;
+    } else {
+      apiKey = env.SAUL_9ROUTER_API_KEY;
+    }
+  }
+
+  const model =
+    overrides.ttsModel ??
+    (typeof openaiCfg?.model === 'string' ? openaiCfg.model : undefined) ??
+    SAUL_TTS_MODEL;
+  const voice =
+    overrides.ttsVoice ??
+    (typeof openaiCfg?.voice === 'string' ? openaiCfg.voice : undefined) ??
+    SAUL_DEFAULT_VOICE;
+  const timeoutMs = overrides.ttsTimeoutMs ?? DEFAULT_SPEECH_TIMEOUT_MS;
+  return { baseUrl: baseUrl.replace(/\/+$/u, ''), apiKey, model, voice, timeoutMs };
+}
+
+/**
+ * Deterministic Saul speech synthesis against 9Router's OpenAI-compatible `/audio/speech` route.
+ * Always degrades gracefully with `{ ok: false, fallback: 'text_fallback' }` so chat text never fails.
+ */
+export async function synthesizeSaulSpeech(params: {
+  text: string;
+  style?: SaulSpeechStyle;
+  format?: SaulAudioFormat;
+  deadlineAt?: number;
+  apiConfig?: Record<string, unknown>;
+  voiceConfig?: SaulVoiceConfig;
+  env?: NodeJS.ProcessEnv;
+  logger?: Pick<OpenClawPluginApi['logger'], 'info' | 'warn'>;
+}): Promise<SaulSpeechResult> {
+  const started = Date.now();
+  const style = params.style ?? 'default';
+  if (!SAUL_SPEECH_STYLES.has(style)) {
+    return { ok: false, fallback: 'text_fallback', reason: 'invalid_style', synthMs: Date.now() - started };
+  }
+
+  const stripped = stripMarkdownForTts(params.text);
+  if (!stripped) {
+    return { ok: false, fallback: 'text_fallback', reason: 'empty_text', synthMs: Date.now() - started };
+  }
+  const normalized = normalizeSaulSpeechText(params.text);
+  if (!normalized) {
+    return { ok: false, fallback: 'text_fallback', reason: 'no_english_text', synthMs: Date.now() - started };
+  }
+  if (normalized.length > MAX_SPEECH_TEXT_CHARS) {
+    return { ok: false, fallback: 'text_fallback', reason: 'text_too_long', synthMs: Date.now() - started };
+  }
+
+  const voiceConfig = params.voiceConfig ?? {};
+  const env = params.env ?? process.env;
+  const route = resolveTtsRoute(params.apiConfig, voiceConfig, env);
+  if (!route) {
+    return { ok: false, fallback: 'text_fallback', reason: 'route_invalid', synthMs: Date.now() - started };
+  }
+  if (!route.apiKey || route.apiKey === 'replace-via-init-saul') {
+    return { ok: false, fallback: 'text_fallback', reason: 'credential_unavailable', synthMs: Date.now() - started };
+  }
+
+  const remaining = params.deadlineAt ? params.deadlineAt - Date.now() : route.timeoutMs;
+  const timeoutMs = Math.min(route.timeoutMs, remaining);
+  if (timeoutMs <= 0) {
+    return { ok: false, fallback: 'text_fallback', reason: 'deadline_exceeded', synthMs: Date.now() - started };
+  }
+
+  const format: SaulAudioFormat = params.format ?? 'opus';
+  const fetchImpl = voiceConfig.fetchImpl ?? globalThis.fetch;
+
+  let response: Response;
+  try {
+    response = await fetchImpl(`${route.baseUrl}/audio/speech`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Authorization: `Bearer ${route.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: route.model,
+        voice: route.voice,
+        input: normalized,
+        response_format: format,
+        style,
+      }),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      ok: false,
+      fallback: 'text_fallback',
+      reason: isTimeout ? 'deadline_exceeded' : 'provider_failed',
+      synthMs: Date.now() - started,
+    };
+  }
+
+  if (!response.ok || !response.headers.get('content-type')?.startsWith('audio/')) {
+    return { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: Date.now() - started };
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_SPEECH_AUDIO_BYTES) {
+        return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: Date.now() - started };
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+
+  const audio = Buffer.concat(chunks);
+  const detected = detectAudioFormat(audio);
+  if (!detected) {
+    return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
+  }
+
+  const synthMs = Date.now() - started;
+  const providerModel = response.headers.get('x-saul-tts-provider')?.trim() || route.model;
+  const durationMs = detected === 'opus' ? oggOpusDurationMs(audio) : undefined;
+  // Never log raw text, audio bytes, keys, or upstream voice IDs.
+  params.logger?.info(
+    `saul_speech ok model=${providerModel} format=${detected} style=${style} bytes=${audio.length}${
+      durationMs !== undefined ? ` audioMs=${durationMs}` : ''
+    } synthMs=${synthMs}`,
+  );
+  return {
+    ok: true,
+    audio,
+    format: detected,
+    mimeType: MIME_BY_FORMAT[detected],
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    providerModel,
+    synthMs,
+  };
+}
+
+export function registerSaulVoice(api: OpenClawPluginApi, voiceConfig: SaulVoiceConfig = {}): void {
+  api.on('before_prompt_build', (_event, context) => {
+    const sessionKey = context.sessionKey;
+    if (!sessionKey || chatKind(sessionKey) === 'other') return;
+    const includeVoiceRules = voiceConfig.voiceEnabled !== false;
+    return {
+      appendSystemContext: includeVoiceRules ? `${BILINGUAL_REPLY_RULE}\n\n${VOICE_RULE}` : BILINGUAL_REPLY_RULE,
+      prependContext: TURN_BILINGUAL_REMINDER,
+    };
+  });
+}

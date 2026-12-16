@@ -14,6 +14,14 @@ COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/sau
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills
-RUN mkdir -p /home/node/.openclaw/workspace \
+COPY infra/openclaw/ffmpeg-clean-env.cjs /usr/local/lib/saul/ffmpeg-clean-env.cjs
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/libexec/saul /home/node/.openclaw/workspace /home/node/.openclaw/rag \
+    && mv /usr/bin/ffmpeg /usr/libexec/saul/ffmpeg.real \
+    && mv /usr/bin/ffprobe /usr/libexec/saul/ffprobe.real \
+    && cp /usr/local/lib/saul/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
+    && cp /usr/local/lib/saul/ffmpeg-clean-env.cjs /usr/bin/ffprobe \
+    && chmod 0755 /usr/bin/ffmpeg /usr/bin/ffprobe \
     && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul
 USER node

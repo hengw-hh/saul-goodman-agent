@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="night">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="description" content="Law Offices of Saul Goodman & Associates — Better Call Saul! A Saul Goodman agent console." />
+  <title>Better Call Saul! · Law Offices of Saul Goodman &amp; Associates</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <!-- Reusable SVG symbols: emblem, scales, stamp -->
+  <svg class="sr-defs" aria-hidden="true" focusable="false" width="0" height="0">
+    <defs>
+      <path id="emblem-arc-top" d="M 22 100 A 78 78 0 0 1 178 100" />
+      <path id="emblem-arc-bottom" d="M 30 104 A 70 70 0 0 0 170 104" />
+      <symbol id="i-scales" viewBox="0 0 64 64">
+        <g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M32 8v46M20 56h24M12 18h40" />
+          <circle cx="32" cy="8" r="3" fill="currentColor" />
+          <path d="M12 18 4 36h16zM52 18l-8 18h16z" />
+          <path d="M4 36a8 5 0 0 0 16 0M44 36a8 5 0 0 0 16 0" />
+        </g>
+      </symbol>
+      <symbol id="i-liberty" viewBox="0 0 64 96">
+        <g fill="currentColor">
+          <!-- torch + flame -->
+          <path d="M40 4c3 4 4 7 1 11-2-2-4-5-1-11z" />
+          <rect x="38" y="15" width="5" height="4" rx="1" />
+          <path d="M39 19h3l-1 20h-2z" />
+          <!-- crown rays -->
+          <path d="M22 22l-6-8 8 5zM27 19l-2-10 4 9zM33 19l3-10-1 10zM37 23l7-6-5 8z" />
+          <!-- head -->
+          <circle cx="30" cy="27" r="6" />
+          <!-- robe -->
+          <path d="M24 33c-6 4-9 16-10 28-1 10 1 20 2 26h28c2-8 3-20 1-32-1-8-4-14-8-18l-3 2-1 6-4-3z" />
+          <!-- raised arm -->
+          <path d="M36 34l3-15h3l-1 18z" />
+          <!-- tablet -->
+          <path d="M18 44l8-2 2 12-8 2z" opacity=".55" />
+          <!-- pedestal -->
+          <rect x="12" y="87" width="36" height="5" rx="1" />
+        </g>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <!-- ============ CASE FILES SIDEBAR ============ -->
+    <aside class="sidebar" id="sidebar" aria-label="客户卷宗柜 Case Files">
+      <div class="sidebar__head">
+        <div class="cabinet-label">
+          <span class="cabinet-label__plate">CASE FILES</span>
+          <span class="cabinet-label__sub">客户卷宗柜 · DRAWER A–Z</span>
+        </div>
+        <button class="btn btn--stamp" id="newCaseBtn" type="button" title="新建案件卷宗">
+          <span aria-hidden="true">＋</span> 新建卷宗
+        </button>
+      </div>
+
+      <nav class="case-list" id="caseList" aria-label="案件卷宗列表"></nav>
+
+      <section class="quick" aria-labelledby="quickTitle">
+        <h2 class="quick__title" id="quickTitle"><span class="mono">INTAKE //</span> 快捷案情开场</h2>
+        <div class="quick__grid" id="quickGrid"></div>
+      </section>
+
+      <aside class="notice" aria-label="律所告示">
+        <div class="notice__pin" aria-hidden="true"></div>
+        <p class="notice__en">Cucumber Water<br />for Customer Only!</p>
+        <p class="notice__zh">黄瓜水仅限付费客户</p>
+        <p class="notice__fine mono">— Mgmt. · Suite 160</p>
+      </aside>
+    </aside>
+    <div class="scrim" id="scrim" hidden></div>
+
+    <!-- ============ MAIN ============ -->
+    <div class="main">
+      <header class="masthead">
+        <button class="btn btn--icon drawer-toggle" id="drawerToggle" type="button" aria-label="打开客户卷宗柜" aria-controls="sidebar" aria-expanded="false">
+          <span class="hamburger" aria-hidden="true"></span>
+        </button>
+
+        <a class="brand" href="/" aria-label="Law Offices of Saul Goodman & Associates">
+          <svg class="emblem" viewBox="0 0 200 200" role="img" aria-labelledby="emblemTitle">
+            <title id="emblemTitle">Law Offices of Saul Goodman &amp; Associates emblem</title>
+            <circle cx="100" cy="100" r="96" class="emblem__ring" />
+            <circle cx="100" cy="100" r="88" class="emblem__ring-inner" />
+            <circle cx="100" cy="100" r="58" class="emblem__core" />
+            <text class="emblem__arc"><textPath href="#emblem-arc-top" startOffset="50%" text-anchor="middle">LAW OFFICES OF SAUL GOODMAN</textPath></text>
+            <text class="emblem__arc emblem__arc--bottom"><textPath href="#emblem-arc-bottom" startOffset="50%" text-anchor="middle">★ &amp; ASSOCIATES ★</textPath></text>
+            <use href="#i-liberty" x="72" y="50" width="40" height="72" class="emblem__liberty" />
+            <use href="#i-scales" x="106" y="78" width="30" height="30" class="emblem__scales" />
+            <text x="100" y="146" text-anchor="middle" class="emblem__est">EST. ABQ · NM</text>
+          </svg>
+          <span class="brand__text">
+            <span class="brand__kicker">Law Offices of</span>
+            <span class="brand__name">Saul Goodman <em>&amp; Associates</em></span>
+            <span class="brand__tag"><strong>Better Call Saul!</strong> <span class="mono">(505) 503-4455</span></span>
+          </span>
+        </a>
+
+        <div class="masthead__right">
+          <div class="neon" id="neon" data-state="checking" role="status" aria-live="polite">
+            <span class="neon__tube" aria-hidden="true"></span>
+            <span class="neon__text" id="neonText">CHECKING · 正在开门</span>
+          </div>
+          <button class="btn btn--ghost" id="themeBtn" type="button" title="切换主题：深夜律所 / 牛皮纸卷宗">
+            <span aria-hidden="true">◐</span> <span class="hide-sm" id="themeLabel">牛皮纸</span>
+          </button>
+          <button class="btn btn--ghost" id="settingsBtn" type="button" title="律所设置">
+            <span aria-hidden="true">⚙</span> <span class="hide-sm">设置</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Case header strip -->
+      <section class="docket" aria-label="当前卷宗">
+        <div class="docket__left">
+          <span class="docket__file mono" id="caseFileNo">FILE #ABQ-2004-SG</span>
+          <h1 class="docket__title" id="caseTitle">Owner 私密卷宗</h1>
+          <span class="docket__meta mono" id="caseMeta">agent:main:main</span>
+        </div>
+        <div class="docket__right">
+          <span class="chip chip--demo" id="demoChip" hidden>DEMO · 演示模式</span>
+          <button class="btn btn--ghost" id="exportBtn" type="button" title="导出本案卷宗 (.md)">
+            <span aria-hidden="true">⤓</span> <span class="hide-sm">导出卷宗 .md</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Conversation -->
+      <main class="thread" id="thread" aria-live="polite" aria-label="对话记录">
+        <div class="thread__inner" id="threadInner"></div>
+      </main>
+
+      <!-- Composer -->
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="composer__paper">
+          <label class="composer__label mono" for="input">CLIENT STATEMENT · 客户陈述</label>
+          <textarea id="input" rows="2" maxlength="8000" placeholder="“说吧，你遇到什么麻烦了？” —— Enter 发送，Shift+Enter 换行"></textarea>
+          <div class="composer__bar">
+            <span class="composer__hint mono" id="composerHint">Attorney–client privilege applies*</span>
+            <div class="composer__actions">
+              <button class="btn btn--ghost btn--mic" id="micBtn" type="button" title="语音输入（最长 60 秒）" aria-label="语音输入">🎤</button>
+              <button class="btn btn--ghost" id="stopBtn" type="button" hidden><span aria-hidden="true">■</span> 停止</button>
+              <button class="btn btn--primary" id="sendBtn" type="submit"><span>Better Call Saul</span> <span aria-hidden="true">➜</span></button>
+            </div>
+          </div>
+        </div>
+        <p class="composer__fine">*Saul 的回复仅供娱乐与参考，不构成法律意见。真遇到官司，请咨询有执照的律师。</p>
+      </form>
+    </div>
+  </div>
+
+  <!-- ============ SETTINGS DIALOG ============ -->
+  <dialog class="dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="dialog__card" id="settingsForm">
+      <header class="dialog__head">
+        <span class="mono dialog__file">FORM SG-505 · OFFICE SETTINGS</span>
+        <h2 id="settingsTitle">律所设置</h2>
+        <button class="btn btn--icon" value="cancel" type="submit" aria-label="关闭">✕</button>
+      </header>
+
+      <section class="dialog__section">
+        <h3>网关状态</h3>
+        <dl class="status-grid" id="statusGrid">
+          <dt>OpenClaw 网关</dt><dd id="stGateway">—</dd>
+          <dt>Gateway Token</dt><dd id="stToken">—</dd>
+          <dt>9Router 模型</dt><dd id="stModel">—</dd>
+          <dt>Web 端口</dt><dd id="stPort" class="mono">—</dd>
+        </dl>
+        <div class="dialog__row">
+          <button class="btn btn--ghost" type="button" id="recheckBtn">↻ 重新检查</button>
+          <a class="btn btn--ghost" id="controlUiLink" href="http://127.0.0.1:18799/" target="_blank" rel="noopener noreferrer">↗ OpenClaw Control UI (18799)</a>
+        </div>
+      </section>
+
+      <section class="dialog__section">
+        <h3>演示模式</h3>
+        <label class="switch">
+          <input type="checkbox" id="demoToggle" />
+          <span class="switch__track" aria-hidden="true"><span class="switch__thumb"></span></span>
+          <span>Demo Mode —— 未配置模型 Key 时，也能体验 Saul 风格流式回复</span>
+        </label>
+      </section>
+
+      <section class="dialog__section">
+        <h3>自定义网关 Token</h3>
+        <p class="dialog__help">留空则使用服务端 <code>OPENCLAW_GATEWAY_TOKEN</code> / <code>infra/.env</code>。填写后仅保存在本标签页（sessionStorage），随请求头 <code>x-saul-gateway-token</code> 发给本机代理，服务端不会回显。</p>
+        <div class="dialog__row">
+          <input type="password" id="tokenInput" class="input mono" placeholder="••••••••" autocomplete="off" spellcheck="false" />
+          <button class="btn btn--ghost" type="button" id="tokenClearBtn">清除</button>
+        </div>
+      </section>
+
+      <footer class="dialog__foot">
+        <span class="mono dialog__fine">S’all good, man.</span>
+        <button class="btn btn--primary" type="submit" value="save" id="settingsSave">保存 · 盖章生效</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

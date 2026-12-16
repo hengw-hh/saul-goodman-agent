@@ -38,6 +38,13 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
         enabled: true,
         allowedOrigins: [`http://127.0.0.1:${openclawPort}`, `http://localhost:${openclawPort}`],
       },
+      http: {
+        endpoints: {
+          chatCompletions: {
+            enabled: true,
+          },
+        },
+      },
     },
     agents: {
       defaults: {
@@ -64,11 +71,33 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
             },
           ],
         },
+        openai: {
+          baseUrl: 'http://nine-router:20128/v1',
+          apiKey: { source: 'env', provider: 'default', id: 'SAUL_9ROUTER_API_KEY' },
+          request: { allowPrivateNetwork: true },
+          models: [],
+        },
       },
     },
     tools: {
       profile: 'minimal',
-      alsoAllow: ['saul_remember'],
+      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup'],
+      deny: ['tts', 'message'],
+      media: {
+        models: [
+          {
+            provider: 'openai',
+            model: 'saul-asr',
+            baseUrl: 'http://nine-router:20128/v1',
+            capabilities: ['audio'],
+          },
+        ],
+        audio: {
+          enabled: true,
+          maxBytes: 6291456,
+          timeoutSeconds: 90,
+        },
+      },
     },
     plugins: {
       enabled: true,
@@ -76,11 +105,36 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
       entries: {
         saul: {
           enabled: true,
-          config: { timezoneOffsetHours: 8 },
+          config: {
+            timezoneOffsetHours: 8,
+            ragDbPath: '/home/node/.openclaw/rag/saul-rag.sqlite',
+            ragTopK: 2,
+            ragMinScore: 0.46,
+            ragMinVectorScore: 0.47,
+            voiceEnabled: true,
+            ttsBaseUrl: 'http://nine-router:20128/v1',
+            ttsModel: 'saul-tts',
+            ttsVoice: 'saul-v1',
+          },
         },
       },
     },
-    tts: { auto: 'off' },
+    tts: {
+      auto: 'off',
+      mode: 'final',
+      modelOverrides: { enabled: false },
+      maxTextLength: 1200,
+      timeoutMs: 120000,
+      providers: {
+        openai: {
+          baseUrl: 'http://nine-router:20128/v1',
+          apiKey: { source: 'env', provider: 'default', id: 'SAUL_9ROUTER_API_KEY' },
+          model: 'saul-tts',
+          voice: 'saul-v1',
+          responseFormat: 'opus',
+        },
+      },
+    },
   };
 }
 
@@ -112,6 +166,7 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
 
   await mkdir(dirname(env), { recursive: true });
   await mkdir(workspace, { recursive: true, mode: 0o700 });
+  await mkdir(join(local, 'rag'), { recursive: true, mode: 0o700 });
 
   const created = [];
   try {
@@ -125,6 +180,21 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       OPENCLAW_GATEWAY_TOKEN: randomFn(),
       SAUL_9ROUTER_API_KEY: '',
       TIMEZONE: 'Asia/Shanghai',
+      SAUL_EMBEDDING_BASE_URL: 'http://host.docker.internal:11434/v1',
+      SAUL_EMBEDDING_API_KEY: 'ollama',
+      SAUL_EMBEDDING_MODEL: 'bge-m3',
+      SAUL_DISTILL_BASE_URL: 'http://127.0.0.1:11434/v1',
+      SAUL_DISTILL_API_KEY: 'ollama',
+      SAUL_DISTILL_MODEL: 'qwen2.5:3b',
+      SAUL_ASR_BRIDGE_ENABLED: '0',
+      SAUL_TTS_BRIDGE_ENABLED: '0',
+      SAUL_ASR_MODEL: 'qwen-audio-3.0-asr-flash',
+      SAUL_DASHSCOPE_ASR_URL: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+      SAUL_DASHSCOPE_API_KEY: '',
+      SAUL_ASR_BRIDGE_KEY: randomFn(),
+      SAUL_TTS_BRIDGE_KEY: randomFn(),
+      SAUL_FISH_AUDIO_API_KEY: '',
+      SAUL_TTS_FISH_VOICE_ID: '',
     };
     await writeNew(
       env,

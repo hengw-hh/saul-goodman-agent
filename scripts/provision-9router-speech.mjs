@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+// Idempotent 9Router speech control-plane provisioner (zero external dependencies).
+// Registers Saul's ASR bridge (`saul-asr`), Fish Audio TTS provider, and TTS bridge (`saul-tts`)
+// inside 9Router using local `infra/.env` credentials without ever printing secrets.
+
+import { readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const PLACEHOLDERS = new Set(['', 'replace-via-init-saul', 'changeme', 'replace-me']);
+
+export function parseEnv(text) {
+  const out = {};
+  for (const raw of String(text ?? '').split(/\r?\n/u)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/u, '$2');
+    out[key] = val;
+  }
+  return out;
+}
+
+function usable(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return PLACEHOLDERS.has(trimmed) ? undefined : trimmed;
+}
+
+async function login9Router(baseUrl, password, fetchImpl) {
+  const res = await fetchImpl(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) throw new Error(`9router_login_failed:${res.status}`);
+  const setCookies =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : [res.headers.get('set-cookie')].filter(Boolean);
+  const cookie = setCookies.map((c) => c.split(';')[0]).join('; ');
+  if (!cookie) throw new Error('9router_login_missing_cookie');
+  return cookie;
+}
+
+async function ensureProvider(baseUrl, authHeaders, { provider, name, apiKey, providerSpecificData }, fetchImpl) {
+  const listRes = await fetchImpl(`${baseUrl}/api/providers`, { headers: authHeaders });
+  if (!listRes.ok) throw new Error(`9router_list_providers_failed:${listRes.status}`);
+  const data = await listRes.json();
+  const list = data.connections ?? data.providers ?? (Array.isArray(data) ? data : []);
+  const existing = list.find((item) => item.provider === provider && item.name === name);
+  if (existing) return { action: 'kept', id: existing.id, provider, name };
+
+  const createRes = await fetchImpl(`${baseUrl}/api/providers`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      provider,
+      name,
+      apiKey,
+      ...(providerSpecificData ? { providerSpecificData } : {}),
+    }),
+  });
+  if (!createRes.ok) throw new Error(`9router_create_provider_failed:${provider}:${createRes.status}`);
+  const created = await createRes.json();
+  return { action: 'created', id: created.id ?? created.connection?.id ?? 'ok', provider, name };
+}
+
+async function ensureAlias(baseUrl, authHeaders, { alias, model }, fetchImpl) {
+  const res = await fetchImpl(`${baseUrl}/api/models/alias`, {
+    method: 'PUT',
+    headers: authHeaders,
+    body: JSON.stringify({ alias, model }),
+  });
+  if (!res.ok) throw new Error(`9router_alias_failed:${alias}:${res.status}`);
+  return { alias, model };
+}
+
+export async function provisionSpeech({
+  envPath = join(ROOT, 'infra', '.env'),
+  envOverrides = {},
+  fetchImpl = globalThis.fetch,
+  log = console.log,
+} = {}) {
+  const fileText = await readFile(envPath, 'utf8').catch(() => '');
+  const env = { ...parseEnv(fileText), ...envOverrides };
+
+  const port = env.NINE_ROUTER_PORT || '20138';
+  const baseUrl = (env.NINE_ROUTER_ADMIN_URL || `http://127.0.0.1:${port}`).replace(/\/+$/u, '');
+  const password = usable(env.NINE_ROUTER_INITIAL_PASSWORD);
+  if (!password) throw new Error('missing_9router_initial_password');
+
+  const cookie = await login9Router(baseUrl, password, fetchImpl);
+  const authHeaders = { 'Content-Type': 'application/json', Cookie: cookie };
+
+  const summary = { providers: [], aliases: [], skipped: [] };
+
+  // 1. Self-hosted ASR bridge (`saul-asr` -> 127.0.0.1:20129 inside 9Router container).
+  const asrBridgeKey = usable(env.SAUL_ASR_BRIDGE_KEY);
+  const asrModel = usable(env.SAUL_ASR_MODEL) || 'qwen-audio-3.0-asr-flash';
+  const asrBridgePort = env.SAUL_ASR_BRIDGE_PORT || '20129';
+  if (asrBridgeKey) {
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: 'selfhosted-stt',
+          name: 'Saul ASR Bridge',
+          apiKey: asrBridgeKey,
+          providerSpecificData: { baseUrl: `http://127.0.0.1:${asrBridgePort}/v1/audio/transcriptions` },
+        },
+        fetchImpl,
+      ),
+    );
+    summary.aliases.push(
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-asr', model: `selfhosted-stt/${asrModel}` }, fetchImpl),
+    );
+  } else {
+    summary.skipped.push('saul-asr (SAUL_ASR_BRIDGE_KEY missing)');
+  }
+
+  // 2. Fish Audio cloud provider (optional until user supplies SAUL_FISH_AUDIO_API_KEY).
+  const fishKey = usable(env.SAUL_FISH_AUDIO_API_KEY);
+  if (fishKey) {
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: 'fish-audio',
+          name: 'Saul Fish Audio',
+          apiKey: fishKey,
+        },
+        fetchImpl,
+      ),
+    );
+  } else {
+    summary.skipped.push('fish-audio (SAUL_FISH_AUDIO_API_KEY missing)');
+  }
+
+  // 3. Self-hosted TTS bridge (`saul-tts` -> 127.0.0.1:20130 inside 9Router container).
+  const ttsBridgeKey = usable(env.SAUL_TTS_BRIDGE_KEY);
+  const ttsBridgePort = env.SAUL_TTS_BRIDGE_PORT || '20130';
+  if (ttsBridgeKey) {
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: 'selfhosted-tts',
+          name: 'Saul TTS Bridge',
+          apiKey: ttsBridgeKey,
+          providerSpecificData: { baseUrl: `http://127.0.0.1:${ttsBridgePort}/v1/audio/speech` },
+        },
+        fetchImpl,
+      ),
+    );
+    summary.aliases.push(
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-tts', model: 'selfhosted-tts/saul-tts/saul-v1' }, fetchImpl),
+    );
+  } else {
+    summary.skipped.push('saul-tts (SAUL_TTS_BRIDGE_KEY missing)');
+  }
+
+  log(
+    `[speech-provision] providers=${summary.providers.length} aliases=${summary.aliases.length} skipped=${summary.skipped.length}`,
+  );
+  return summary;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await provisionSpeech();
+}

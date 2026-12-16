@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+import { chmod,readdir,readFile,stat,writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+export const MARKER='saul-9router-selfhosted-tts-style-v1';
+const VERSION='0.6.1',SIGNATURE='"selfhosted-tts"';
+export function patchSource(source){if(source.includes(MARKER))return source;if(!source.includes(SIGNATURE))throw Error('selfhosted_tts_provider_anchor_missing');const before='async synthesize(a,b,c,e="mp3"){',after='async synthesize(a,b,c,e="mp3",k={}){';if(source.split(before).length-1!==1)throw Error('selfhosted_tts_signature_drift');let r=source.replace(before,after);if(r.split('input:a,response_format:e})').length-1!==1)throw Error('selfhosted_tts_body_anchor_drift');r=r.replace('input:a,response_format:e})','input:a,response_format:e,...k?.style?{style:k.style}:{} })');return `/* ${MARKER} package=${VERSION} */\n${r}`;}
+async function walk(d){let out=[];for(const e of await readdir(d,{withFileTypes:true})){if(e.name==='node_modules')continue;const p=join(d,e.name);if(e.isDirectory())out.push(...await walk(p));else if(e.isFile()&&p.endsWith('.js'))out.push(p);}return out;}
+export async function install(root){const pkg=JSON.parse(await readFile(join(root,'package.json'),'utf8'));if(pkg.version!==VERSION)throw Error(`9router_version_mismatch:${pkg.version}`);const found=[];for(const p of await walk(root)){const s=await readFile(p,'utf8');if(s.includes(MARKER))return p;if(s.includes(SIGNATURE)&&s.includes('input:a,response_format:e})'))found.push([p,s]);}if(found.length!==1)throw Error(`selfhosted_tts_bundle_count:${found.length}`);const [p,s]=found[0],mode=(await stat(p)).mode&0o777;await writeFile(p,patchSource(s));await chmod(p,mode);return p;}
+if(import.meta.url===pathToFileURL(process.argv[1]||'').href){const root=process.argv[process.argv.indexOf('--root')+1];if(!root)throw Error('usage: patch-selfhosted-tts-style.mjs --root PATH');console.log(`SAUL_TTS_STYLE=patched:${await install(root)}`);}
