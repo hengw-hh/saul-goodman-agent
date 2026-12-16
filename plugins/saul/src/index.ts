@@ -2,7 +2,7 @@ import { definePluginEntry } from 'openclaw/plugin-sdk/core';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
-import { registerSaulVoice, type SaulVoiceConfig } from './voice.js';
+import { registerSaulVoice, type SaulVoiceConfig, type SaulWhatsAppVoicePolicy } from './voice.js';
 import { registerSaulWebLookup } from './web-lookup.js';
 import { registerSaulWhatsAppDelivery } from './whatsapp-delivery.js';
 
@@ -18,6 +18,7 @@ interface SaulPluginRawConfig {
   ttsBaseUrl?: string;
   ttsModel?: string;
   ttsVoice?: string;
+  whatsappVoicePolicy?: SaulWhatsAppVoicePolicy;
 }
 
 const saulPluginConfigSchema = {
@@ -35,6 +36,7 @@ const saulPluginConfigSchema = {
       ttsBaseUrl: { type: 'string', minLength: 1 },
       ttsModel: { type: 'string', minLength: 1 },
       ttsVoice: { type: 'string', minLength: 1 },
+      whatsappVoicePolicy: { type: 'string', enum: ['always', 'on_demand', 'voice_only', 'off'] },
     },
     additionalProperties: false,
   },
@@ -65,6 +67,7 @@ const entry = definePluginEntry({
       ...(rawConfig.ttsBaseUrl ? { ttsBaseUrl: rawConfig.ttsBaseUrl } : {}),
       ...(rawConfig.ttsModel ? { ttsModel: rawConfig.ttsModel } : {}),
       ...(rawConfig.ttsVoice ? { ttsVoice: rawConfig.ttsVoice } : {}),
+      ...(rawConfig.whatsappVoicePolicy ? { whatsappVoicePolicy: rawConfig.whatsappVoicePolicy } : {}),
     };
     registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
     registerSaulRecall(api, { ragConfig });

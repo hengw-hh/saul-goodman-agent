@@ -55,6 +55,15 @@
       "ttsVoice": {
         "type": "string",
         "minLength": 1
+      },
+      "whatsappVoicePolicy": {
+        "type": "string",
+        "enum": [
+          "always",
+          "on_demand",
+          "voice_only",
+          "off"
+        ]
       }
     },
     "additionalProperties": false

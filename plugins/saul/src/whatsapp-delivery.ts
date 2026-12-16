@@ -7,11 +7,22 @@ import {
   synthesizeSaulSpeech,
   type SaulSpeechResult,
   type SaulVoiceConfig,
+  type SaulWhatsAppVoicePolicy,
 } from './voice.js';
 
 export const DELIVERY_BOUNDARY_GLOBAL = '__saulDeliveryBoundaryV1';
 
-export type WhatsAppVoicePolicy = 'on_demand' | 'always' | 'voice_only' | 'off';
+export type WhatsAppVoicePolicy = SaulWhatsAppVoicePolicy;
+
+const VALID_VOICE_POLICIES = new Set<WhatsAppVoicePolicy>(['always', 'on_demand', 'voice_only', 'off']);
+
+export function resolveWhatsAppVoicePolicy(raw?: string): WhatsAppVoicePolicy {
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (VALID_VOICE_POLICIES.has(normalized as WhatsAppVoicePolicy)) {
+    return normalized as WhatsAppVoicePolicy;
+  }
+  return 'always';
+}
 
 export interface WhatsAppDeliveryReceipt {
   messageId?: string;
@@ -47,9 +58,12 @@ const SETTLED_MAX = 1024;
 const SETTLED_TTL_MS = 30 * 60_000;
 
 /**
- * Smart on-demand voice policy for WhatsApp:
- * - Inbound voice note -> ALWAYS attach English PTT voice note + bilingual text.
- * - Inbound text -> attach voice note when user explicitly asks for voice/reading/iconic scene reenactment.
+ * WhatsApp outbound voice policy:
+ * - Default ('always'): ALWAYS attach Saul's pure-English Opus PTT voice note first, followed by full bilingual text,
+ *   for both direct messages and @-mentioned group replies.
+ * - 'on_demand': attach voice on inbound voice notes or explicit voice/iconic-scene requests.
+ * - 'voice_only': attach voice only when the inbound turn itself was a voice note.
+ * - 'off': never attach voice notes (text only).
  */
 export function shouldAttachWhatsAppVoice(params: {
   inboundVoice: boolean;
@@ -57,7 +71,7 @@ export function shouldAttachWhatsAppVoice(params: {
   replyText?: string;
   policy?: WhatsAppVoicePolicy;
 }): boolean {
-  const policy = params.policy ?? 'on_demand';
+  const policy = resolveWhatsAppVoicePolicy(params.policy);
   if (policy === 'off') return false;
   if (policy === 'always') return true;
   if (params.inboundVoice) return true;
@@ -147,13 +161,17 @@ export function createSaulWhatsAppDeliveryBoundary(
         }
         settledTurns.set(deliveryKey, { at: now });
 
+        const effectiveEnv = deps.env ?? process.env;
+        const effectivePolicy = resolveWhatsAppVoicePolicy(
+          deps.voicePolicy ?? voiceConfig.whatsappVoicePolicy ?? effectiveEnv.SAUL_WHATSAPP_VOICE_POLICY,
+        );
         const wantVoice =
           voiceConfig.voiceEnabled !== false &&
           shouldAttachWhatsAppVoice({
             inboundVoice: port.inboundVoice,
             userPrompt: promptHint,
             replyText,
-            policy: deps.voicePolicy ?? 'on_demand',
+            policy: effectivePolicy,
           });
 
         let voiceOutcome: 'sent' | 'skipped' | 'text_fallback' = 'skipped';
@@ -210,7 +228,7 @@ export function createSaulWhatsAppDeliveryBoundary(
         }
 
         api.logger.info(
-          `saul_whatsapp delivered inboundVoice=${port.inboundVoice} voice=${voiceOutcome} textSent=true`,
+          `saul_whatsapp delivered policy=${effectivePolicy} inboundVoice=${port.inboundVoice} voice=${voiceOutcome} textSent=true`,
         );
         return { visibleReplySent: visible };
       };

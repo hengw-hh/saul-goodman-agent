@@ -5,6 +5,7 @@ import {
   createSaulWhatsAppDeliveryBoundary,
   DELIVERY_BOUNDARY_GLOBAL,
   registerSaulWhatsAppDelivery,
+  resolveWhatsAppVoicePolicy,
   shouldAttachWhatsAppVoice,
   type WhatsAppDeliveryPort,
 } from '../src/whatsapp-delivery.js';
@@ -36,13 +37,25 @@ test('computeWaveformBins normalizes 16-bit PCM into 64 WhatsApp amplitude bins'
   assert.equal(await opusWaveform(Buffer.from('too-short')), undefined);
 });
 
-test('shouldAttachWhatsAppVoice implements smart on-demand voice policy', () => {
+test('shouldAttachWhatsAppVoice defaults to always and supports on_demand/voice_only/off overrides', () => {
+  // Default policy is 'always': text DMs, voice DMs, and @-mentioned group replies all attach voice.
+  assert.equal(resolveWhatsAppVoicePolicy(undefined), 'always');
+  assert.equal(resolveWhatsAppVoicePolicy('invalid-policy'), 'always');
+  assert.equal(resolveWhatsAppVoicePolicy('on_demand'), 'on_demand');
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？' }), true);
   assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '复刻一下电视广告名场面' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: 'Read it aloud in Saul voice' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？' }), false);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '普通文字问题', policy: 'always' }), true);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '' }), true);
+
+  // Explicit on_demand override preserves smart on-demand behavior
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', policy: 'on_demand' }), true);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来', policy: 'on_demand' }), true);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '复刻一下电视广告名场面', policy: 'on_demand' }), true);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: 'Read it aloud in Saul voice', policy: 'on_demand' }), true);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？', policy: 'on_demand' }), false);
+
+  // Explicit voice_only and off overrides
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来', policy: 'voice_only' }), false);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', policy: 'voice_only' }), true);
   assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: '语音', policy: 'off' }), false);
 });
 
@@ -126,21 +139,71 @@ test('WhatsApp delivery sends English PTT voice note with waveform first, then b
   assert.equal(logs.some((l) => l.includes('Did you know') || l.includes('5055034455')), false);
 });
 
-test('WhatsApp delivery skips TTS for ordinary text turns and degrades to text_fallback when TTS fails', async () => {
+test('WhatsApp delivery defaults to always attaching English PTT voice on text DM & group replies, and supports on_demand + text_fallback', async () => {
   let ttsCalls = 0;
+  const order: string[] = [];
   const sentTexts: string[] = [];
-  const boundary = createSaulWhatsAppDeliveryBoundary(
+  const fakeWaveform = Uint8Array.from({ length: 64 }, (_, i) => i);
+
+  // 1. Default ('always') boundary sends English PTT voice note first even on ordinary text DM & @-mentioned group reply
+  const defaultBoundary = createSaulWhatsAppDeliveryBoundary(
     { logger: { info: () => {}, warn: () => {}, error: () => {} } },
     { voiceEnabled: true },
     {
       synthesizeFn: async () => {
         ttsCalls++;
+        return {
+          ok: true,
+          audio: makeFakeOggOpus(),
+          format: 'opus',
+          mimeType: 'audio/ogg; codecs=opus',
+          durationMs: 2000,
+          providerModel: 'fish-audio/s3-pro-free',
+          synthMs: 12,
+        };
+      },
+      waveformFn: async () => fakeWaveform,
+    },
+  );
+  const groupTextPort: WhatsAppDeliveryPort = {
+    sessionKey: 'agent:main:whatsapp:group:120363000000000000@g.us',
+    accountId: 'default',
+    conversationId: '120363000000000000@g.us',
+    messageId: 'msg-group-text-always',
+    inboundVoice: false,
+    inboundText: '@Saul 房东突然涨租怎么办？',
+    sendText: async (t) => {
+      order.push('text');
+      sentTexts.push(t);
+      return { messageId: 'ok-group-text' };
+    },
+    sendVoice: async () => {
+      order.push('voice');
+      return { messageId: 'ok-group-voice' };
+    },
+    start: () => {},
+    stop: () => {},
+  };
+  const pDefault = defaultBoundary.createWhatsAppPlan(groupTextPort);
+  await pDefault.delivery.deliver({ text: '**English:**\nCheck your lease first.\n\n**中文：**\n先看租约。' }, { kind: 'final' });
+  assert.equal(ttsCalls, 1);
+  assert.deepEqual(order, ['voice', 'text']);
+  assert.equal(sentTexts.length, 1);
+
+  // 2. Explicit env SAUL_WHATSAPP_VOICE_POLICY=on_demand skips TTS on ordinary text turns and degrades to text_fallback on TTS failure
+  let onDemandTtsCalls = 0;
+  const onDemandBoundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { voiceEnabled: true },
+    {
+      env: { SAUL_WHATSAPP_VOICE_POLICY: 'on_demand' },
+      synthesizeFn: async () => {
+        onDemandTtsCalls++;
         return { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: 10 };
       },
     },
   );
 
-  // 1. Ordinary text turn -> skips TTS completely, sends bilingual text directly
   const textPort: WhatsAppDeliveryPort = {
     sessionKey: 'agent:main:whatsapp:direct:+15055034455',
     accountId: 'default',
@@ -153,27 +216,27 @@ test('WhatsApp delivery skips TTS for ordinary text turns and degrades to text_f
       return { messageId: 'ok-1' };
     },
     sendVoice: async () => {
-      throw new Error('should not send voice on ordinary text turn');
+      throw new Error('should not send voice on ordinary text turn under on_demand');
     },
     start: () => {},
     stop: () => {},
   };
-  const p1 = boundary.createWhatsAppPlan(textPort);
+  const p1 = onDemandBoundary.createWhatsAppPlan(textPort);
   await p1.delivery.deliver({ text: '**English:**\nCheck your lease.\n\n**中文：**\n先看租约。' }, { kind: 'final' });
-  assert.equal(ttsCalls, 0);
-  assert.equal(sentTexts.length, 1);
+  assert.equal(onDemandTtsCalls, 0);
+  assert.equal(sentTexts.length, 2);
 
-  // 2. Inbound voice turn when TTS fails -> gracefully falls back to bilingual text
+  // 3. Inbound voice turn when TTS fails -> gracefully falls back to bilingual text
   const voiceFailPort: WhatsAppDeliveryPort = {
     ...textPort,
     messageId: 'msg-voice-fail',
     inboundVoice: true,
   };
-  const p2 = boundary.createWhatsAppPlan(voiceFailPort);
+  const p2 = onDemandBoundary.createWhatsAppPlan(voiceFailPort);
   const res2 = await p2.delivery.deliver({ text: '**English:**\nStill got your back.\n\n**中文：**\n照样罩着你。' }, { kind: 'final' });
-  assert.equal(ttsCalls, 1);
+  assert.equal(onDemandTtsCalls, 1);
   assert.equal(res2.visibleReplySent, true);
-  assert.equal(sentTexts.length, 2);
+  assert.equal(sentTexts.length, 3);
 });
 
 test('registerSaulWhatsAppDelivery binds global boundary and captures prompt hints via before_prompt_build', async () => {
@@ -185,7 +248,7 @@ test('registerSaulWhatsAppDelivery binds global boundary and captures prompt hin
     },
   };
   let ttsCalled = false;
-  registerSaulWhatsAppDelivery(fakeApi as never, { voiceEnabled: true }, {
+  registerSaulWhatsAppDelivery(fakeApi as never, { voiceEnabled: true, whatsappVoicePolicy: 'on_demand' }, {
     synthesizeFn: async () => {
       ttsCalled = true;
       return { ok: true, audio: makeFakeOggOpus(), format: 'opus', mimeType: 'audio/ogg; codecs=opus', providerModel: 'saul-tts', synthMs: 5 };
