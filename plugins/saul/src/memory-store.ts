@@ -50,6 +50,7 @@ export type RememberResult =
       file: string;
       scope: MemoryScope;
       compacted?: boolean;
+      evicted?: string[];
       removed?: number;
       provenance: ProvenanceStatus;
     }
@@ -175,21 +176,27 @@ function sectionSize(bullets: string[]): number {
   return bullets.reduce((total, bullet) => total + bullet.length + 1, 0);
 }
 
-/** Fold the oldest dated bullets into one compressed line until the section fits. */
-export function compactBullets(bullets: string[], budget: number): { bullets: string[]; compacted: boolean } {
+/** Fold the oldest dated bullets into one compressed line until the section fits, returning evicted entries for cold archival. */
+export function compactBullets(
+  bullets: string[],
+  budget: number,
+): { bullets: string[]; compacted: boolean; evicted: string[] } {
   let list = [...bullets];
   let compacted = false;
+  const evicted: string[] = [];
   while (sectionSize(list) > budget && list.length > 1) {
     compacted = true;
     const hasDigest = list[0]?.startsWith(COMPACT_PREFIX) === true;
     const digest = hasDigest ? list.shift()!.slice(COMPACT_PREFIX.length) : '';
     const oldest = list.shift()!;
-    let merged = [digest, bulletText(oldest)].filter(Boolean).join('；');
+    const oldestClean = bulletText(oldest);
+    if (oldestClean) evicted.push(oldestClean);
+    let merged = [digest, oldestClean].filter(Boolean).join('；');
     const maxDigestLen = COMPACT_LINE_MAX - COMPACT_PREFIX.length;
     if (merged.length > maxDigestLen) merged = merged.slice(merged.length - maxDigestLen);
     list = [`${COMPACT_PREFIX}${merged}`, ...list];
   }
-  return { bullets: list, compacted };
+  return { bullets: list, compacted, evicted };
 }
 
 function dateStamp(now: Date, timezoneOffsetHours = 8): string {
@@ -286,6 +293,7 @@ export function rememberFact(request: RememberRequest): Promise<RememberResult> 
       const section = splitSection(before);
       let bullets = section.bullets;
       let compacted = false;
+      let evicted: string[] = [];
       let removed: number | undefined;
 
       if (request.action === 'forget') {
@@ -310,6 +318,7 @@ export function rememberFact(request: RememberRequest): Promise<RememberResult> 
         const fitted = compactBullets(bullets, SECTION_BUDGET[request.scope]);
         bullets = fitted.bullets;
         compacted = fitted.compacted;
+        evicted = fitted.evicted;
       }
 
       const after = assemble(section, bullets);
@@ -360,6 +369,7 @@ export function rememberFact(request: RememberRequest): Promise<RememberResult> 
         scope: request.scope,
         provenance,
         ...(compacted ? { compacted: true } : {}),
+        ...(evicted.length > 0 ? { evicted } : {}),
         ...(removed !== undefined ? { removed } : {}),
       };
     }

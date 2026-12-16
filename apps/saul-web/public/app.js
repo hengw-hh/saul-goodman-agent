@@ -1,0 +1,710 @@
+// Saul Web — main controller. No frameworks, no innerHTML with untrusted data.
+import { renderMarkdown } from './markdown.js';
+import { QUICK_CASES, demoReplyFor, streamDemo } from './demo.js';
+import { loadCabinet, saveCabinet, newCase, loadSettings, saveSettings, getToken, setToken } from './store.js';
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  html: document.documentElement,
+  sidebar: $('sidebar'),
+  scrim: $('scrim'),
+  drawerToggle: $('drawerToggle'),
+  caseList: $('caseList'),
+  quickGrid: $('quickGrid'),
+  newCaseBtn: $('newCaseBtn'),
+  neon: $('neon'),
+  neonText: $('neonText'),
+  themeBtn: $('themeBtn'),
+  themeLabel: $('themeLabel'),
+  settingsBtn: $('settingsBtn'),
+  caseFileNo: $('caseFileNo'),
+  caseTitle: $('caseTitle'),
+  caseMeta: $('caseMeta'),
+  demoChip: $('demoChip'),
+  exportBtn: $('exportBtn'),
+  thread: $('thread'),
+  threadInner: $('threadInner'),
+  composer: $('composer'),
+  input: $('input'),
+  sendBtn: $('sendBtn'),
+  stopBtn: $('stopBtn'),
+  composerHint: $('composerHint'),
+  dialog: $('settingsDialog'),
+  settingsForm: $('settingsForm'),
+  stGateway: $('stGateway'),
+  stToken: $('stToken'),
+  stModel: $('stModel'),
+  stPort: $('stPort'),
+  recheckBtn: $('recheckBtn'),
+  controlUiLink: $('controlUiLink'),
+  demoToggle: $('demoToggle'),
+  tokenInput: $('tokenInput'),
+  tokenClearBtn: $('tokenClearBtn'),
+  toast: $('toast'),
+};
+
+const state = {
+  cabinet: loadCabinet(),
+  settings: loadSettings(),
+  health: null,
+  stream: null, // { controller, caseId }
+};
+
+/* ---------------- helpers ---------------- */
+
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'text') node.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+    else if (k === 'dataset') Object.assign(node.dataset, v);
+    else node.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+function activeCase() {
+  return state.cabinet.cases.find((c) => c.id === state.cabinet.activeId) ?? state.cabinet.cases[0];
+}
+
+function persist() {
+  saveCabinet(state.cabinet);
+}
+
+function fmtTime(ts) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+let toastTimer;
+function toast(msg) {
+  els.toast.textContent = msg;
+  els.toast.hidden = false;
+  els.toast.classList.remove('is-out');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    els.toast.classList.add('is-out');
+    setTimeout(() => (els.toast.hidden = true), 250);
+  }, 2200);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制到剪贴板 · Copied!');
+  } catch {
+    const ta = h('textarea', { class: 'sr-only' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast('已复制');
+  }
+}
+
+/* ---------------- theme & settings ---------------- */
+
+function applyTheme() {
+  els.html.dataset.theme = state.settings.theme;
+  els.themeLabel.textContent = state.settings.theme === 'night' ? '牛皮纸' : '深夜';
+}
+
+function applyDemo() {
+  els.demoChip.hidden = !state.settings.demo;
+  els.composerHint.textContent = state.settings.demo
+    ? 'DEMO MODE · 脚本回复，未调用真实模型'
+    : 'Attorney–client privilege applies*';
+}
+
+/* ---------------- health / neon ---------------- */
+
+async function checkHealth() {
+  if (!state.health) {
+    els.neon.dataset.state = 'checking';
+    els.neonText.textContent = 'CHECKING · 正在开门';
+    els.neonText.dataset.short = '…';
+  }
+  try {
+    const r = await fetch('/api/health', { cache: 'no-store' });
+    state.health = await r.json();
+  } catch {
+    state.health = { ok: false, gatewayOk: false, modelConfigured: false, tokenConfigured: false };
+  }
+  renderHealth();
+}
+
+function renderHealth() {
+  const hh = state.health ?? {};
+  const open = Boolean(hh.gatewayOk);
+  els.neon.dataset.state = open ? 'open' : 'offline';
+  els.neonText.textContent = open ? 'OPEN · 律所营业中' : 'OFFLINE · 暂未接入网关';
+  els.neonText.dataset.short = open ? 'OPEN' : 'OFFLINE';
+  els.neon.title = open
+    ? `OpenClaw 网关在线${hh.modelConfigured ? '' : '（9Router Key 未配置）'}`
+    : '未检测到 OpenClaw 网关，可在设置中开启演示模式';
+
+  const yes = (ok, a, b) => h('span', { class: `pill ${ok ? 'pill--ok' : 'pill--warn'}`, text: ok ? a : b });
+  els.stGateway.replaceChildren(yes(open, '在线 · /healthz OK', '离线'));
+  els.stToken.replaceChildren(
+    getToken() ? yes(true, '使用本页自定义 Token', '') : yes(hh.tokenConfigured, '服务端已配置', '未配置'),
+  );
+  els.stModel.replaceChildren(yes(hh.modelConfigured, 'SAUL_9ROUTER_API_KEY 已配置', '未配置（可用演示模式）'));
+  els.stPort.textContent = hh.port ? String(hh.port) : '—';
+  if (typeof hh.controlUiUrl === 'string' && /^https?:\/\//u.test(hh.controlUiUrl)) {
+    els.controlUiLink.href = hh.controlUiUrl;
+  }
+}
+
+/* ---------------- sidebar ---------------- */
+
+function renderCases() {
+  const active = activeCase();
+  const items = state.cabinet.cases.map((c) => {
+    const isActive = c.id === active.id;
+    const count = c.messages.filter((m) => m.role === 'user').length;
+    const title = h('span', { class: 'case__title', text: c.title });
+    const row = h(
+      'div',
+      { class: `case${isActive ? ' is-active' : ''}${c.primary ? ' case--primary' : ''}`, role: 'listitem' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'case__open',
+          'aria-current': isActive ? 'true' : null,
+          onclick: () => switchCase(c.id),
+          ondblclick: () => !c.primary && startRename(c, row),
+        },
+        h('span', { class: 'case__tab mono', text: c.primary ? 'OWNER' : c.fileNo.slice(-4) }),
+        h(
+          'span',
+          { class: 'case__body' },
+          title,
+          h('span', { class: 'case__sub' }, c.primary ? 'Owner 私密卷宗 · 联通 MEMORY.md' : `${count} 条陈述 · 隔离会话`),
+        ),
+      ),
+      h(
+        'span',
+        { class: 'case__tools' },
+        h('button', { type: 'button', class: 'icon-btn', title: '重命名', 'aria-label': `重命名 ${c.title}`, onclick: () => startRename(c, row) }, '✎'),
+        c.primary
+          ? null
+          : h('button', { type: 'button', class: 'icon-btn icon-btn--danger', title: '删除卷宗', 'aria-label': `删除 ${c.title}`, onclick: () => deleteCase(c) }, '🗑'),
+      ),
+    );
+    return row;
+  });
+  els.caseList.replaceChildren(h('div', { role: 'list' }, items));
+}
+
+function startRename(c, row) {
+  const input = h('input', { class: 'input case__rename', maxlength: '80', 'aria-label': '卷宗名称' });
+  input.value = c.title;
+  const body = row.querySelector('.case__title');
+  body.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const commit = (save) => {
+    if (done) return;
+    done = true;
+    const v = input.value.trim();
+    if (save && v) c.title = v.slice(0, 80);
+    persist();
+    renderCases();
+    renderDocket();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') commit(true);
+    if (e.key === 'Escape') commit(false);
+  });
+  input.addEventListener('blur', () => commit(true));
+  input.addEventListener('click', (e) => e.stopPropagation());
+}
+
+function deleteCase(c) {
+  if (c.primary) return;
+  if (!confirm(`销毁卷宗「${c.title}」？本地对话记录将被删除（网关侧会话不受影响）。`)) return;
+  if (state.stream?.caseId === c.id) stopStreaming();
+  state.cabinet.cases = state.cabinet.cases.filter((x) => x.id !== c.id);
+  if (state.cabinet.activeId === c.id) state.cabinet.activeId = state.cabinet.cases[0].id;
+  persist();
+  renderAll();
+  toast('卷宗已送进碎纸机 🗑');
+}
+
+function createCase() {
+  const n = state.cabinet.cases.filter((c) => !c.primary).length + 1;
+  const c = newCase(n);
+  state.cabinet.cases.push(c);
+  state.cabinet.activeId = c.id;
+  persist();
+  renderAll();
+  closeDrawer();
+  els.input.focus();
+  toast(`已立案：${c.sessionKey}`);
+}
+
+function switchCase(id) {
+  if (state.cabinet.activeId === id) return closeDrawer();
+  state.cabinet.activeId = id;
+  persist();
+  renderAll();
+  closeDrawer();
+}
+
+function renderQuick() {
+  els.quickGrid.replaceChildren(
+    ...QUICK_CASES.map((q) =>
+      h(
+        'button',
+        { type: 'button', class: 'qcard', title: q.prompt, onclick: () => useQuick(q) },
+        h('span', { class: 'qcard__icon', 'aria-hidden': 'true', text: q.icon }),
+        h('span', { class: 'qcard__text' }, h('span', { class: 'qcard__tag mono', text: q.tag }), h('span', { class: 'qcard__title', text: q.title })),
+      ),
+    ),
+  );
+}
+
+function useQuick(q) {
+  closeDrawer();
+  if (state.stream) {
+    els.input.value = q.prompt;
+    autoGrow();
+    return toast('Saul 还在说话，案情已填入输入框');
+  }
+  sendMessage(q.prompt);
+}
+
+/* ---------------- docket + thread ---------------- */
+
+function renderDocket() {
+  const c = activeCase();
+  els.caseFileNo.textContent = c.fileNo;
+  els.caseTitle.textContent = c.title;
+  els.caseMeta.textContent = c.primary ? `${c.sessionKey} · Owner 私密 · MEMORY.md` : `${c.sessionKey} · 隔离会话`;
+  document.title = `${c.title} · Better Call Saul!`;
+}
+
+function welcomeCard() {
+  return h(
+    'section',
+    { class: 'welcome' },
+    h(
+      'div',
+      { class: 'billboard' },
+      h('span', { class: 'billboard__bolt', 'aria-hidden': 'true' }),
+      h('p', { class: 'billboard__kicker', text: 'Did you know that you have rights?' }),
+      h('p', { class: 'billboard__line', text: 'The Constitution says you do.' }),
+      h('p', { class: 'billboard__line', text: 'And so do I.' }),
+      h('p', { class: 'billboard__cta', text: 'Better Call Saul!' }),
+      h('p', { class: 'billboard__phone mono', text: '(505) 503-4455' }),
+    ),
+    h(
+      'div',
+      { class: 'welcome__memo' },
+      h('p', {}, h('strong', { text: '欢迎光临律所。' }), ' 美甲店后屋，空调有点吵，但这里的律师从不挂你电话。'),
+      h('p', { text: '从左侧挑一个快捷案情，或者直接把你的麻烦写在下面的陈述纸上。' }),
+      h('p', { class: 'mono welcome__fine', text: 'Suite 160 · 9800 Montgomery Blvd NE · Albuquerque, NM' }),
+    ),
+    h(
+      'div',
+      { class: 'welcome__quick' },
+      QUICK_CASES.map((q) => h('button', { type: 'button', class: 'chip chip--quick', onclick: () => useQuick(q) }, `${q.icon} ${q.title}`)),
+    ),
+  );
+}
+
+function makeMessageTools(msg, isLastAssistant) {
+  return h(
+    'footer',
+    { class: 'msg__tools' },
+    h('button', { type: 'button', class: 'tool', onclick: () => copyText(msg.content) }, '⧉ 复制'),
+    isLastAssistant ? h('button', { type: 'button', class: 'tool', onclick: regenerate }, '↻ 重新生成') : null,
+    msg.error && !state.settings.demo
+      ? h('button', { type: 'button', class: 'tool tool--accent', onclick: () => setDemo(true, true) }, '▶ 开启演示模式')
+      : null,
+    msg.demo ? h('span', { class: 'stamp stamp--demo', text: 'DEMO' }) : null,
+    msg.stopped ? h('span', { class: 'stamp stamp--void', text: 'OBJECTION · 已中止' }) : null,
+  );
+}
+
+function messageNode(c, msg, idx) {
+  const isUser = msg.role === 'user';
+  const isLastAssistant = !isUser && idx === c.messages.length - 1;
+  if (isUser) {
+    return h(
+      'article',
+      { class: 'msg msg--user', dataset: { idx: String(idx) } },
+      h('header', { class: 'msg__head mono' }, h('span', { text: 'CLIENT STATEMENT' }), h('time', { datetime: new Date(msg.ts).toISOString(), text: fmtTime(msg.ts) })),
+      h('div', { class: 'msg__body msg__body--plain', text: msg.content }),
+    );
+  }
+  const body = h('div', { class: 'msg__body md' });
+  if (msg.content) body.append(renderMarkdown(msg.content, { onCopyCode: copyText }));
+  const tools = makeMessageTools(msg, isLastAssistant);
+  return h(
+    'article',
+    { class: `msg msg--saul${msg.error ? ' msg--error' : ''}${msg.pending ? ' is-pending' : ''}`, dataset: { idx: String(idx) } },
+    h(
+      'header',
+      { class: 'msg__head' },
+      h('span', { class: 'msg__who' }, h('span', { 'aria-hidden': 'true', text: '⚖️' }), ' SAUL GOODMAN'),
+      h('span', { class: 'msg__file mono', text: `${c.fileNo} · EXH. ${String(Math.ceil((idx + 1) / 2)).padStart(2, '0')}` }),
+      h('time', { class: 'mono', datetime: new Date(msg.ts).toISOString(), text: fmtTime(msg.ts) }),
+    ),
+    msg.pending && !msg.content ? h('div', { class: 'typing', 'aria-label': 'Saul 正在翻卷宗' }, h('span'), h('span'), h('span'), h('em', { text: ' Saul 正在翻卷宗…' })) : body,
+    msg.pending ? null : tools,
+  );
+}
+
+function scrollThreadToBottom() {
+  els.thread.scrollTo({ top: els.thread.scrollHeight, behavior: 'instant' });
+}
+
+function patchAssistantNode(c, idx, { finalize = false } = {}) {
+  const msg = c.messages[idx];
+  if (!msg) return;
+  const nearBottom = els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 160;
+  const existing = els.threadInner.querySelector(`article.msg[data-idx="${idx}"]`);
+  if (!existing) {
+    els.threadInner.append(messageNode(c, msg, idx));
+    if (nearBottom) scrollThreadToBottom();
+    return;
+  }
+
+  // Update body strictly in-place so the card DOM node never unmounts or replays its CSS entrance animation.
+  let body = existing.querySelector('.msg__body.md');
+  const typing = existing.querySelector('.typing');
+  if (msg.content) {
+    if (!body) {
+      body = h('div', { class: 'msg__body md' });
+      if (typing) typing.replaceWith(body);
+      else existing.append(body);
+    }
+    body.replaceChildren(renderMarkdown(msg.content, { onCopyCode: copyText }));
+  }
+
+  if (finalize) {
+    existing.classList.remove('is-pending');
+    existing.classList.toggle('msg--error', Boolean(msg.error));
+    // Remove stale "重新生成" buttons on earlier assistant messages without re-rendering them.
+    for (const btn of els.threadInner.querySelectorAll('.msg__tools .tool')) {
+      if (btn.textContent?.includes('重新生成')) btn.remove();
+    }
+    const oldFooter = existing.querySelector('footer.msg__tools');
+    const nextFooter = makeMessageTools(msg, idx === c.messages.length - 1);
+    if (oldFooter) oldFooter.replaceWith(nextFooter);
+    else existing.append(nextFooter);
+  }
+
+  if (nearBottom) scrollThreadToBottom();
+}
+
+function renderThread({ keepScroll = false } = {}) {
+  const c = activeCase();
+  const nearBottom = els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 120;
+  if (!c.messages.length) {
+    els.threadInner.replaceChildren(welcomeCard());
+    els.thread.scrollTop = 0;
+    return;
+  }
+  els.threadInner.replaceChildren(...c.messages.map((m, i) => messageNode(c, m, i)));
+  if (!keepScroll || nearBottom) scrollThreadToBottom();
+}
+
+let rafPending = false;
+function scheduleStreamRender(c) {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    if (activeCase().id !== c.id) return;
+    patchAssistantNode(c, c.messages.length - 1);
+  });
+}
+
+function renderAll() {
+  renderCases();
+  renderDocket();
+  const existingWelcome = els.threadInner.querySelector('.welcome');
+  if (existingWelcome) {
+    renderThread();
+  } else {
+    // Append only the new user + pending assistant cards without re-mounting previous messages.
+    const userIdx = c.messages.length - 2;
+    const assistantIdx = c.messages.length - 1;
+    if (userIdx >= 0 && !els.threadInner.querySelector(`article.msg[data-idx="${userIdx}"]`)) {
+      els.threadInner.append(messageNode(c, c.messages[userIdx], userIdx));
+    }
+    els.threadInner.append(messageNode(c, msg, assistantIdx));
+    scrollThreadToBottom();
+  }
+  updateComposer();
+}
+
+/* ---------------- chat ---------------- */
+
+function updateComposer() {
+  const busy = Boolean(state.stream);
+  els.stopBtn.hidden = !busy;
+  els.sendBtn.disabled = busy;
+  els.composer.classList.toggle('is-busy', busy);
+}
+
+function autoGrow() {
+  els.input.style.height = 'auto';
+  els.input.style.height = `${Math.min(els.input.scrollHeight, 220)}px`;
+}
+
+async function sendMessage(text) {
+  const content = String(text ?? '').trim();
+  if (!content || state.stream) return;
+  const c = activeCase();
+  c.messages.push({ role: 'user', content, ts: Date.now() });
+  els.input.value = '';
+  autoGrow();
+  await runAssistant(c);
+}
+
+function regenerate() {
+  if (state.stream) return;
+  const c = activeCase();
+  if (c.messages.at(-1)?.role === 'assistant') {
+    const oldIdx = c.messages.length - 1;
+    c.messages.pop();
+    els.threadInner.querySelector(`article.msg[data-idx="${oldIdx}"]`)?.remove();
+  }
+  if (c.messages.at(-1)?.role !== 'user') return;
+  runAssistant(c);
+}
+
+function stopStreaming() {
+  state.stream?.controller.abort();
+}
+
+async function runAssistant(c) {
+  const history = c.messages.filter((m) => !m.error && m.content).map(({ role, content }) => ({ role, content }));
+  const msg = { role: 'assistant', content: '', ts: Date.now(), pending: true, demo: state.settings.demo };
+  c.messages.push(msg);
+  const controller = new AbortController();
+  state.stream = { controller, caseId: c.id };
+  persist();
+  const existingWelcome = els.threadInner.querySelector('.welcome');
+  if (existingWelcome) {
+    renderThread();
+  } else {
+    // Append only the new user + pending assistant cards without re-mounting previous messages.
+    const userIdx = c.messages.length - 2;
+    const assistantIdx = c.messages.length - 1;
+    if (userIdx >= 0 && !els.threadInner.querySelector(`article.msg[data-idx="${userIdx}"]`)) {
+      els.threadInner.append(messageNode(c, c.messages[userIdx], userIdx));
+    }
+    els.threadInner.append(messageNode(c, msg, assistantIdx));
+    scrollThreadToBottom();
+  }
+  updateComposer();
+
+  const onDelta = (d) => {
+    msg.content += d;
+    scheduleStreamRender(c);
+  };
+
+  try {
+    if (state.settings.demo) {
+      await streamDemo(demoReplyFor(history.at(-1)?.content ?? ''), onDelta, controller.signal);
+    } else {
+      await streamGateway(c.sessionKey, history, onDelta, controller.signal);
+    }
+    if (!msg.content.trim()) throw new Error('网关返回了空回复。Saul 罕见地无话可说。');
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      msg.stopped = true;
+      if (!msg.content) msg.content = '_（客户打断了陈述。Saul 整理了一下领带。）_';
+    } else {
+      msg.error = true;
+      msg.content = `### ⚠️ 庭审暂停\n\n${err?.message ?? String(err)}\n\n> 没接网关也没关系——打开**演示模式**，照样体验 Saul 的嘴皮子。`;
+    }
+  } finally {
+    msg.pending = false;
+    state.stream = null;
+    persist();
+    if (activeCase().id === c.id) patchAssistantNode(c, c.messages.length - 1, { finalize: true });
+    renderCases();
+    updateComposer();
+  }
+}
+
+/** POST /api/chat and parse the OpenAI-compatible SSE stream. */
+async function streamGateway(sessionKey, messages, onDelta, signal) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (token) headers['x-saul-gateway-token'] = token;
+  const res = await fetch('/api/chat', { method: 'POST', headers, body: JSON.stringify({ sessionKey, messages }), signal });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      message = j?.error?.message ?? message;
+      if (j?.error?.detail) message += `\n\n\`上游详情：${String(j.error.detail).replace(/`/gu, "'").slice(0, 300)}\``;
+    } catch {
+      /* non-JSON */
+    }
+    throw new Error(message);
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  let eventName = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).replace(/\r$/u, '');
+      buf = buf.slice(nl + 1);
+      if (!line) {
+        eventName = '';
+        continue;
+      }
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+        continue;
+      }
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') return;
+      let j;
+      try {
+        j = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      if (eventName === 'error' || j.error) {
+        throw new Error(j.error?.message ?? '流式响应中断');
+      }
+      const delta = j.choices?.[0]?.delta?.content ?? j.choices?.[0]?.message?.content ?? '';
+      if (delta) onDelta(delta);
+    }
+  }
+}
+
+/* ---------------- export ---------------- */
+
+function exportCase() {
+  const c = activeCase();
+  if (!c.messages.length) return toast('卷宗还是空的，没东西可导出');
+  const lines = [
+    `# ${c.title}`,
+    '',
+    `- **卷宗编号**：${c.fileNo}`,
+    `- **会话键**：\`${c.sessionKey}\``,
+    `- **导出时间**：${fmtTime(Date.now())}`,
+    '- **律所**：Law Offices of Saul Goodman & Associates · (505) 503-4455',
+    '',
+    '---',
+    '',
+  ];
+  for (const m of c.messages) {
+    lines.push(m.role === 'user' ? `## 🧾 客户陈述 · ${fmtTime(m.ts)}` : `## ⚖️ SAUL GOODMAN · ${fmtTime(m.ts)}${m.demo ? '（演示）' : ''}`);
+    lines.push('', m.content, '');
+  }
+  lines.push('---', '', '*Saul 的回复仅供娱乐与参考，不构成法律意见。*', '');
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const safeName = `${c.fileNo.replace(/[^\w-]+/gu, '_')}_${c.title.replace(/[\\/:*?"<>|\s]+/gu, '_')}`.slice(0, 100);
+  const a = h('a', { href: url, download: `${safeName}.md` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('卷宗已导出 · 记得锁进保险柜');
+}
+
+/* ---------------- drawer (narrow screens) ---------------- */
+
+function openDrawer() {
+  els.sidebar.classList.add('is-open');
+  els.scrim.hidden = false;
+  els.drawerToggle.setAttribute('aria-expanded', 'true');
+}
+function closeDrawer() {
+  els.sidebar.classList.remove('is-open');
+  els.scrim.hidden = true;
+  els.drawerToggle.setAttribute('aria-expanded', 'false');
+}
+
+/* ---------------- settings dialog ---------------- */
+
+function setDemo(on, announce = false) {
+  state.settings.demo = on;
+  saveSettings(state.settings);
+  applyDemo();
+  renderThread({ keepScroll: true });
+  if (announce) toast(on ? '演示模式已开启 · DEMO MODE' : '演示模式已关闭，接入真实网关');
+}
+
+function openSettings() {
+  els.demoToggle.checked = state.settings.demo;
+  els.tokenInput.value = getToken();
+  renderHealth();
+  els.dialog.showModal();
+  checkHealth();
+}
+
+/* ---------------- wire up ---------------- */
+
+els.composer.addEventListener('submit', (e) => {
+  e.preventDefault();
+  sendMessage(els.input.value);
+});
+els.input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendMessage(els.input.value);
+  }
+});
+els.input.addEventListener('input', autoGrow);
+els.stopBtn.addEventListener('click', stopStreaming);
+els.newCaseBtn.addEventListener('click', createCase);
+els.exportBtn.addEventListener('click', exportCase);
+els.drawerToggle.addEventListener('click', () => (els.sidebar.classList.contains('is-open') ? closeDrawer() : openDrawer()));
+els.scrim.addEventListener('click', closeDrawer);
+els.themeBtn.addEventListener('click', () => {
+  state.settings.theme = state.settings.theme === 'night' ? 'kraft' : 'night';
+  saveSettings(state.settings);
+  applyTheme();
+});
+els.settingsBtn.addEventListener('click', openSettings);
+els.recheckBtn.addEventListener('click', checkHealth);
+els.tokenClearBtn.addEventListener('click', () => {
+  els.tokenInput.value = '';
+});
+els.dialog.addEventListener('close', () => {
+  if (els.dialog.returnValue !== 'save') return;
+  setToken(els.tokenInput.value.trim());
+  if (els.demoToggle.checked !== state.settings.demo) setDemo(els.demoToggle.checked);
+  renderHealth();
+  toast('设置已盖章生效 ✅');
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (state.stream) stopStreaming();
+    closeDrawer();
+  }
+});
+
+applyTheme();
+applyDemo();
+renderQuick();
+renderAll();
+checkHealth();
+setInterval(checkHealth, 30_000);

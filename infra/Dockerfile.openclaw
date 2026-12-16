@@ -14,6 +14,6 @@ COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/sau
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills
-RUN mkdir -p /home/node/.openclaw/workspace \
+RUN mkdir -p /home/node/.openclaw/workspace /home/node/.openclaw/rag \
     && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul
 USER node

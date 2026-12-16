@@ -1,11 +1,29 @@
 import { definePluginEntry } from 'openclaw/plugin-sdk/core';
+import type { RagRuntimeConfig } from './rag-runtime.js';
+import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
+
+interface SaulPluginRawConfig {
+  timezoneOffsetHours?: number;
+  ragDbPath?: string;
+  ragTopK?: number;
+  ragMinScore?: number;
+  ragMinVectorScore?: number;
+  embeddingBaseUrl?: string;
+  embeddingModel?: string;
+}
 
 const saulPluginConfigSchema = {
   jsonSchema: {
     type: 'object',
     properties: {
       timezoneOffsetHours: { type: 'integer', minimum: -12, maximum: 14 },
+      ragDbPath: { type: 'string', minLength: 1 },
+      ragTopK: { type: 'integer', minimum: 1, maximum: 3 },
+      ragMinScore: { type: 'number', minimum: 0, maximum: 1 },
+      ragMinVectorScore: { type: 'number', minimum: 0, maximum: 1 },
+      embeddingBaseUrl: { type: 'string', minLength: 1 },
+      embeddingModel: { type: 'string', minLength: 1 },
     },
     additionalProperties: false,
   },
@@ -13,14 +31,26 @@ const saulPluginConfigSchema = {
 
 const entry = definePluginEntry({
   id: 'saul',
-  name: 'Saul Goodman client memory',
-  description: 'Scoped client memory persistence with owner/group isolation and anti-prompt-injection guards.',
+  name: 'Saul Goodman client memory & RAG recall',
+  description:
+    'Scoped client memory persistence (saul_remember), cold-memory archival, and high-similarity canon/memory recall (saul_recall).',
   configSchema: saulPluginConfigSchema,
   register(api) {
-    const rawConfig = (api.pluginConfig ?? {}) as { timezoneOffsetHours?: number };
+    const rawConfig = (api.pluginConfig ?? {}) as SaulPluginRawConfig;
     const timezoneOffsetHours =
       typeof rawConfig.timezoneOffsetHours === 'number' ? rawConfig.timezoneOffsetHours : 8;
-    registerSaulRemember(api, { timezoneOffsetHours });
+    const ragConfig: RagRuntimeConfig = {
+      ...(rawConfig.ragDbPath ? { dbPath: rawConfig.ragDbPath } : {}),
+      ...(typeof rawConfig.ragTopK === 'number' ? { topK: rawConfig.ragTopK } : {}),
+      ...(typeof rawConfig.ragMinScore === 'number' ? { minScore: rawConfig.ragMinScore } : {}),
+      ...(typeof rawConfig.ragMinVectorScore === 'number'
+        ? { minVectorScore: rawConfig.ragMinVectorScore }
+        : {}),
+      ...(rawConfig.embeddingBaseUrl ? { embeddingBaseUrl: rawConfig.embeddingBaseUrl } : {}),
+      ...(rawConfig.embeddingModel ? { embeddingModel: rawConfig.embeddingModel } : {}),
+    };
+    registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
+    registerSaulRecall(api, { ragConfig });
   },
 });
 

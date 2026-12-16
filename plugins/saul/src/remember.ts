@@ -12,6 +12,12 @@ import {
   type ProvenanceMarker,
   type RememberResult,
 } from './memory-store.js';
+import {
+  archiveColdMemories,
+  forgetColdMemories,
+  groupRagNamespace,
+  type RagRuntimeConfig,
+} from './rag-runtime.js';
 
 const RememberParameters = Type.Object(
   {
@@ -70,7 +76,8 @@ export function isTrustedUserOrigin(context: {
 }
 
 /** Tools whose outputs may carry untrusted third-party text; a turn that used one cannot write memory. */
-const UNTRUSTED_RESULT_TOOLS = /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_)/u;
+const UNTRUSTED_RESULT_TOOLS =
+  /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_|saul_recall$)/u;
 
 const TRUST_TTL_MS = 30 * 60 * 1000;
 const TRUST_MAX = 256;
@@ -157,6 +164,8 @@ export interface RememberDependencies {
   markProvenance?: () => Promise<ProvenanceMarker | undefined>;
   now?: () => Date;
   timezoneOffsetHours?: number;
+  ragConfig?: RagRuntimeConfig;
+  env?: NodeJS.ProcessEnv;
 }
 
 /** Per-group isolated memory file under `memory/sessions/`, never shared across groups or DMs. */
@@ -187,6 +196,7 @@ export async function runRemember(
   }
   const isGroup = chatKind(context.sessionKey) === 'group';
   const markProvenance = await (dependencies.markProvenance ?? loadProvenanceMarker)();
+  const nowDate = dependencies.now ? dependencies.now() : new Date();
   const result = await rememberFact({
     workspaceDir: context.workspaceDir!,
     scope,
@@ -198,7 +208,7 @@ export async function runRemember(
           initialHeader: `# 群聊独立卷宗记忆\n\nSession Key: ${context.sessionKey}\n\n`,
         }
       : {}),
-    ...(dependencies.now ? { now: dependencies.now() } : {}),
+    now: nowDate,
     ...(dependencies.timezoneOffsetHours !== undefined
       ? { timezoneOffsetHours: dependencies.timezoneOffsetHours }
       : {}),
@@ -206,6 +216,68 @@ export async function runRemember(
     ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
     markProvenance,
   });
+
+  // Bridge evicted hot bullets & forget actions to isolated SQLite cold memory (best-effort, never breaks hot writes).
+  const ragDbPath =
+    dependencies.ragConfig?.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+  const coldNamespace =
+    isGroup && context.sessionKey
+      ? groupRagNamespace(context.sessionKey)
+      : scope === 'private'
+        ? 'private:owner'
+        : undefined;
+  const coldDocType = isGroup ? 'group_memory' : 'private_memory';
+
+  if (ragDbPath && coldNamespace) {
+    if (result.ok && action === 'add' && result.evicted && result.evicted.length > 0) {
+      try {
+        const archived = await archiveColdMemories({
+          dbPath: ragDbPath,
+          namespace: coldNamespace,
+          docType: coldDocType,
+          bullets: result.evicted,
+          config: dependencies.ragConfig ?? {},
+          env: dependencies.env,
+          nowMs: nowDate.getTime(),
+        });
+        api.logger.info(
+          `saul_remember archived_cold ns=${coldNamespace} archived=${archived.archived} vectorized=${archived.vectorized}`,
+        );
+      } catch (error) {
+        api.logger.warn(
+          `saul_remember cold archive skipped: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } else if (action === 'forget') {
+      try {
+        const coldRemoved = forgetColdMemories({
+          dbPath: ragDbPath,
+          namespace: coldNamespace,
+          query: params.text,
+        });
+        if (coldRemoved > 0) {
+          if (result.ok) {
+            result.removed = (result.removed ?? 0) + coldRemoved;
+          } else if (result.reason === 'not_found') {
+            api.logger.info(`saul_remember ok scope=${scope} action=forget status=forgotten coldRemoved=${coldRemoved}`);
+            return {
+              ok: true,
+              status: 'forgotten',
+              file: `${coldNamespace} (cold archive)`,
+              scope,
+              removed: coldRemoved,
+              provenance: 'unavailable',
+            };
+          }
+        }
+      } catch (error) {
+        api.logger.warn(
+          `saul_remember cold forget skipped: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+
   api.logger.info(
     `saul_remember ${result.ok ? 'ok' : 'refused'} scope=${scope} action=${action} status=${result.status}${
       result.ok ? ` provenance=${result.provenance}` : ` reason=${result.reason}`

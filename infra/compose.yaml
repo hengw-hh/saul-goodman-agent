@@ -49,12 +49,19 @@ services:
       OPENCLAW_CONFIG_PATH: /home/node/.openclaw/openclaw.json
       OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?Run node scripts/init-saul.mjs first}
       SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
+      SAUL_RAG_DB_PATH: /home/node/.openclaw/rag/saul-rag.sqlite
+      SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
+      SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
+      SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
       NODE_ENV: production
       TZ: ${TIMEZONE:-Asia/Shanghai}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - saul-openclaw-state:/home/node/.openclaw
       - ../.local/openclaw.json:/home/node/.openclaw/openclaw.json:ro
       - ../.local/workspace:/home/node/.openclaw/workspace
+      - ../.local/rag:/home/node/.openclaw/rag
     ports:
       - "127.0.0.1:${OPENCLAW_PORT:-18799}:18789"
     networks: [saul-backend]

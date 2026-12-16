@@ -7,7 +7,16 @@
   "scripts": {
     "build": "pnpm --filter @saul/plugin build",
     "typecheck": "pnpm --filter @saul/plugin typecheck",
-    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs",
+    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs scripts/rag/test-rag-pipeline.mjs apps/saul-web/server.test.mjs",
+    "test:rag": "node --test scripts/rag/test-rag-pipeline.mjs",
+    "test:web": "node --test apps/saul-web/server.test.mjs",
+    "web": "node apps/saul-web/server.mjs",
+    "rag:fetch": "node scripts/rag/fetch-bcs.mjs",
+    "rag:clean": "node scripts/rag/clean-bcs.mjs",
+    "rag:distill": "node scripts/rag/distill-zh.mjs",
+    "rag:ingest": "node scripts/rag/ingest.mjs",
+    "rag:reindex": "node scripts/rag/ingest.mjs --reindex",
+    "rag:query": "node scripts/rag/query-test.mjs",
     "init": "node scripts/init-saul.mjs",
     "check:secrets": "node scripts/check-secrets.mjs"
   }
