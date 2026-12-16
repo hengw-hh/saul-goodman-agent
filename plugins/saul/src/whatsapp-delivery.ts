@@ -47,8 +47,6 @@ export interface SaulWhatsAppDeliveryDeps {
   waveformFn?: typeof opusWaveform;
   voicePolicy?: WhatsAppVoicePolicy;
   maxSpeechChars?: number;
-  /** When true, wait for voice synthesis before sending text. Default false (sends text immediately while TTS runs concurrently). */
-  voiceFirst?: boolean;
   apiConfig?: Record<string, unknown>;
   env?: NodeJS.ProcessEnv;
 }
@@ -239,32 +237,30 @@ export function createSaulWhatsAppDeliveryBoundary(
           }
         };
 
-        if (deps.voiceFirst === true) {
-          if (wantVoice) {
-            await sendVoicePayload(await synthesizeVoicePayload());
-          }
+        // Always complete TTS + waveform before sending so English PTT voice and full bilingual
+        // text land back-to-back in one synchronized step (never split by intervening messages).
+        if (wantVoice) {
+          await sendVoicePayload(await synthesizeVoicePayload());
+        }
+
+        const sendPairedText = async () => {
           try {
             await port.sendText(replyText);
-            visible = true;
-          } catch (err) {
-            if (!visible) settledTurns.delete(deliveryKey);
-            throw err;
-          }
-        } else {
-          // Start TTS synthesis concurrently while delivering bilingual text immediately so
-          // time-to-first-visible-reply is not blocked behind cloud TTS synthesis.
-          const voicePromise = wantVoice ? synthesizeVoicePayload() : null;
-          try {
+          } catch (firstErr) {
+            // If voice already went out, retry once after a short pause so a transient socket hiccup
+            // does not leave an orphaned voice-only message without its paired bilingual text.
+            if (voiceOutcome !== 'sent') throw firstErr;
+            await new Promise((r) => setTimeout(r, 300));
             await port.sendText(replyText);
-            visible = true;
-          } catch (err) {
-            if (voicePromise) await voicePromise.catch(() => undefined);
-            if (!visible) settledTurns.delete(deliveryKey);
-            throw err;
           }
-          if (voicePromise) {
-            await sendVoicePayload(await voicePromise);
-          }
+        };
+
+        try {
+          await sendPairedText();
+          visible = true;
+        } catch (err) {
+          if (!visible) settledTurns.delete(deliveryKey);
+          throw err;
         }
 
         api.logger.info(
