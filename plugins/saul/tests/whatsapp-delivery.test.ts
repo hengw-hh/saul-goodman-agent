@@ -59,7 +59,7 @@ test('shouldAttachWhatsAppVoice defaults to always and supports on_demand/voice_
   assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: '语音', policy: 'off' }), false);
 });
 
-test('WhatsApp delivery sends English PTT voice note with waveform first, then bilingual text', async () => {
+test('WhatsApp delivery sends English PTT voice note with waveform first, then paired bilingual text synchronously', async () => {
   const order: string[] = [];
   const sentTexts: string[] = [];
   const sentVoices: Array<{ bytes: number; mimeType: string; bins?: number }> = [];
@@ -335,4 +335,54 @@ test('WhatsApp delivery condenses >1200-char English replies at sentence boundar
   assert.ok(sentTtsInput.length > 350 && sentTtsInput.length <= 900);
   assert.ok(sentTtsInput.endsWith('.'));
   assert.equal(deliveredText, fullReply);
+});
+
+test('WhatsApp delivery keeps voice and text synchronized (never sends text before TTS finishes) and retries transient sendText failure after voice sends', async () => {
+  const events: string[] = [];
+  let textAttempts = 0;
+
+  const boundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { voiceEnabled: true },
+    {
+      synthesizeFn: async () => {
+        events.push('tts_start');
+        await new Promise((r) => setTimeout(r, 30));
+        events.push('tts_done');
+        return {
+          ok: true,
+          audio: makeFakeOggOpus(),
+          format: 'opus',
+          mimeType: 'audio/ogg; codecs=opus',
+          providerModel: 'fish-audio/s3-pro-free',
+          synthMs: 30,
+        };
+      },
+      waveformFn: async () => Uint8Array.from({ length: 64 }, () => 40),
+    },
+  );
+
+  const plan = boundary.createWhatsAppPlan({
+    sessionKey: 'agent:main:whatsapp:group:120363000000000000@g.us',
+    accountId: 'default',
+    conversationId: '120363000000000000@g.us',
+    messageId: 'msg-sync-paired',
+    inboundVoice: false,
+    sendVoice: async () => {
+      events.push('send_voice');
+      return { messageId: 'v-sync' };
+    },
+    sendText: async () => {
+      textAttempts++;
+      events.push(`send_text_${textAttempts}`);
+      if (textAttempts === 1) throw new Error('transient_socket_hiccup');
+      return { messageId: 't-sync' };
+    },
+    start: () => {},
+    stop: () => {},
+  });
+
+  const res = await plan.delivery.deliver({ text: '**English:**\nPaired reply.\n\n**中文：**\n同步送达。' }, { kind: 'final' });
+  assert.equal(res.visibleReplySent, true);
+  assert.deepEqual(events, ['tts_start', 'tts_done', 'send_voice', 'send_text_1', 'send_text_2']);
 });

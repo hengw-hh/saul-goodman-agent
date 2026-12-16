@@ -50,6 +50,9 @@ export const DEFAULT_RAG_MIN_VECTOR_SCORE = 0.47;
 export const DEFAULT_VECTOR_WEIGHT = 0.78;
 export const DEFAULT_TEXT_WEIGHT = 0.22;
 export const COLD_MEMORY_HALF_LIFE_DAYS = 60;
+const EMBED_CACHE_MAX = 64;
+const EMBED_CACHE_TTL_MS = 10 * 60_000;
+const runtimeEmbedCache = new Map<string, { vec: Float32Array; at: number }>();
 
 /** Canonical per-group RAG namespace, strictly isolated from Owner private memory and other groups. */
 export function groupRagNamespace(sessionKey: string): string {
@@ -200,6 +203,17 @@ export async function embedTexts(
 ): Promise<Float32Array[]> {
   if (texts.length === 0) return [];
   const resolved = resolveRuntimeEmbedConfig(config, env);
+  const useCache = !config.fetchImpl && texts.length === 1;
+  const cacheKey = useCache ? `${resolved.baseUrl}|${resolved.model}|${texts[0]}` : '';
+  if (useCache) {
+    const cached = runtimeEmbedCache.get(cacheKey);
+    if (cached && Date.now() - cached.at <= EMBED_CACHE_TTL_MS) {
+      runtimeEmbedCache.delete(cacheKey);
+      runtimeEmbedCache.set(cacheKey, cached);
+      return [cached.vec];
+    }
+    if (cached) runtimeEmbedCache.delete(cacheKey);
+  }
   const fetchImpl = config.fetchImpl ?? globalThis.fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), resolved.timeoutMs);
@@ -222,7 +236,16 @@ export async function embedTexts(
       throw new Error('embedding_response_count_mismatch');
     }
     const sorted = [...payload.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-    return sorted.map((item) => normalizeVector(item.embedding));
+    const vectors = sorted.map((item) => normalizeVector(item.embedding));
+    if (useCache && vectors[0]) {
+      runtimeEmbedCache.set(cacheKey, { vec: vectors[0], at: Date.now() });
+      while (runtimeEmbedCache.size > EMBED_CACHE_MAX) {
+        const oldest = runtimeEmbedCache.keys().next().value;
+        if (oldest === undefined) break;
+        runtimeEmbedCache.delete(oldest);
+      }
+    }
+    return vectors;
   } finally {
     clearTimeout(timer);
   }

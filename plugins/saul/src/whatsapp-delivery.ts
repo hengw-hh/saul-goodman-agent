@@ -176,55 +176,87 @@ export function createSaulWhatsAppDeliveryBoundary(
             policy: effectivePolicy,
           });
 
-        let voiceOutcome: 'sent' | 'skipped' | 'text_fallback' = 'skipped';
-        if (wantVoice) {
+        const synthesizeVoicePayload = async (): Promise<{
+          ok: true;
+          audio: Buffer;
+          mimeType: string;
+          waveform?: Uint8Array;
+        } | { ok: false; reason: string }> => {
           const englishOnly = extractEnglishForTts(replyText);
           if (!englishOnly) {
-            voiceOutcome = 'text_fallback';
             api.logger.info(`saul_whatsapp voice_fallback reason=no_english_text`);
-          } else {
-            const style = selectSaulSpeechStyle(replyText);
-            let speechRes: SaulSpeechResult;
-            try {
-              speechRes = await synthesizeFn({
-                text: replyText,
-                style,
-                format: 'opus',
-                maxChars: deps.maxSpeechChars ?? WHATSAPP_MAX_SPEECH_CHARS,
-                truncateOverLimit: true,
-                apiConfig: deps.apiConfig ?? api.config,
-                voiceConfig,
-                env: deps.env,
-                logger: api.logger,
-              });
-            } catch {
-              speechRes = { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: 0 };
-            }
-
-            if (speechRes.ok) {
-              const waveform = await waveformFn(speechRes.audio).catch(() => undefined);
-              try {
-                await port.sendVoice({
-                  audio: speechRes.audio,
-                  mimeType: speechRes.mimeType,
-                  ...(waveform ? { waveform } : {}),
-                });
-                visible = true;
-                voiceOutcome = 'sent';
-              } catch {
-                voiceOutcome = 'text_fallback';
-                api.logger.warn('saul_whatsapp send_voice_failed fallback=text_fallback');
-              }
-            } else {
-              voiceOutcome = 'text_fallback';
-              api.logger.info(`saul_whatsapp voice_fallback reason=${speechRes.reason}`);
-            }
+            return { ok: false, reason: 'no_english_text' };
           }
+          const style = selectSaulSpeechStyle(replyText);
+          let speechRes: SaulSpeechResult;
+          try {
+            speechRes = await synthesizeFn({
+              text: replyText,
+              style,
+              format: 'opus',
+              maxChars: deps.maxSpeechChars ?? WHATSAPP_MAX_SPEECH_CHARS,
+              truncateOverLimit: true,
+              apiConfig: deps.apiConfig ?? api.config,
+              voiceConfig,
+              env: deps.env,
+              logger: api.logger,
+            });
+          } catch {
+            speechRes = { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: 0 };
+          }
+          if (!speechRes.ok) {
+            api.logger.info(`saul_whatsapp voice_fallback reason=${speechRes.reason}`);
+            return { ok: false, reason: speechRes.reason };
+          }
+          const waveform = await waveformFn(speechRes.audio).catch(() => undefined);
+          return {
+            ok: true,
+            audio: speechRes.audio,
+            mimeType: speechRes.mimeType,
+            ...(waveform ? { waveform } : {}),
+          };
+        };
+
+        let voiceOutcome: 'sent' | 'skipped' | 'text_fallback' = 'skipped';
+        const sendVoicePayload = async (prepared: Awaited<ReturnType<typeof synthesizeVoicePayload>>) => {
+          if (!prepared.ok) {
+            voiceOutcome = 'text_fallback';
+            return;
+          }
+          try {
+            await port.sendVoice({
+              audio: prepared.audio,
+              mimeType: prepared.mimeType,
+              ...(prepared.waveform ? { waveform: prepared.waveform } : {}),
+            });
+            visible = true;
+            voiceOutcome = 'sent';
+          } catch {
+            voiceOutcome = 'text_fallback';
+            api.logger.warn('saul_whatsapp send_voice_failed fallback=text_fallback');
+          }
+        };
+
+        // Always complete TTS + waveform before sending so English PTT voice and full bilingual
+        // text land back-to-back in one synchronized step (never split by intervening messages).
+        if (wantVoice) {
+          await sendVoicePayload(await synthesizeVoicePayload());
         }
 
-        // Always deliver the complete bilingual text so the user can read both English and Chinese.
+        const sendPairedText = async () => {
+          try {
+            await port.sendText(replyText);
+          } catch (firstErr) {
+            // If voice already went out, retry once after a short pause so a transient socket hiccup
+            // does not leave an orphaned voice-only message without its paired bilingual text.
+            if (voiceOutcome !== 'sent') throw firstErr;
+            await new Promise((r) => setTimeout(r, 300));
+            await port.sendText(replyText);
+          }
+        };
+
         try {
-          await port.sendText(replyText);
+          await sendPairedText();
           visible = true;
         } catch (err) {
           if (!visible) settledTurns.delete(deliveryKey);

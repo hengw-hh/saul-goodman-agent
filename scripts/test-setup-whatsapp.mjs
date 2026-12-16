@@ -58,45 +58,28 @@ test('WhatsApp config enables strict @mention group gating, always voice default
   }
 });
 
-test('DEFAULT_GROUP_MENTION_PATTERNS matches BCS/BB characters and lawyer cues without common false positives', () => {
+test('DEFAULT_GROUP_MENTION_PATTERNS enforces strict @-mention only and ignores unmentioned keywords', () => {
   const regexes = DEFAULT_GROUP_MENTION_PATTERNS.map((p) => new RegExp(p, 'i'));
   const matches = (text) => regexes.some((re) => re.test(text));
 
-  for (const hit of [
-    '老白和海森堡',
-    '小粉太惨了',
-    '拉罗和萨拉曼卡',
-    '炸鸡叔',
-    '查克和霍华德',
-    '律师怎么看',
-    'Kim Wexler',
-    'Mike Ehrmantraut',
-    '麦克太稳了',
-    'Better Call Saul',
-    'Breaking Bad',
-    'Gus Fring',
-    'Walter White',
-    'Jesse Pinkman',
-    'Lalo',
-    'HHM',
-    '金·韦克斯勒',
-    '叮叮叔',
-  ]) {
+  for (const hit of ['@Saul 帮我看一下', '@saul what do you think?', '@索尔 这合同有问题吗']) {
     assert.equal(matches(hit), true, `expected hit for: ${hit}`);
   }
 
   for (const miss of [
+    '这事找律师问问',
+    '老白和索尔',
+    '小粉太惨了',
+    '拉罗和萨拉曼卡',
+    '炸鸡叔',
+    '查克和霍华德',
+    'Better Call Saul',
+    'Kim Wexler',
+    'Saul Goodman',
+    '索尔怎么看',
     '今晚吃火锅吗？',
     '明天发奖金吗？',
-    '小白菜多少钱？',
-    '麦克风没声音了',
-    '金价涨了吗',
-    '白开水来一杯',
-    'Kim said hi',
-    'Mike is coming',
-    'Hank called',
-    'Jesse is late',
   ]) {
-    assert.equal(matches(miss), false, `unexpected false positive for: ${miss}`);
+    assert.equal(matches(miss), false, `unexpected non-@ hit for: ${miss}`);
   }
 });

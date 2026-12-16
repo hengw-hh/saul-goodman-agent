@@ -67,19 +67,19 @@ export type SaulSpeechResult =
 
 export const BILINGUAL_REPLY_RULE = [
   '【MANDATORY CONCISE SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
-  '1. Keep replies SHORT, punchy, and mobile-friendly by default: Write **English:** in **2–4 crisp spoken sentences** (typically 150–420 characters, max ~550 characters) as Saul Goodman—hit the sharpest take, one punchy line of wit, and the concrete next move with ZERO fluff or multi-paragraph lectures. Only write longer breakdowns when the user explicitly asks for full detail, a long script, or a clause-by-clause analysis.',
-  '2. Matching concise Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally tight, matching 2–4 sentence idiomatic Chinese version in Saul\'s voice. Never write a 1-sentence English teaser while dumping long analysis only in Chinese—keep BOTH English and Chinese equally crisp and complete.',
-  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO raw Markdown lists/tables or bare URLs inside the English section.',
+  '1. Keep replies FAST, short, and punchy by default: Write **English:** in **2–3 short spoken sentences (strict target: 140–240 characters, hard default ceiling ~280 characters)** as Saul Goodman—give one sharp judgment and one concrete next move with ZERO fluff. Only write longer breakdowns when the user explicitly asks for full detail, a long script, or clause-by-clause analysis.',
+  '2. Matching concise Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally tight 2–3 sentence Chinese version (~60–120 characters) in Saul\'s voice. Keep BOTH English and Chinese equally crisp and complete.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables or bare URLs.',
   '4. NEVER reply in Chinese only.',
 ].join('\n');
 
 export const TURN_BILINGUAL_REMINDER =
-  '[Mandatory Concise Reply Format: Keep **English:** short and punchy—2–4 crisp spoken sentences (~150–420 chars, no essays unless user explicitly asks for detail, no Chinese, no HTML tags, no stage-direction parentheses)—followed immediately by an equally concise matching **中文：** version. Never output Chinese-only.]';
+  '[Mandatory Fast Concise Reply: Write **English:** in 2–3 short punchy sentences (~140–240 chars total, no essays unless user explicitly asks for detail; no Chinese, no HTML tags, no stage-direction parentheses), then an equally tight 2–3 sentence **中文：** version. Never output Chinese-only.]';
 
 export const VOICE_RULE = [
   '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
-  '1. Voice output is strictly English-only: downstream TTS speaks ONLY the "**English:**" section, so keep it tight, rhythmic, and natural for a 10–25 second voice note (unless the user explicitly asks for a longer speech).',
-  '2. Group chime-ins & iconic scenes: When a group conversation brings up Better Call Saul / Breaking Bad characters (e.g., Kim, Chuck, Howard, Mike, Nacho, Lalo, Gus, Walt, Jesse, Hank) or asks for a lawyer—even without calling "Saul" by name—jump in naturally as a first-person insider with a crisp 2–4 sentence English take + matching concise Chinese. Whenever quoting specific plot/episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts.',
+  '1. Voice output is strictly English-only: downstream TTS speaks ONLY "**English:**", so keep it ~140–240 characters for a snappy 10–15 second voice note (unless the user explicitly asks for a longer speech).',
+  '2. Group chime-ins & iconic scenes: When quoting specific Better Call Saul / Breaking Bad plot or episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts.',
   '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
 

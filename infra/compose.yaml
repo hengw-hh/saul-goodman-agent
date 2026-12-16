@@ -33,6 +33,7 @@ services:
       SAUL_TTS_BRIDGE_KEY: ${SAUL_TTS_BRIDGE_KEY:-}
       SAUL_FISH_AUDIO_API_KEY: ${SAUL_FISH_AUDIO_API_KEY:-}
       SAUL_TTS_FISH_VOICE_ID: ${SAUL_TTS_FISH_VOICE_ID:-}
+      SAUL_TTS_CLOUD_MODELS: ${SAUL_TTS_CLOUD_MODELS:-fish-audio/s3-pro-free,fish-audio/s3-pro,fish-audio/speech-1.6}
     volumes:
       - saul-nine-router-data:/app/data
     networks: [saul-backend]
@@ -66,7 +67,8 @@ services:
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
       SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
       SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-always}
-      SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
+      # Temporarily disabled alongside patch-whatsapp-anti-loop.mjs; uncomment when re-enabling multi-agent anti-loop:
+      # SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
       NODE_ENV: production
       TZ: ${TIMEZONE:-Asia/Shanghai}
     extra_hosts:
