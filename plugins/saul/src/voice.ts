@@ -25,12 +25,15 @@ const MIME_BY_FORMAT: Record<SaulAudioFormat, string> = {
   wav: 'audio/wav',
 };
 
+export type SaulWhatsAppVoicePolicy = 'always' | 'on_demand' | 'voice_only' | 'off';
+
 export interface SaulVoiceConfig {
   voiceEnabled?: boolean;
   ttsBaseUrl?: string;
   ttsModel?: string;
   ttsVoice?: string;
   ttsTimeoutMs?: number;
+  whatsappVoicePolicy?: SaulWhatsAppVoicePolicy;
   apiKey?: string;
   fetchImpl?: typeof globalThis.fetch;
 }

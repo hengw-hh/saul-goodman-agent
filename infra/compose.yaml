@@ -65,6 +65,7 @@ services:
       SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
       SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
+      SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-always}
       NODE_ENV: production
       TZ: ${TIMEZONE:-Asia/Shanghai}
     extra_hosts:

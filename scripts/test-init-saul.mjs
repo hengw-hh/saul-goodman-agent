@@ -26,12 +26,36 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.plugins.entries.saul.config.ragMinScore, 0.46);
   assert.equal(cfg.plugins.entries.saul.config.ragMinVectorScore, 0.47);
   assert.equal(cfg.plugins.entries.saul.config.voiceEnabled, true);
+  assert.equal(cfg.plugins.entries.saul.config.whatsappVoicePolicy, 'always');
   assert.deepEqual(cfg.gateway.controlUi.allowedOrigins, [
     'http://127.0.0.1:18799',
     'http://localhost:18799',
   ]);
   assert.equal(cfg.gateway.http.endpoints.chatCompletions.enabled, true);
+  assert.equal(cfg.channels, undefined);
   assert.throws(() => parseArgs(['--model', 'bad model']), /invalid_9router_model_id/);
+
+  const waCfg = makeOpenClawConfig('saul-chat', {
+    whatsappEnabled: true,
+    whatsappAllowFrom: ['+15055034455', 'invalid-phone'],
+  });
+  assert.deepEqual(waCfg.plugins.allow, ['saul', 'whatsapp']);
+  assert.equal(waCfg.channels.whatsapp.enabled, true);
+  assert.equal(waCfg.channels.whatsapp.dmPolicy, 'allowlist');
+  assert.equal(waCfg.channels.whatsapp.groupPolicy, 'open');
+  assert.equal(waCfg.channels.whatsapp.groups['*'].requireMention, true);
+  assert.deepEqual(waCfg.messages.groupChat.mentionPatterns, ['@saul\\b', '@索尔']);
+  assert.equal(waCfg.channels.whatsapp.selfChatMode, false);
+  assert.deepEqual(waCfg.channels.whatsapp.allowFrom, ['+15055034455']);
+
+  const waDisabledGroup = makeOpenClawConfig('saul-chat', {
+    whatsappEnabled: true,
+    whatsappAllowFrom: ['+15055034455'],
+    whatsappGroupPolicy: 'disabled',
+    whatsappVoicePolicy: 'on_demand',
+  });
+  assert.equal(waDisabledGroup.channels.whatsapp.groupPolicy, 'disabled');
+  assert.equal(waDisabledGroup.plugins.entries.saul.config.whatsappVoicePolicy, 'on_demand');
 });
 
 test('init seeds Saul workspace, generates distinct secrets, and refuses to overwrite', async () => {

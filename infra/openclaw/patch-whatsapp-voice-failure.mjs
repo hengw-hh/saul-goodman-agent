@@ -1,0 +1,13 @@
+#!/usr/bin/env node
+import { readdir,readFile,stat,writeFile,rename,chmod } from 'node:fs/promises';
+import { join,resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { VOICE_FAILURE_MARKER as MARKER } from './whatsapp-voice-markers.mjs';
+export { MARKER };
+const ANCHOR='\tconst msgForAgent = audioTranscript !== void 0 ? {';
+const TEXT='**English:**\nSorry pal, that voice note came through static — send it again or drop me a quick text.\n\n**中文：**\n不好意思伙计，刚才那条语音没听清，麻烦重发一遍或者直接打字给我。';
+export function patchVoiceFailureSource(source){if(source.includes(MARKER)){if(!source.includes(JSON.stringify(TEXT))||!source.includes('admission.ingress.admission === "dispatch"'))throw Error('whatsapp_voice_failure_patch_incomplete');return source;}if(source.split(ANCHOR).length!==2||!source.includes('function prepareWhatsAppInboundContext')||!source.includes('audioTranscript'))throw Error('whatsapp_voice_failure_anchor_drift');const inserted=`\t// ${MARKER}: fail closed for an untranscribed private voice note.\n\tif (hasAudioBody && (!audioTranscript || typeof audioTranscript !== "string" || !audioTranscript.trim()) && conversationKind !== "group" && admission.ingress.admission === "dispatch") {\n\t\tawait params.msg.platform.reply(${JSON.stringify(TEXT)}, void 0);\n\t\treturn true;\n\t}\n`;return source.replace(ANCHOR,inserted+ANCHOR);}
+async function walk(root){const out=[];for(const e of await readdir(root,{withFileTypes:true})){const p=join(root,e.name);if(e.isSymbolicLink())continue;if(e.isDirectory())out.push(...await walk(p));else if(e.isFile()&&/^monitor-.*\.js$/u.test(e.name)){const s=await readFile(p,'utf8');if(s.includes(ANCHOR)||s.includes(MARKER))out.push(p);}}return out;}
+function parse(argv){let root;for(let i=0;i<argv.length;i++){if(argv[i]==='--whatsapp-root')root=argv[++i];else if(argv[i].startsWith('--'))throw Error(`unknown_option:${argv[i]}`);else if(!root)root=argv[i];else throw Error('too_many_roots');}if(!root)throw Error('whatsapp_root_required');return resolve(root);}
+export async function main(argv=process.argv.slice(2)){const root=parse(argv),files=await walk(root);if(files.length!==1)throw Error(`whatsapp_voice_monitor_count:${files.length}`);const file=files[0],src=await readFile(file,'utf8'),updated=patchVoiceFailureSource(src);if(src!==updated){const tmp=`${file}.saul-voice-failure-${process.pid}`;await writeFile(tmp,updated);await chmod(tmp,(await stat(file)).mode&0o777);await rename(tmp,file);}return `SAUL_WHATSAPP_VOICE_FAILURE=${src===updated?'already-applied':'applied'}`;}
+if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href)main().then(console.log).catch(e=>{console.error(`SAUL_WHATSAPP_VOICE_FAILURE=failed ${e.message}`);process.exitCode=1;});

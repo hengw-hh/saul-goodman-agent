@@ -27,7 +27,26 @@ export function parseArgs(argv) {
   return { model };
 }
 
-export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
+export function makeOpenClawConfig(
+  model,
+  {
+    openclawPort = 18799,
+    whatsappEnabled = false,
+    whatsappAllowFrom = [],
+    whatsappGroupPolicy = 'open',
+    whatsappVoicePolicy = 'always',
+  } = {},
+) {
+  const allowFrom = Array.isArray(whatsappAllowFrom)
+    ? whatsappAllowFrom.map((v) => String(v).trim()).filter((v) => /^\+[1-9]\d{6,14}$/u.test(v))
+    : [];
+  const enableWhatsApp = Boolean(whatsappEnabled && allowFrom.length > 0);
+  const groupPolicy = ['open', 'allowlist', 'disabled'].includes(whatsappGroupPolicy)
+    ? whatsappGroupPolicy
+    : 'open';
+  const voicePolicy = ['always', 'on_demand', 'voice_only', 'off'].includes(whatsappVoicePolicy)
+    ? whatsappVoicePolicy
+    : 'always';
   return {
     gateway: {
       mode: 'local',
@@ -101,7 +120,7 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
     },
     plugins: {
       enabled: true,
-      allow: ['saul'],
+      allow: enableWhatsApp ? ['saul', 'whatsapp'] : ['saul'],
       entries: {
         saul: {
           enabled: true,
@@ -115,10 +134,37 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
             ttsBaseUrl: 'http://nine-router:20128/v1',
             ttsModel: 'saul-tts',
             ttsVoice: 'saul-v1',
+            whatsappVoicePolicy: voicePolicy,
           },
         },
+        ...(enableWhatsApp ? { whatsapp: { enabled: true } } : {}),
       },
     },
+    ...(enableWhatsApp
+      ? {
+          messages: {
+            groupChat: {
+              mentionPatterns: ['@saul\\b', '@索尔'],
+            },
+          },
+          channels: {
+            whatsapp: {
+              enabled: true,
+              selfChatMode: false,
+              dmPolicy: 'allowlist',
+              allowFrom,
+              groupPolicy,
+              groups: {
+                '*': {
+                  requireMention: true,
+                },
+              },
+              sendReadReceipts: true,
+              mediaMaxMb: 12,
+            },
+          },
+        }
+      : {}),
     tts: {
       auto: 'off',
       mode: 'final',
@@ -195,6 +241,9 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_TTS_BRIDGE_KEY: randomFn(),
       SAUL_FISH_AUDIO_API_KEY: '',
       SAUL_TTS_FISH_VOICE_ID: '',
+      SAUL_WHATSAPP_ENABLED: '0',
+      SAUL_WHATSAPP_ALLOW_FROM: '',
+      SAUL_WHATSAPP_VOICE_POLICY: 'always',
     };
     await writeNew(
       env,
