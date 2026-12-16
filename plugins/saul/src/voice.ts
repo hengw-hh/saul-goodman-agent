@@ -8,14 +8,24 @@ export const WHATSAPP_MAX_SPEECH_CHARS = 900;
 export const MAX_SPEECH_AUDIO_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_SPEECH_TIMEOUT_MS = 65_000;
 
-export type SaulSpeechStyle = 'default' | 'pitch' | 'courtroom' | 'witty' | 'serious' | 'empathetic';
+export type SaulSpeechStyle =
+  | 'default'
+  | 'pitch'
+  | 'indignant'
+  | 'courtroom'
+  | 'witty'
+  | 'whisper'
+  | 'serious'
+  | 'empathetic';
 export type SaulAudioFormat = 'opus' | 'mp3' | 'wav';
 
 export const SAUL_SPEECH_STYLES = new Set<SaulSpeechStyle>([
   'default',
   'pitch',
+  'indignant',
   'courtroom',
   'witty',
+  'whisper',
   'serious',
   'empathetic',
 ]);
@@ -66,32 +76,34 @@ export type SaulSpeechResult =
     };
 
 export const BILINGUAL_REPLY_RULE = [
-  '【MANDATORY CONCISE SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
-  '1. Keep replies FAST, short, and punchy by default: Write **English:** in **2–3 short spoken sentences (strict target: 140–240 characters, hard default ceiling ~280 characters)** as Saul Goodman—give one sharp judgment and one concrete next move with ZERO fluff. Only write longer breakdowns when the user explicitly asks for full detail, a long script, or clause-by-clause analysis.',
-  '2. Matching concise Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally tight 2–3 sentence Chinese version (~60–120 characters) in Saul\'s voice. Keep BOTH English and Chinese equally crisp and complete.',
-  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables or bare URLs.',
+  '【MANDATORY VIVID SAUL GOODMAN ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. Sound unmistakably like Saul Goodman (Jimmy McGill), NOT a polite AI: Write **English:** in **3–5 punchy, theatrical spoken sentences (target: ~320–550 characters, soft default ceiling ~600 characters—always leaving 300+ chars safety buffer below the 900-char WhatsApp condense line and 1200-char TTS hard cap)**. Open with an expressive spoken hook ("Whoa, hold the phone, pal!", "Are you kidding me?!", "Lean in close—between you and me..."), drop sharp street-lawyer metaphors, rhetorical questions, and exclamation/dash rhythm so the voice carries real emotion, and always deliver a concrete leverage move.',
+  '2. Matching vivid Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally lively, sharp, idiomatic 3–5 sentence Chinese version (~160–300 characters) in a streetwise Albuquerque lawyer voice—funny, biting, protective of the little guy, zero customer-service stiffness or awkward translationese.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO bracketed or parenthetical stage directions like [chuckle]/(pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables or bare URLs. (Expressive vocal cues are injected automatically downstream—never print tags in visible chat text.)',
   '4. NEVER reply in Chinese only.',
 ].join('\n');
 
 export const TURN_BILINGUAL_REMINDER =
-  '[Mandatory Fast Concise Reply: Write **English:** in 2–3 short punchy sentences (~140–240 chars total, no essays unless user explicitly asks for detail; no Chinese, no HTML tags, no stage-direction parentheses), then an equally tight 2–3 sentence **中文：** version. Never output Chinese-only.]';
+  '[Mandatory Vivid Saul Reply: Write **English:** in 3–5 expressive, streetwise Saul Goodman sentences with real spoken cadence, wit, and exclamation/dash rhythm (~320–550 chars, stay under ~600 chars for TTS headroom; NO Chinese, NO [tags]/(stage directions), NO HTML/lists), then an equally sharp, idiomatic 3–5 sentence **中文：** version (~160–300 chars). Never sound like a polite assistant; never output Chinese-only.]';
 
 export const VOICE_RULE = [
   '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
-  '1. Voice output is strictly English-only: downstream TTS speaks ONLY "**English:**", so keep it ~140–240 characters for a snappy 10–15 second voice note (unless the user explicitly asks for a longer speech).',
+  '1. Voice output is strictly English-only with expressive Fish Audio S3 emotion acting: downstream TTS speaks ONLY "**English:**" and automatically applies matching S3 vocal emotion cues, so write lively spoken rhythm (~320–550 English chars, soft cap ~600 chars) with crisp punctuation (!, ?, —, ...) while keeping visible text 100% free of [tags] or (stage directions).',
   '2. Group chime-ins & iconic scenes: When quoting specific Better Call Saul / Breaking Bad plot or episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts.',
   '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
 
-/** Pick the most fitting Saul Fish Audio delivery style from bilingual text/scene cues. */
+/** Pick the most fitting Saul Fish Audio S3 delivery style from bilingual text/scene cues. */
 export function selectSaulSpeechStyle(text: string, hint?: string): SaulSpeechStyle {
   if (hint && SAUL_SPEECH_STYLES.has(hint as SaulSpeechStyle)) return hint as SaulSpeechStyle;
   const s = String(text ?? '');
-  if (/(better call saul|showtime|constitution|have rights|commercial|statue of liberty|505-503-4455|宪法|广告|咨询费|自由女神)/iu.test(s)) return 'pitch';
-  if (/(chicanery|1216|magna carta|bar hearing|courtroom|objection|deposition|breach|听证会|法庭|大宪章|举证|驳回|反对|违约条款|催款函)/iu.test(s)) return 'courtroom';
-  if (/(omaha|cinnabon|gene takavic|chuck|bagman|desert|86 years|james mcgill|奥马哈|肉桂卷|吉恩|查克|沙漠|守寡|86年|我是吉米)/iu.test(s)) return 'serious';
-  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米)/iu.test(s)) return 'witty';
-  if (/(breathe|sky isn't falling|landlord|deposit|sandpiper|unfair|别急|深呼吸|天还没塌|押金|欺负|委屈|养老院)/iu.test(s)) return 'empathetic';
+  if (/(lean in|between you and me|off the record|keep this quiet|whisper|hush|don't breathe a word|secret play|压低声音|悄悄|小声|秘密|内部门道|别声张|私下支招|背地里)/iu.test(s)) return 'whisper';
+  if (/(better call saul|showtime|constitution|have rights|commercial|statue of liberty|505-503-4455|magic words|watch this|sell|masterpiece|宪法|广告|咨询费|自由女神|推销|妙招|绝招|稳赢|翻盘)/iu.test(s)) return 'pitch';
+  if (/(are you kidding|highway robbery|scam|rip-?off|extortion|hostage|predatory|bankruptcy|outrageous|milking you dry|霸王条款|敲诈|吸血|白嫖|坑人|太狠|离谱|荒唐|违约金.*(?:50|100)|拖欠|凭什么|恶霸)/iu.test(s)) return 'indignant';
+  if (/(chicanery|1216|magna carta|bar hearing|courtroom|objection|deposition|breach|small claims|听证会|法庭|大宪章|举证|驳回|反对|违约条款|催款函|小额诉讼)/iu.test(s)) return 'courtroom';
+  if (/(omaha|cinnabon|gene takavic|chuck|bagman|desert|86 years|james mcgill|plain truth|no sales pitch|奥马哈|肉桂卷|吉恩|查克|沙漠|守寡|86年|我是吉米|说句掏心窝|认真说)/iu.test(s)) return 'serious';
+  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|cheap suit|circus|clown|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米|铁公鸡|搞笑|吐槽|段子)/iu.test(s)) return 'witty';
+  if (/(breathe|sky isn't falling|landlord|deposit|sandpiper|unfair|got your back|别急|深呼吸|天还没塌|押金|欺负|委屈|养老院|别慌|撑腰)/iu.test(s)) return 'empathetic';
   return 'default';
 }
 

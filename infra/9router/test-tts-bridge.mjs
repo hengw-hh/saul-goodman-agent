@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import {
   applyOpusHeaderGain,
+  buildS3ExpressivePayload,
   createFreeCloudCircuit,
   createTtsServer,
   CLOUD_MODELS,
   CLOUD_OPUS_BITRATE,
+  MAX_TEXT,
   stripInlineTags,
 } from './tts-bridge.mjs';
 
@@ -96,7 +98,8 @@ test('TTS serves audio with balanced latency, 32kbps opus, LRU cache hit, secret
     assert.equal(r.headers.get('content-type'), 'audio/ogg');
     assert.equal(r.headers.get('x-saul-tts-provider'), CLOUD_MODELS[0]);
     assert.equal(r.headers.get('x-saul-tts-cache'), 'miss');
-    assert.equal(seen[0].body.text, 'Saul voice test');
+    assert.equal(seen[0].body.text, '[sarcastic] Saul voice test');
+    assert.equal(seen[0].body.temperature, 0.88);
     assert.equal(seen[0].body.latency, 'balanced');
     assert.equal(seen[0].body.opus_bitrate, CLOUD_OPUS_BITRATE);
     assert.equal(/[\u3400-\u9FFF]/u.test(seen[0].body.text), false);
@@ -193,6 +196,35 @@ test('TTS bounds active provider requests and queue length', async () => {
     assert.equal(responses.filter((r) => r.status === 503).length, 1);
   } finally {
     release?.();
+    await x.close();
+  }
+});
+
+
+test('buildS3ExpressivePayload injects verified S3 cues only for S3 models and strips brackets on legacy speech-1.6 fallback', async () => {
+  const witty = buildS3ExpressivePayload('First joke here. Second jab right there. And here comes the punchline!', 'witty');
+  assert.ok(witty.text.startsWith('[sarcastic] '));
+  assert.ok(witty.text.includes(' [chuckle] And here comes the punchline!'));
+  assert.ok(witty.text.length <= MAX_TEXT);
+
+  const whisper = buildS3ExpressivePayload('Lean in close, pal. Keep this quiet.', 'whisper');
+  assert.equal(whisper.text, '[whispering] Lean in close, pal. Keep this quiet.');
+
+  const bodiesByModel = {};
+  const x = await fixture({
+    fetchFn: async (_u, o) => {
+      bodiesByModel[o.headers.model] = JSON.parse(o.body);
+      if (o.headers.model !== 'speech-1.6') return new Response('busy', { status: 503 });
+      return new Response(ogg(), { status: 200, headers: { 'content-type': 'audio/ogg' } });
+    },
+  });
+  try {
+    const r = await speech(x.url, { style: 'indignant', input: 'Are you kidding me?!' });
+    assert.equal(r.status, 200);
+    assert.equal(bodiesByModel['s3-pro-free'].text, '[indignant, sharp] Are you kidding me?!');
+    assert.equal(bodiesByModel['speech-1.6'].text, 'Are you kidding me?!');
+    assert.equal(bodiesByModel['speech-1.6'].temperature, undefined);
+  } finally {
     await x.close();
   }
 });

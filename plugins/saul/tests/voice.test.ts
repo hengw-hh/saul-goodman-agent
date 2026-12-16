@@ -50,8 +50,10 @@ test('extractEnglishForTts and normalizeSaulSpeechText isolate pure English from
   assert.equal(extractEnglishForTts('深呼吸，伙计，天还没塌。'), '');
   assert.equal(normalizeSaulSpeechText('**中文：** 纯中文回复，没有英文台词。'), '');
 
-  // English & Chinese cues both drive style selection.
+  // English & Chinese cues both drive style selection (including expressive whisper & indignant modes).
   assert.equal(selectSaulSpeechStyle('Did you know that you have rights? The Constitution says you do!'), 'pitch');
+  assert.equal(selectSaulSpeechStyle('Lean in close, pal—between you and me, keep this quiet.'), 'whisper');
+  assert.equal(selectSaulSpeechStyle('Are you kidding me?! That is highway robbery and a total scam!'), 'indignant');
   assert.equal(selectSaulSpeechStyle('Chicanery at the bar hearing over 1216 and Magna Carta'), 'courtroom');
   assert.equal(selectSaulSpeechStyle('Working at Cinnabon in Omaha as Gene Takavic'), 'serious');
   assert.equal(selectSaulSpeechStyle('Cucumber water for customer only at the nail salon'), 'witty');

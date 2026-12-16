@@ -46,6 +46,28 @@ async function login9Router(baseUrl, password, fetchImpl) {
   return cookie;
 }
 
+async function ensureProviderNode(baseUrl, authHeaders, { name, prefix, apiType, baseUrl: upstreamBaseUrl, type }, fetchImpl) {
+  const listRes = await fetchImpl(`${baseUrl}/api/provider-nodes`, { headers: authHeaders });
+  if (!listRes.ok) throw new Error(`9router_list_provider_nodes_failed:${listRes.status}`);
+  const data = await listRes.json();
+  const list = data.nodes ?? (Array.isArray(data) ? data : []);
+  const existing = list.find(
+    (item) => item.prefix === prefix || (item.name === name && item.type === type),
+  );
+  if (existing) return { action: 'kept', id: existing.id, name: existing.name, prefix: existing.prefix };
+
+  const createRes = await fetchImpl(`${baseUrl}/api/provider-nodes`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ name, prefix, apiType, baseUrl: upstreamBaseUrl, type }),
+  });
+  if (!createRes.ok) throw new Error(`9router_create_provider_node_failed:${prefix}:${createRes.status}`);
+  const created = await createRes.json();
+  const node = created.node ?? created;
+  if (!node?.id) throw new Error(`9router_create_provider_node_missing_id:${prefix}`);
+  return { action: 'created', id: node.id, name: node.name ?? name, prefix: node.prefix ?? prefix };
+}
+
 async function ensureProvider(baseUrl, authHeaders, { provider, name, apiKey, providerSpecificData }, fetchImpl) {
   const listRes = await fetchImpl(`${baseUrl}/api/providers`, { headers: authHeaders });
   if (!listRes.ok) throw new Error(`9router_list_providers_failed:${listRes.status}`);
@@ -67,6 +89,51 @@ async function ensureProvider(baseUrl, authHeaders, { provider, name, apiKey, pr
   if (!createRes.ok) throw new Error(`9router_create_provider_failed:${provider}:${createRes.status}`);
   const created = await createRes.json();
   return { action: 'created', id: created.id ?? created.connection?.id ?? 'ok', provider, name };
+}
+
+async function ensureCombo(baseUrl, authHeaders, { name, models }, fetchImpl) {
+  const listRes = await fetchImpl(`${baseUrl}/api/combos`, { headers: authHeaders });
+  if (!listRes.ok) throw new Error(`9router_list_combos_failed:${listRes.status}`);
+  const data = await listRes.json();
+  const list = data.combos ?? (Array.isArray(data) ? data : []);
+  const existing = list.find((item) => item.name === name);
+  if (existing) {
+    const same =
+      Array.isArray(existing.models) &&
+      existing.models.length === models.length &&
+      existing.models.every((m, idx) => m === models[idx]);
+    if (same) return { action: 'kept', id: existing.id, name, models };
+    const putRes = await fetchImpl(`${baseUrl}/api/combos/${encodeURIComponent(existing.id)}`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ name, models }),
+    });
+    if (!putRes.ok) throw new Error(`9router_update_combo_failed:${name}:${putRes.status}`);
+    return { action: 'updated', id: existing.id, name, models };
+  }
+  const createRes = await fetchImpl(`${baseUrl}/api/combos`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ name, models }),
+  });
+  if (!createRes.ok) throw new Error(`9router_create_combo_failed:${name}:${createRes.status}`);
+  const created = await createRes.json();
+  return { action: 'created', id: created.id ?? created.combo?.id ?? 'ok', name, models };
+}
+
+async function ensureSecuritySettings(baseUrl, authHeaders, fetchImpl) {
+  const res = await fetchImpl(`${baseUrl}/api/settings`, {
+    method: 'PATCH',
+    headers: authHeaders,
+    body: JSON.stringify({
+      requireLogin: true,
+      requireApiKey: true,
+      enableRequestLogs: false,
+    }),
+  });
+  if (res.status === 404) return { enforced: false };
+  if (!res.ok) throw new Error(`9router_security_settings_failed:${res.status}`);
+  return { enforced: true };
 }
 
 async function ensureAlias(baseUrl, authHeaders, { alias, model }, fetchImpl) {
@@ -96,7 +163,38 @@ export async function provisionSpeech({
   const cookie = await login9Router(baseUrl, password, fetchImpl);
   const authHeaders = { 'Content-Type': 'application/json', Cookie: cookie };
 
-  const summary = { providers: [], aliases: [], skipped: [] };
+  const summary = { nodes: [], providers: [], combos: [], aliases: [], skipped: [], securityEnforced: false };
+  const sec = await ensureSecuritySettings(baseUrl, authHeaders, fetchImpl);
+  summary.securityEnforced = sec.enforced;
+
+  // 0. Primary Chat provider (`saul-chat` -> Google AI Studio native `gemini` using x-goog-api-key header, never ?key=).
+  const googleKey = usable(env.SAUL_GOOGLE_API_KEY);
+  const chatProvider = usable(env.SAUL_CHAT_PROVIDER) || 'gemini';
+  const chatModel = usable(env.SAUL_CHAT_MODEL) || 'gemini-3.5-flash-lite';
+  const chatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL) || 'gemini-3.5-flash';
+  if (googleKey && chatProvider === 'gemini') {
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: 'gemini',
+          name: 'Saul Google AI Studio',
+          apiKey: googleKey,
+        },
+        fetchImpl,
+      ),
+    );
+    const comboModels = [...new Set([`gemini/${chatModel}`, ...(chatFallback ? [`gemini/${chatFallback}`] : [])])];
+    summary.combos.push(
+      await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', models: comboModels }, fetchImpl),
+    );
+    summary.aliases.push(
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: `gemini/${chatModel}` }, fetchImpl),
+    );
+  } else if (!googleKey && chatProvider === 'gemini') {
+    summary.skipped.push('saul-chat (SAUL_GOOGLE_API_KEY missing)');
+  }
 
   // 1. Self-hosted ASR bridge (`saul-asr` -> 127.0.0.1:20129 inside 9Router container).
   const asrBridgeKey = usable(env.SAUL_ASR_BRIDGE_KEY);
@@ -166,8 +264,47 @@ export async function provisionSpeech({
     summary.skipped.push('saul-tts (SAUL_TTS_BRIDGE_KEY missing)');
   }
 
+  // 4. OpenAI-compatible Vision route (`saul-vision` -> DashScope `qwen3-vl-plus` by default; reuses SAUL_DASHSCOPE_API_KEY).
+  const visionApiKey = usable(env.SAUL_VISION_API_KEY) || usable(env.SAUL_DASHSCOPE_API_KEY);
+  const visionBaseUrl = (
+    usable(env.SAUL_VISION_BASE_URL) || 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+  ).replace(/\/+$/u, '');
+  const visionModel = usable(env.SAUL_VISION_MODEL) || 'qwen3-vl-plus';
+  if (visionApiKey) {
+    const node = await ensureProviderNode(
+      baseUrl,
+      authHeaders,
+      {
+        name: 'Saul Vision',
+        prefix: 'saul-vision',
+        apiType: 'chat',
+        baseUrl: visionBaseUrl,
+        type: 'openai-compatible',
+      },
+      fetchImpl,
+    );
+    summary.nodes.push(node);
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: node.id,
+          name: 'Saul Vision Upstream',
+          apiKey: visionApiKey,
+        },
+        fetchImpl,
+      ),
+    );
+    summary.aliases.push(
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-vision', model: `${node.id}/${visionModel}` }, fetchImpl),
+    );
+  } else {
+    summary.skipped.push('saul-vision (SAUL_VISION_API_KEY / SAUL_DASHSCOPE_API_KEY missing)');
+  }
+
   log(
-    `[speech-provision] providers=${summary.providers.length} aliases=${summary.aliases.length} skipped=${summary.skipped.length}`,
+    `[speech-provision] security=${summary.securityEnforced} nodes=${summary.nodes.length} providers=${summary.providers.length} combos=${summary.combos.length} aliases=${summary.aliases.length} skipped=${summary.skipped.length}`,
   );
   return summary;
 }
