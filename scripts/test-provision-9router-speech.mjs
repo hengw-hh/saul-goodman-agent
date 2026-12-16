@@ -7,7 +7,8 @@ test('parseEnv parses dotenv safely without expanding secrets', () => {
   assert.deepEqual(parsed, { A: '123', B: 'hello world', EMPTY: '' });
 });
 
-test('provisionSpeech registers ASR/TTS bridges and Fish Audio idempotently without leaking secrets', async () => {
+test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node idempotently without leaking secrets', async () => {
+  const nodes = [];
   const providers = [];
   const aliases = {};
   const logs = [];
@@ -21,6 +22,15 @@ test('provisionSpeech registers ASR/TTS bridges and Fish Audio idempotently with
       });
     }
     assert.equal(init.headers?.Cookie, 'nine_session=abc');
+    if (path === '/api/provider-nodes' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ nodes }), { status: 200 });
+    }
+    if (path === '/api/provider-nodes' && init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      const node = { id: `openai-compatible-chat-node-${nodes.length + 1}`, ...body };
+      nodes.push(node);
+      return new Response(JSON.stringify({ node }), { status: 201 });
+    }
     if (path === '/api/providers' && (!init.method || init.method === 'GET')) {
       return new Response(JSON.stringify({ connections: providers }), { status: 200 });
     }
@@ -43,6 +53,7 @@ test('provisionSpeech registers ASR/TTS bridges and Fish Audio idempotently with
     SAUL_ASR_BRIDGE_KEY: 'asr-bridge-secret-012345678901234567890123',
     SAUL_TTS_BRIDGE_KEY: 'tts-bridge-secret-012345678901234567890123',
     SAUL_FISH_AUDIO_API_KEY: 'fish-secret-key-xyz',
+    SAUL_DASHSCOPE_API_KEY: 'dashscope-secret-key-xyz',
   };
 
   const first = await provisionSpeech({
@@ -51,25 +62,31 @@ test('provisionSpeech registers ASR/TTS bridges and Fish Audio idempotently with
     fetchImpl: mockFetch,
     log: (m) => logs.push(m),
   });
-  assert.equal(first.providers.length, 3);
+  assert.equal(first.nodes.length, 1);
+  assert.equal(first.nodes[0].action, 'created');
+  assert.equal(first.providers.length, 4);
   assert.equal(first.providers.every((p) => p.action === 'created'), true);
   assert.equal(aliases['saul-asr'], 'selfhosted-stt/qwen-audio-3.0-asr-flash');
   assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts/saul-v1');
+  assert.equal(aliases['saul-vision'], 'openai-compatible-chat-node-1/qwen3-vl-plus');
 
-  // Second run is idempotent: providers are kept, not duplicated.
+  // Second run is idempotent: nodes and providers are kept, not duplicated.
   const second = await provisionSpeech({
     envPath: '/nonexistent/.env',
     envOverrides,
     fetchImpl: mockFetch,
     log: (m) => logs.push(m),
   });
+  assert.equal(second.nodes.every((n) => n.action === 'kept'), true);
   assert.equal(second.providers.every((p) => p.action === 'kept'), true);
-  assert.equal(providers.length, 3);
+  assert.equal(nodes.length, 1);
+  assert.equal(providers.length, 4);
 
   // Never logs secret values.
   for (const line of logs) {
     assert.equal(line.includes('admin-password-secret'), false);
     assert.equal(line.includes('fish-secret-key-xyz'), false);
     assert.equal(line.includes('asr-bridge-secret'), false);
+    assert.equal(line.includes('dashscope-secret-key-xyz'), false);
   }
 });

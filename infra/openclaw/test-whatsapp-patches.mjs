@@ -10,6 +10,7 @@ import { patchVoiceFailureSource,MARKER as VOICE_FAILURE } from './patch-whatsap
 import { patchCoreSource,patchWhatsAppSource,patchWhatsAppIngressQueueSource,patchWhatsAppNativeBatchingSource,CORE_MARKER,WHATSAPP_MARKER,WHATSAPP_INGRESS_QUEUE_MARKER,WHATSAPP_NATIVE_BATCHING_MARKER } from './patch-whatsapp-voice-lifecycle.mjs';
 import { patchDeliveryPlanSource,MARKER as PLAN_MARKER } from './patch-whatsapp-delivery-plan.mjs';
 import { patch as patchAntiLoop, MARKER as ANTI_LOOP_MARKER } from './patch-whatsapp-anti-loop.mjs';
+import { MARKER as IMAGE_BURST_MARKER, patchWhatsAppImageBurstSource } from './patch-whatsapp-image-burst.mjs';
 import { createWhatsAppGroupAntiLoopGuard } from './whatsapp-group-anti-loop.mjs';
 const liveSource=['//#region extensions/whatsapp/src/session.runtime.ts',"import { fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from 'baileys';",'const x={fetchLatestBaileysVersion: () => fetchLatestBaileysVersion};','export { fetchLatestBaileysVersion as r };'].join('\n');
 const reconnectSource=['function resolveReconnectPolicy(){','\t\t...DEFAULT_RECONNECT_POLICY,','\t\t...overrideConfig','}','if (normalized.isLoggedOut) return { done: true };','if (this.isNonRetryableStatus(normalized.statusCode)) return { done: true };','if (this.reconnectPolicy.maxAttempts > 0 && this.reconnectAttempts >= this.reconnectPolicy.maxAttempts) return { done: true };'].join('\n');
@@ -142,4 +143,103 @@ test('anti-loop guard blocks self-echo, blocked bot senders, and two-agent ping-
     guard.evaluate({ groupId, senderE164: '+8613900004444', explicitMention: false, isOwner: false, body: '炸鸡叔真狠' }).allow,
     true,
   );
+});
+
+
+test('image-burst patch is idempotent, fails closed on anchor drift, and deduplicates HD companions + groups album children', () => {
+  const sampleMonitor = [
+    'function inspectWhatsAppIngressMessage(message) {',
+    '\tconst remoteJid = message.key?.remoteJid;',
+    '\treturn {',
+    '\t\tlaneKey: remoteJid',
+    '\t};',
+    '}',
+    'const adapter = {',
+    '\tinspect: (admission) => inspectWhatsAppIngressMessage(admission.message),',
+    '};',
+    'function createWhatsAppInboundMessageDebouncer(options) {',
+    '\tconst pendingKeys = /* @__PURE__ */ new Map();',
+    '\tconst shouldDebounce = (msg) => shouldDebounceTextInbound({ msg });',
+    '\tconst onFlush = (entries, orderedEntries, last, combinedBody) => ({',
+    '\t\t\t\t\t\t\t\t...last.payload,',
+    '\t\t\t\t\t\t\t\tbody: combinedBody,',
+    '\t});',
+    '\tfor (const entry of entries) releaseKey(entry);',
+    '\tconst enqueue = async (input) => {',
+    '\t\tconst message = {',
+    '\t\t\t...input,',
+    '\t\t\tdebounceMs: options.resolveDebounceMs()',
+    '\t\t};',
+    '\t\tconst key = buildKey(message);',
+    '\t\tawait debouncer.enqueue(message);',
+    '\t};',
+    '}',
+    'async function handleUpsert(upsert, msg, channelStructuredContext, media) {',
+    '\t\tfor (const msg of upsert.messages ?? []) {',
+    '\t\t\trememberBaileysMessage(msg.key?.remoteJid, msg.key?.id, msg.message);',
+    '\t\t}',
+    '\tconst payload = {',
+    '\t\t\t\tchannelStructuredContext: channelStructuredContext.length > 0 ? channelStructuredContext : void 0,',
+    '\t\t\t\tmedia',
+    '\t\t\t},',
+    '\tconst media = await toInboundMediaFactsWithMetadata(params.msg.payload.media ? [{',
+    '\t\tpath: params.msg.payload.media?.path,',
+    '\t\turl: params.msg.payload.media?.url ?? params.msg.payload.media?.path,',
+    '\t\tcontentType: params.msg.payload.media?.type,',
+    '\t\tkind: params.msg.payload.media?.kind',
+    '\t}] : void 0, {});',
+    '}',
+  ].join('\n');
+
+  const patched = patchWhatsAppImageBurstSource(sampleMonitor);
+  assert.ok(patched.includes(IMAGE_BURST_MARKER));
+  assert.equal(patchWhatsAppImageBurstSource(patched), patched);
+  assert.throws(() => patchWhatsAppImageBurstSource('function unrelated() {}'), /_anchor_drift/);
+
+  const helperSection = patched.slice(
+    patched.indexOf(`// ${IMAGE_BURST_MARKER}`),
+    patched.indexOf('function createWhatsAppInboundMessageDebouncer(options) {'),
+  );
+  const helpers = new Function(
+    `${helperSection}\nreturn { saulAlbumIdOf, saulRememberAlbumParent, saulIsPairedCompanionMessage, saulPayloadMediaList, saulAlbumParents };`,
+  )();
+
+  helpers.saulRememberAlbumParent({
+    key: { remoteJid: 'chat@g.us', id: 'parent-1' },
+    message: { albumMessage: { expectedImageCount: 3 } },
+  });
+  assert.equal(helpers.saulAlbumParents.get('chat@g.us:parent-1')?.expected, 3);
+  const albumChild = {
+    key: { remoteJid: 'chat@g.us', id: 'child-1' },
+    message: {
+      messageContextInfo: {
+        messageAssociation: { associationType: 'MEDIA_ALBUM', parentMessageKey: { id: 'parent-1' } },
+      },
+      imageMessage: { width: 1080, height: 1440 },
+    },
+  };
+  assert.equal(helpers.saulAlbumIdOf(albumChild), 'chat@g.us:parent-1');
+  assert.equal(helpers.saulIsPairedCompanionMessage(albumChild), false);
+
+  const normalPhoto = {
+    key: { remoteJid: 'dm@s.whatsapp.net', id: 'img-sd' },
+    message: { imageMessage: { width: 1200, height: 1600, caption: '合同第一页' } },
+  };
+  const hdCompanion = {
+    key: { remoteJid: 'dm@s.whatsapp.net', id: 'img-hd' },
+    message: { imageMessage: { width: 2400, height: 3200, caption: '合同第一页' } },
+  };
+  assert.equal(helpers.saulIsPairedCompanionMessage(normalPhoto), false);
+  assert.equal(helpers.saulIsPairedCompanionMessage(hdCompanion), true);
+
+  const explicitHd = {
+    key: { remoteJid: 'dm@s.whatsapp.net', id: 'img-hd-2' },
+    message: {
+      messageContextInfo: { messageAssociation: { associationType: 'HD_IMAGE_DUAL_UPLOAD', parentMessageKey: { id: 'img-sd' } } },
+      imageMessage: { width: 2400, height: 3200 },
+    },
+  };
+  assert.equal(helpers.saulIsPairedCompanionMessage(explicitHd), true);
+  assert.equal(helpers.saulPayloadMediaList({ media: { path: '/a.jpg' } }).length, 1);
+  assert.equal(helpers.saulPayloadMediaList({ mediaList: [{ path: '/a.jpg' }, { path: '/b.jpg' }] }).length, 2);
 });

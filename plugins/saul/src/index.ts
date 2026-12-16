@@ -4,6 +4,7 @@ import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
 import { registerSaulVoice, type SaulVoiceConfig, type SaulWhatsAppVoicePolicy } from './voice.js';
+import { registerSaulVision } from './vision.js';
 import { registerSaulWebLookup } from './web-lookup.js';
 import { registerSaulWhatsAppDelivery } from './whatsapp-delivery.js';
 
@@ -71,6 +72,7 @@ const entry = definePluginEntry({
       ...(rawConfig.whatsappVoicePolicy ? { whatsappVoicePolicy: rawConfig.whatsappVoicePolicy } : {}),
     };
     registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
+    registerSaulVision(api);
     registerSaulRecall(api, { ragConfig });
     registerSaulVoice(api, voiceConfig);
     registerSaulWebLookup(api);

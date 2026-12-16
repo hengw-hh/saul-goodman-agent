@@ -19,6 +19,16 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.tools.media.audio.enabled, true);
   assert.equal(cfg.tools.media.audio.maxBytes, 6291456);
   assert.equal(cfg.tools.media.models[0].model, 'saul-asr');
+  assert.equal(cfg.tools.media.models[1].provider, 'nine_router');
+  assert.equal(cfg.tools.media.models[1].model, 'saul-vision');
+  assert.deepEqual(cfg.tools.media.models[1].capabilities, ['image']);
+  assert.equal(cfg.tools.media.image.enabled, true);
+  assert.equal(cfg.tools.media.image.attachments.mode, 'all');
+  assert.equal(cfg.tools.media.image.attachments.maxAttachments, 4);
+  assert.deepEqual(
+    cfg.models.providers.nine_router.models.find((m) => m.id === 'saul-vision')?.input,
+    ['text', 'image'],
+  );
   assert.equal(cfg.tts.auto, 'off');
   assert.equal(cfg.tts.providers.openai.model, 'saul-tts');
   assert.equal(cfg.tts.providers.openai.voice, 'saul-v1');
@@ -78,6 +88,7 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /SAUL_ASR_BRIDGE_KEY=secret-6/);
     assert.match(env, /SAUL_TTS_BRIDGE_KEY=secret-7/);
     assert.match(env, /SAUL_TTS_FISH_VOICE_ID=\n/);
+    assert.match(env, /SAUL_VISION_MODEL=qwen3-vl-plus/);
 
     const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');
     assert.match(soul, /Saul Goodman/);
