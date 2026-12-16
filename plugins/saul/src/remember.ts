@@ -77,7 +77,7 @@ export function isTrustedUserOrigin(context: {
 
 /** Tools whose outputs may carry untrusted third-party text; a turn that used one cannot write memory. */
 const UNTRUSTED_RESULT_TOOLS =
-  /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_|saul_recall$)/u;
+  /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_|saul_recall$|saul_web_lookup$)/u;
 
 const TRUST_TTL_MS = 30 * 60 * 1000;
 const TRUST_MAX = 256;

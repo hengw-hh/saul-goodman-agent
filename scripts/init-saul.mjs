@@ -81,7 +81,7 @@ export function makeOpenClawConfig(model, { openclawPort = 18799 } = {}) {
     },
     tools: {
       profile: 'minimal',
-      alsoAllow: ['saul_remember', 'saul_recall'],
+      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup'],
       deny: ['tts', 'message'],
       media: {
         models: [

@@ -3,6 +3,7 @@ import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
 import { registerSaulVoice, type SaulVoiceConfig } from './voice.js';
+import { registerSaulWebLookup } from './web-lookup.js';
 
 interface SaulPluginRawConfig {
   timezoneOffsetHours?: number;
@@ -67,6 +68,7 @@ const entry = definePluginEntry({
     registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
     registerSaulRecall(api, { ragConfig });
     registerSaulVoice(api, voiceConfig);
+    registerSaulWebLookup(api);
   },
 });
 

@@ -13,7 +13,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.agents.defaults.model.primary, 'nine_router/saul-chat');
   assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
   assert.equal(cfg.tools.profile, 'minimal');
-  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember', 'saul_recall']);
+  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember', 'saul_recall', 'saul_web_lookup']);
   assert.deepEqual(cfg.tools.deny, ['tts', 'message']);
   assert.equal(cfg.tools.media.audio.enabled, true);
   assert.equal(cfg.tools.media.audio.maxBytes, 6291456);

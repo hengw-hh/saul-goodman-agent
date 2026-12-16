@@ -67,7 +67,8 @@
   "contracts": {
     "tools": [
       "saul_remember",
-      "saul_recall"
+      "saul_recall",
+      "saul_web_lookup"
     ]
   }
 }
