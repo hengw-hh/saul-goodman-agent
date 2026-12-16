@@ -7,9 +7,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const DEFAULT_CLOUD_MODELS = Object.freeze([
+  'fish-audio/s3-pro-free',
   'fish-audio/s3-pro',
   'fish-audio/speech-1.6',
-  'fish-audio/s3-pro-free',
 ]);
 export const ALL_ALLOWED_CLOUD_MODELS = Object.freeze([
   'fish-audio/s3-pro',

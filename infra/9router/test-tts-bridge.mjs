@@ -129,20 +129,20 @@ test('TTS serves audio with balanced latency, 32kbps opus, LRU cache hit, secret
   }
 });
 
-test('TTS falls back across fast cloud chain s3-pro -> speech-1.6 -> s3-pro-free', async () => {
+test('TTS falls back from s3-pro-free to s3-pro when free cloud fails', async () => {
   const tried = [];
   const x = await fixture({
     fetchFn: async (_u, o) => {
       tried.push(o.headers.model);
-      if (o.headers.model === 's3-pro') return new Response('rate limited', { status: 429 });
+      if (o.headers.model === 's3-pro-free') return new Response('rate limited', { status: 429 });
       return new Response(ogg(), { status: 200, headers: { 'content-type': 'audio/ogg' } });
     },
   });
   try {
     const r = await speech(x.url, { style: 'default' });
     assert.equal(r.status, 200);
-    assert.equal(r.headers.get('x-saul-tts-provider'), 'fish-audio/speech-1.6');
-    assert.deepEqual(tried, ['s3-pro', 'speech-1.6']);
+    assert.equal(r.headers.get('x-saul-tts-provider'), 'fish-audio/s3-pro');
+    assert.deepEqual(tried, ['s3-pro-free', 's3-pro']);
   } finally {
     await x.close();
   }
