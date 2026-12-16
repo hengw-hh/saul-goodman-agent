@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 
 const PATTERNS = [
   { name: 'openai_sk', regex: /\bsk-[A-Za-z0-9]{20,}\b/u },
+  { name: 'google_aiza', regex: /\bAIza[0-9A-Za-z_-]{35}\b/u },
+  { name: 'google_studio_aq', regex: /\bAQ\.[A-Za-z0-9._-]{30,}\b/u },
   { name: 'github_pat', regex: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b/u },
   { name: 'private_key', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/u },
 ];

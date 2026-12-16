@@ -7,10 +7,12 @@ test('parseEnv parses dotenv safely without expanding secrets', () => {
   assert.deepEqual(parsed, { A: '123', B: 'hello world', EMPTY: '' });
 });
 
-test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node idempotently without leaking secrets', async () => {
+test('provisionSpeech registers Google AI Studio chat, ASR/TTS bridges, Fish Audio, Vision, and security settings idempotently without leaking secrets', async () => {
   const nodes = [];
   const providers = [];
+  const combos = [{ id: 'combo-chat-1', name: 'saul-chat', models: ['deepseek/deepseek-chat'] }];
   const aliases = {};
+  const settings = {};
   const logs = [];
 
   const mockFetch = async (url, init = {}) => {
@@ -22,6 +24,18 @@ test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node ide
       });
     }
     assert.equal(init.headers?.Cookie, 'nine_session=abc');
+    if (path === '/api/settings' && init.method === 'PATCH') {
+      Object.assign(settings, JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (path === '/api/combos' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ combos }), { status: 200 });
+    }
+    if (path === '/api/combos/combo-chat-1' && init.method === 'PUT') {
+      const body = JSON.parse(init.body);
+      combos[0] = { ...combos[0], ...body };
+      return new Response(JSON.stringify(combos[0]), { status: 200 });
+    }
     if (path === '/api/provider-nodes' && (!init.method || init.method === 'GET')) {
       return new Response(JSON.stringify({ nodes }), { status: 200 });
     }
@@ -48,8 +62,10 @@ test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node ide
     return new Response('not found', { status: 404 });
   };
 
+  const fakeGoogleKey = ['AQ', 'test-google-studio-key-0123456789'].join('.');
   const envOverrides = {
     NINE_ROUTER_INITIAL_PASSWORD: 'admin-password-secret',
+    SAUL_GOOGLE_API_KEY: fakeGoogleKey,
     SAUL_ASR_BRIDGE_KEY: 'asr-bridge-secret-012345678901234567890123',
     SAUL_TTS_BRIDGE_KEY: 'tts-bridge-secret-012345678901234567890123',
     SAUL_FISH_AUDIO_API_KEY: 'fish-secret-key-xyz',
@@ -62,15 +78,22 @@ test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node ide
     fetchImpl: mockFetch,
     log: (m) => logs.push(m),
   });
+  assert.equal(first.securityEnforced, true);
+  assert.equal(settings.requireLogin, true);
+  assert.equal(settings.requireApiKey, true);
+  assert.equal(settings.enableRequestLogs, false);
   assert.equal(first.nodes.length, 1);
   assert.equal(first.nodes[0].action, 'created');
-  assert.equal(first.providers.length, 4);
+  assert.equal(first.providers.length, 5);
   assert.equal(first.providers.every((p) => p.action === 'created'), true);
+  assert.equal(first.combos[0].action, 'updated');
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.5-flash-lite', 'gemini/gemini-3.5-flash']);
+  assert.equal(aliases['saul-chat'], 'gemini/gemini-3.5-flash-lite');
   assert.equal(aliases['saul-asr'], 'selfhosted-stt/qwen-audio-3.0-asr-flash');
   assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts/saul-v1');
   assert.equal(aliases['saul-vision'], 'openai-compatible-chat-node-1/qwen3-vl-plus');
 
-  // Second run is idempotent: nodes and providers are kept, not duplicated.
+  // Second run is idempotent: nodes, providers, and combos are kept, not duplicated.
   const second = await provisionSpeech({
     envPath: '/nonexistent/.env',
     envOverrides,
@@ -79,12 +102,14 @@ test('provisionSpeech registers ASR/TTS bridges, Fish Audio, and Vision node ide
   });
   assert.equal(second.nodes.every((n) => n.action === 'kept'), true);
   assert.equal(second.providers.every((p) => p.action === 'kept'), true);
+  assert.equal(second.combos.every((c) => c.action === 'kept'), true);
   assert.equal(nodes.length, 1);
-  assert.equal(providers.length, 4);
+  assert.equal(providers.length, 5);
 
   // Never logs secret values.
   for (const line of logs) {
     assert.equal(line.includes('admin-password-secret'), false);
+    assert.equal(line.includes('AQ.test-google-studio-key'), false);
     assert.equal(line.includes('fish-secret-key-xyz'), false);
     assert.equal(line.includes('asr-bridge-secret'), false);
     assert.equal(line.includes('dashscope-secret-key-xyz'), false);

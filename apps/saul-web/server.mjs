@@ -147,9 +147,13 @@ export function redact(text, secrets) {
   for (const s of secrets) {
     if (s && s.length >= 4) out = out.split(s).join('[REDACTED]');
   }
-  // Generic bearer / sk- shapes, in case upstream echoes another credential.
-  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gu, 'Bearer [REDACTED]');
+  // Generic bearer / sk- / Google AIza & AQ. / query key shapes, in case upstream echoes another credential.
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, 'Bearer [REDACTED]');
+  out = out.replace(/(x-goog-api-key\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}/giu, '$1[REDACTED]');
+  out = out.replace(/([?&]key=)[^&\s"'<>]+/giu, '$1[REDACTED]');
   out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, 'sk-[REDACTED]');
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{16,}/gu, 'AIza[REDACTED]');
+  out = out.replace(/\bAQ\.[A-Za-z0-9._-]{16,}/gu, 'AQ.[REDACTED]');
   return out.slice(0, 600);
 }
 

@@ -66,19 +66,19 @@ export type SaulSpeechResult =
     };
 
 export const BILINGUAL_REPLY_RULE = [
-  '【MANDATORY CONCISE SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
-  '1. Keep replies FAST, short, and punchy by default: Write **English:** in **2–3 short spoken sentences (strict target: 140–240 characters, hard default ceiling ~280 characters)** as Saul Goodman—give one sharp judgment and one concrete next move with ZERO fluff. Only write longer breakdowns when the user explicitly asks for full detail, a long script, or clause-by-clause analysis.',
-  '2. Matching concise Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally tight 2–3 sentence Chinese version (~60–120 characters) in Saul\'s voice. Keep BOTH English and Chinese equally crisp and complete.',
+  '【MANDATORY SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. Keep replies vivid, substantive, and voice-safe by default: Write **English:** in **3–5 natural spoken sentences (target: ~320–550 characters, soft default ceiling ~600 characters—always leaving a generous 300+ character safety buffer below the 900-char WhatsApp condense line and 1200-char TTS hard cap)** as Saul Goodman. Give a sharp read of the situation, a line of classic Saul wit or leverage framing, and concrete actionable next steps—never pad with filler, and only exceed ~600 English characters if the user explicitly asks for an exhaustive script or clause-by-clause essay.',
+  '2. Matching rich Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally full, clear, idiomatic 3–5 sentence Chinese version (~160–300 characters) in Saul\'s unmistakable voice, making sure all key legal/contract/screenshot points come through completely.',
   '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables or bare URLs.',
   '4. NEVER reply in Chinese only.',
 ].join('\n');
 
 export const TURN_BILINGUAL_REMINDER =
-  '[Mandatory Fast Concise Reply: Write **English:** in 2–3 short punchy sentences (~140–240 chars total, no essays unless user explicitly asks for detail; no Chinese, no HTML tags, no stage-direction parentheses), then an equally tight 2–3 sentence **中文：** version. Never output Chinese-only.]';
+  '[Mandatory Bilingual Voice-Safe Reply: Write **English:** in 3–5 natural punchy Saul sentences (~320–550 chars, keep under ~600 chars so TTS stays well below the 900/1200 limits; no Chinese, no HTML tags, no stage-direction parentheses), then an equally full, clear 3–5 sentence **中文：** version (~160–300 chars). Never output Chinese-only.]';
 
 export const VOICE_RULE = [
   '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
-  '1. Voice output is strictly English-only: downstream TTS speaks ONLY "**English:**", so keep it ~140–240 characters for a snappy 10–15 second voice note (unless the user explicitly asks for a longer speech).',
+  '1. Voice output is strictly English-only: downstream TTS speaks ONLY "**English:**", so target ~320–550 English characters (soft ceiling ~600 chars) for a natural 20–35 second voice note with generous headroom below the 900-char soft condense and 1200-char hard TTS limits.',
   '2. Group chime-ins & iconic scenes: When quoting specific Better Call Saul / Breaking Bad plot or episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts.',
   '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
