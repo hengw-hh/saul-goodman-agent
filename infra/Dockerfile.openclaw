@@ -38,5 +38,6 @@ RUN cp /opt/saul/openclaw/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
     && node /opt/saul/openclaw/patch-whatsapp-voice-failure.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-voice-lifecycle.mjs --core-root /app/dist --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-delivery-plan.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-anti-loop.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul /app/dist/extensions/whatsapp
 USER node

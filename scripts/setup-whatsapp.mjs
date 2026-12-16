@@ -5,7 +5,19 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_CONFIG = resolve(process.cwd(), '.local/openclaw.json');
-const DEFAULT_MENTION_PATTERNS = ['@saul\\b', '@索尔'];
+export const DEFAULT_GROUP_MENTION_PATTERNS = Object.freeze([
+  '@saul\\b',
+  '@索尔',
+  '律师',
+  '风骚律师|绝命毒师|毒师|索尔|吉米|古德曼|麦吉尔|查克|霍华德|哈姆林|汉姆林|韦克斯勒',
+  '老麦|厄门绍特|纳乔|拉罗|拉洛|萨拉曼卡|古斯|炸鸡叔|炸鸡兄弟|图科|屠库|赫克托|叮叮叔',
+  '老白|沃尔特|海森堡|小粉|杰西|平克曼|汉克|斯凯勒|修尔|休尔|托德|弗朗西斯卡|吸尘器老板',
+  '麦克(?!风)',
+  '\\b(?:better\\s+call\\s+saul|breaking\\s+bad|saul|goodman|jimmy|mcgill|gene\\s+takavic|kim\\s+wexler|wexler|chuck|howard\\s+hamlin|hamlin|hhm)\\b',
+  '\\b(?:mike\\s+ehrmantraut|ehrmantraut|nacho|lalo|salamanca|tuco|hector|gus\\s+fring|gustavo|pollos)\\b',
+  '\\b(?:walter\\s+white|heisenberg|jesse\\s+pinkman|pinkman|hank\\s+schrader|schrader|skyler|huell|francesca)\\b',
+]);
+const DEFAULT_GROUP_HISTORY_LIMIT = 50;
 const VALID_GROUP_POLICIES = new Set(['open', 'allowlist', 'disabled']);
 const VALID_VOICE_POLICIES = new Set(['always', 'on_demand', 'voice_only', 'off']);
 
@@ -46,6 +58,10 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
     ...previous,
     dmPolicy: 'allowlist',
     groupPolicy: opts.groupPolicy ?? 'open',
+    historyLimit:
+      typeof previous.historyLimit === 'number' && previous.historyLimit > 0
+        ? previous.historyLimit
+        : DEFAULT_GROUP_HISTORY_LIMIT,
     groups: {
       ...previousGroups,
       '*': {
@@ -72,7 +88,13 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
       const existingPatterns = Array.isArray(config.messages.groupChat.mentionPatterns)
         ? config.messages.groupChat.mentionPatterns.filter((p) => typeof p === 'string' && p.trim())
         : [];
-      config.messages.groupChat.mentionPatterns = [...new Set([...existingPatterns, ...DEFAULT_MENTION_PATTERNS])];
+      config.messages.groupChat.mentionPatterns = [...new Set([...existingPatterns, ...DEFAULT_GROUP_MENTION_PATTERNS])];
+      if (
+        typeof config.messages.groupChat.historyLimit !== 'number' ||
+        config.messages.groupChat.historyLimit <= 0
+      ) {
+        config.messages.groupChat.historyLimit = DEFAULT_GROUP_HISTORY_LIMIT;
+      }
     }
   }
 

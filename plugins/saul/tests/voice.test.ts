@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   BILINGUAL_REPLY_RULE,
+  condenseSpeechText,
   containsCjk,
   detectAudioFormat,
   extractEnglishForTts,
@@ -12,6 +13,7 @@ import {
   stripMarkdownForTts,
   synthesizeSaulSpeech,
   TURN_BILINGUAL_REMINDER,
+  WHATSAPP_MAX_SPEECH_CHARS,
 } from '../src/voice.js';
 
 function makeFakeOggOpus(granuleSamples: bigint): Buffer {
@@ -160,9 +162,43 @@ test('synthesizeSaulSpeech sends pure English only and degrades cleanly to text_
     assert.equal(noKey.reason, 'credential_unavailable');
   }
 
-  // Over-length text rejected cleanly
+  // Over-length multi-sentence text is condensed cleanly at a sentence boundary by default
+  // so voice delivery never drops silently on long user-requested replies.
+  const longMultiSentence = Array.from(
+    { length: 24 },
+    (_, i) => `Sentence number ${i + 1} gives you real Albuquerque leverage before the judge blinks.`,
+  ).join(' ');
+  assert.ok(longMultiSentence.length > 1400);
+  const condensed = condenseSpeechText(longMultiSentence, WHATSAPP_MAX_SPEECH_CHARS);
+  assert.equal(condensed.truncated, true);
+  assert.ok(condensed.text.length <= WHATSAPP_MAX_SPEECH_CHARS);
+  assert.ok(condensed.text.endsWith('.'), `expected clean sentence boundary: ${condensed.text.slice(-30)}`);
+
+  let condensedCaptured = '';
+  const condensedRes = await synthesizeSaulSpeech({
+    text: `**English:**\n${longMultiSentence}\n\n**中文：**\n这是一段用户主动要求展开的长篇拆解。`,
+    maxChars: WHATSAPP_MAX_SPEECH_CHARS,
+    voiceConfig: {
+      ttsBaseUrl: 'http://nine-router:20128/v1',
+      apiKey: 'test-key',
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+        condensedCaptured = String(parsed.input ?? '');
+        return new Response(new Uint8Array(ogg), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/ogg', 'x-saul-tts-provider': 'fish-audio/s3-pro-free' },
+        });
+      }) as typeof globalThis.fetch,
+    },
+  });
+  assert.equal(condensedRes.ok, true);
+  assert.ok(condensedCaptured.length > 350 && condensedCaptured.length <= WHATSAPP_MAX_SPEECH_CHARS);
+  assert.ok(condensedCaptured.endsWith('.'));
+
+  // Explicit truncateOverLimit: false still rejects over-length text with text_too_long
   const tooLong = await synthesizeSaulSpeech({
     text: 'a'.repeat(1300),
+    truncateOverLimit: false,
     voiceConfig: { ttsBaseUrl: 'http://nine-router:20128/v1', apiKey: 'test-key' },
   });
   assert.equal(tooLong.ok, false);

@@ -277,3 +277,62 @@ test('registerSaulWhatsAppDelivery binds global boundary and captures prompt hin
   await plan.delivery.deliver({ text: '**English:**\nBetter Call Saul!\n\n**中文：**\n找索尔！' }, { kind: 'final' });
   assert.equal(ttsCalled, true);
 });
+
+test('WhatsApp delivery condenses >1200-char English replies at sentence boundary instead of dropping voice with text_too_long', async () => {
+  const longEnglish = Array.from(
+    { length: 22 },
+    (_, i) => `Clause ${i + 1} says the landlord still has to document every single deduction in writing.`,
+  ).join(' ');
+  assert.ok(longEnglish.length > 1500);
+  const fullReply = `**English:**\n${longEnglish}\n\n**中文：**\n这是完整的多条合同拆解正文。`;
+
+  let sentTtsInput = '';
+  const sentOrder: string[] = [];
+  let deliveredText = '';
+  const boundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    {
+      voiceEnabled: true,
+      ttsBaseUrl: 'http://nine-router:20128/v1',
+      apiKey: 'test-key',
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+        sentTtsInput = String(body.input ?? '');
+        return new Response(new Uint8Array(makeFakeOggOpus()), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/ogg', 'x-saul-tts-provider': 'fish-audio/s3-pro-free' },
+        });
+      }) as typeof globalThis.fetch,
+    },
+    {
+      waveformFn: async () => Uint8Array.from({ length: 64 }, () => 50),
+    },
+  );
+
+  const plan = boundary.createWhatsAppPlan({
+    sessionKey: 'agent:main:whatsapp:group:120363000000000000@g.us',
+    accountId: 'default',
+    conversationId: '120363000000000000@g.us',
+    messageId: 'msg-long-group-reply',
+    inboundVoice: false,
+    inboundText: '@Saul 帮我详细拆解合同',
+    sendVoice: async () => {
+      sentOrder.push('voice');
+      return { messageId: 'v-long' };
+    },
+    sendText: async (text) => {
+      sentOrder.push('text');
+      deliveredText = text;
+      return { messageId: 't-long' };
+    },
+    start: () => {},
+    stop: () => {},
+  });
+
+  const res = await plan.delivery.deliver({ text: fullReply }, { kind: 'final' });
+  assert.equal(res.visibleReplySent, true);
+  assert.deepEqual(sentOrder, ['voice', 'text']);
+  assert.ok(sentTtsInput.length > 350 && sentTtsInput.length <= 900);
+  assert.ok(sentTtsInput.endsWith('.'));
+  assert.equal(deliveredText, fullReply);
+});

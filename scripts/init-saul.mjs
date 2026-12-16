@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, stat, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DEFAULT_GROUP_MENTION_PATTERNS } from './setup-whatsapp.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const random = () => randomBytes(32).toString('hex');
@@ -144,7 +145,8 @@ export function makeOpenClawConfig(
       ? {
           messages: {
             groupChat: {
-              mentionPatterns: ['@saul\\b', '@索尔'],
+              mentionPatterns: [...DEFAULT_GROUP_MENTION_PATTERNS],
+              historyLimit: 50,
             },
           },
           channels: {
@@ -154,6 +156,7 @@ export function makeOpenClawConfig(
               dmPolicy: 'allowlist',
               allowFrom,
               groupPolicy,
+              historyLimit: 50,
               groups: {
                 '*': {
                   requireMention: true,
@@ -244,6 +247,7 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_WHATSAPP_ENABLED: '0',
       SAUL_WHATSAPP_ALLOW_FROM: '',
       SAUL_WHATSAPP_VOICE_POLICY: 'always',
+      SAUL_WHATSAPP_BLOCKED_SENDERS: '',
     };
     await writeNew(
       env,

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { init, makeOpenClawConfig, parseArgs } from './init-saul.mjs';
+import { DEFAULT_GROUP_MENTION_PATTERNS } from './setup-whatsapp.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -43,8 +44,10 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(waCfg.channels.whatsapp.enabled, true);
   assert.equal(waCfg.channels.whatsapp.dmPolicy, 'allowlist');
   assert.equal(waCfg.channels.whatsapp.groupPolicy, 'open');
+  assert.equal(waCfg.channels.whatsapp.historyLimit, 50);
   assert.equal(waCfg.channels.whatsapp.groups['*'].requireMention, true);
-  assert.deepEqual(waCfg.messages.groupChat.mentionPatterns, ['@saul\\b', '@索尔']);
+  assert.deepEqual(waCfg.messages.groupChat.mentionPatterns, [...DEFAULT_GROUP_MENTION_PATTERNS]);
+  assert.equal(waCfg.messages.groupChat.historyLimit, 50);
   assert.equal(waCfg.channels.whatsapp.selfChatMode, false);
   assert.deepEqual(waCfg.channels.whatsapp.allowFrom, ['+15055034455']);
 
