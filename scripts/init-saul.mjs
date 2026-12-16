@@ -144,7 +144,8 @@ export function makeOpenClawConfig(
       ? {
           messages: {
             groupChat: {
-              mentionPatterns: ['@saul\\b', '@索尔'],
+              mentionPatterns: ['@saul\\b', '@索尔', '律师'],
+              historyLimit: 50,
             },
           },
           channels: {
@@ -154,6 +155,7 @@ export function makeOpenClawConfig(
               dmPolicy: 'allowlist',
               allowFrom,
               groupPolicy,
+              historyLimit: 50,
               groups: {
                 '*': {
                   requireMention: true,

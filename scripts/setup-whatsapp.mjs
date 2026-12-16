@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_CONFIG = resolve(process.cwd(), '.local/openclaw.json');
-const DEFAULT_MENTION_PATTERNS = ['@saul\\b', '@索尔'];
+const DEFAULT_MENTION_PATTERNS = ['@saul\\b', '@索尔', '律师'];
+const DEFAULT_GROUP_HISTORY_LIMIT = 50;
 const VALID_GROUP_POLICIES = new Set(['open', 'allowlist', 'disabled']);
 const VALID_VOICE_POLICIES = new Set(['always', 'on_demand', 'voice_only', 'off']);
 
@@ -46,6 +47,10 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
     ...previous,
     dmPolicy: 'allowlist',
     groupPolicy: opts.groupPolicy ?? 'open',
+    historyLimit:
+      typeof previous.historyLimit === 'number' && previous.historyLimit > 0
+        ? previous.historyLimit
+        : DEFAULT_GROUP_HISTORY_LIMIT,
     groups: {
       ...previousGroups,
       '*': {
@@ -73,6 +78,12 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
         ? config.messages.groupChat.mentionPatterns.filter((p) => typeof p === 'string' && p.trim())
         : [];
       config.messages.groupChat.mentionPatterns = [...new Set([...existingPatterns, ...DEFAULT_MENTION_PATTERNS])];
+      if (
+        typeof config.messages.groupChat.historyLimit !== 'number' ||
+        config.messages.groupChat.historyLimit <= 0
+      ) {
+        config.messages.groupChat.historyLimit = DEFAULT_GROUP_HISTORY_LIMIT;
+      }
     }
   }
 

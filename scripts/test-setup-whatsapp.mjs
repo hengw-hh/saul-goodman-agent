@@ -28,8 +28,10 @@ test('WhatsApp config enables strict @mention group gating, always voice default
     assert.deepEqual(config.channels.whatsapp.allowFrom, [phone]);
     assert.equal(config.channels.whatsapp.dmPolicy, 'allowlist');
     assert.equal(config.channels.whatsapp.groupPolicy, 'open');
+    assert.equal(config.channels.whatsapp.historyLimit, 50);
     assert.equal(config.channels.whatsapp.groups['*'].requireMention, true);
-    assert.deepEqual(config.messages.groupChat.mentionPatterns, ['@saul\\b', '@索尔']);
+    assert.deepEqual(config.messages.groupChat.mentionPatterns, ['@saul\\b', '@索尔', '律师']);
+    assert.equal(config.messages.groupChat.historyLimit, 50);
     assert.equal(config.channels.whatsapp.selfChatMode, false);
     assert.equal(config.channels.whatsapp.mediaMaxMb, 12);
     assert.equal(config.channels.whatsapp.sendReadReceipts, true);
