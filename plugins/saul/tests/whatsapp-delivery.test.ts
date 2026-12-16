@@ -59,7 +59,7 @@ test('shouldAttachWhatsAppVoice defaults to always and supports on_demand/voice_
   assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: '语音', policy: 'off' }), false);
 });
 
-test('WhatsApp delivery sends English PTT voice note with waveform first, then bilingual text', async () => {
+test('WhatsApp delivery overlaps TTS with immediate bilingual text by default and supports voiceFirst mode', async () => {
   const order: string[] = [];
   const sentTexts: string[] = [];
   const sentVoices: Array<{ bytes: number; mimeType: string; bins?: number }> = [];
@@ -124,7 +124,7 @@ test('WhatsApp delivery sends English PTT voice note with waveform first, then b
   assert.equal(res.visibleReplySent, true);
   assert.equal(settled.visibleReplySent, true);
   assert.equal(plan.finalize(), true);
-  assert.deepEqual(order, ['voice', 'text']);
+  assert.deepEqual(order, ['text', 'voice']);
   assert.equal(sentVoices.length, 1);
   assert.equal(sentVoices[0]!.mimeType, 'audio/ogg; codecs=opus');
   assert.equal(sentVoices[0]!.bins, 64);
@@ -187,7 +187,7 @@ test('WhatsApp delivery defaults to always attaching English PTT voice on text D
   const pDefault = defaultBoundary.createWhatsAppPlan(groupTextPort);
   await pDefault.delivery.deliver({ text: '**English:**\nCheck your lease first.\n\n**中文：**\n先看租约。' }, { kind: 'final' });
   assert.equal(ttsCalls, 1);
-  assert.deepEqual(order, ['voice', 'text']);
+  assert.deepEqual(order, ['text', 'voice']);
   assert.equal(sentTexts.length, 1);
 
   // 2. Explicit env SAUL_WHATSAPP_VOICE_POLICY=on_demand skips TTS on ordinary text turns and degrades to text_fallback on TTS failure
@@ -331,8 +331,96 @@ test('WhatsApp delivery condenses >1200-char English replies at sentence boundar
 
   const res = await plan.delivery.deliver({ text: fullReply }, { kind: 'final' });
   assert.equal(res.visibleReplySent, true);
-  assert.deepEqual(sentOrder, ['voice', 'text']);
+  assert.deepEqual(sentOrder, ['text', 'voice']);
   assert.ok(sentTtsInput.length > 350 && sentTtsInput.length <= 900);
   assert.ok(sentTtsInput.endsWith('.'));
   assert.equal(deliveredText, fullReply);
+});
+
+test('WhatsApp default concurrent mode sends text while TTS is still in flight and supports voiceFirst override', async () => {
+  let releaseTts: (() => void) | undefined;
+  const ttsGate = new Promise<void>((r) => {
+    releaseTts = r;
+  });
+  let ttsStarted = false;
+  let textSentBeforeTtsFinished = false;
+  let ttsFinished = false;
+
+  const boundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { voiceEnabled: true },
+    {
+      synthesizeFn: async () => {
+        ttsStarted = true;
+        await ttsGate;
+        ttsFinished = true;
+        return {
+          ok: true,
+          audio: makeFakeOggOpus(),
+          format: 'opus',
+          mimeType: 'audio/ogg; codecs=opus',
+          providerModel: 'fish-audio/s3-pro',
+          synthMs: 20,
+        };
+      },
+      waveformFn: async () => undefined,
+    },
+  );
+
+  const plan = boundary.createWhatsAppPlan({
+    sessionKey: 'agent:main:whatsapp:direct:+15055034455',
+    accountId: 'default',
+    conversationId: '15055034455@s.whatsapp.net',
+    messageId: 'msg-concurrent',
+    inboundVoice: false,
+    sendText: async () => {
+      textSentBeforeTtsFinished = ttsStarted && !ttsFinished;
+      releaseTts?.();
+      return { messageId: 't-fast' };
+    },
+    sendVoice: async () => ({ messageId: 'v-after' }),
+    start: () => {},
+    stop: () => {},
+  });
+
+  await plan.delivery.deliver({ text: '**English:**\nFast reply.\n\n**中文：**\n秒回。' }, { kind: 'final' });
+  assert.equal(textSentBeforeTtsFinished, true);
+
+  // Explicit voiceFirst: true preserves voice-before-text serialization
+  const vfOrder: string[] = [];
+  const vfBoundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { voiceEnabled: true },
+    {
+      voiceFirst: true,
+      synthesizeFn: async () => ({
+        ok: true,
+        audio: makeFakeOggOpus(),
+        format: 'opus',
+        mimeType: 'audio/ogg; codecs=opus',
+        providerModel: 'fish-audio/s3-pro',
+        synthMs: 5,
+      }),
+      waveformFn: async () => undefined,
+    },
+  );
+  const vfPlan = vfBoundary.createWhatsAppPlan({
+    sessionKey: 'agent:main:whatsapp:direct:+15055034455',
+    accountId: 'default',
+    conversationId: '15055034455@s.whatsapp.net',
+    messageId: 'msg-voice-first',
+    inboundVoice: false,
+    sendText: async () => {
+      vfOrder.push('text');
+      return { messageId: 't-vf' };
+    },
+    sendVoice: async () => {
+      vfOrder.push('voice');
+      return { messageId: 'v-vf' };
+    },
+    start: () => {},
+    stop: () => {},
+  });
+  await vfPlan.delivery.deliver({ text: '**English:**\nVoice first.\n\n**中文：**\n语音优先。' }, { kind: 'final' });
+  assert.deepEqual(vfOrder, ['voice', 'text']);
 });

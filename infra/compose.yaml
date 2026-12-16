@@ -33,6 +33,7 @@ services:
       SAUL_TTS_BRIDGE_KEY: ${SAUL_TTS_BRIDGE_KEY:-}
       SAUL_FISH_AUDIO_API_KEY: ${SAUL_FISH_AUDIO_API_KEY:-}
       SAUL_TTS_FISH_VOICE_ID: ${SAUL_TTS_FISH_VOICE_ID:-}
+      SAUL_TTS_CLOUD_MODELS: ${SAUL_TTS_CLOUD_MODELS:-fish-audio/s3-pro,fish-audio/speech-1.6,fish-audio/s3-pro-free}
     volumes:
       - saul-nine-router-data:/app/data
     networks: [saul-backend]
