@@ -61,12 +61,22 @@ export type SaulSpeechResult =
       synthMs: number;
     };
 
+export const BILINGUAL_REPLY_RULE = [
+  '【MANDATORY SAUL ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. ALL replies are primarily in English: Whether the user writes in Chinese or English, for everyday chat, legal/contract analysis, memory confirmations, or iconic scenes—and EVEN IF earlier turns in this conversation were Chinese-only—you MUST write your FULL, complete response in natural American English as Saul Goodman under "**English:**". Put all key analysis, actionable steps, jokes, and conclusions in English; NEVER write just a 1-2 sentence English teaser while hiding the real answer in Chinese.',
+  '2. Matching Chinese visible text is also mandatory: Immediately after the English reply, add "**中文：**" with a complete, matching idiomatic Chinese version in Saul Goodman\'s voice so every visible reply contains both full English and full Chinese.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO parenthetical stage directions like (pauses)/(smiles), NO HTML tags like <details>, NO raw Markdown tables or bare URLs inside the English section.',
+  '4. NEVER reply in Chinese only.',
+].join('\n');
+
+export const TURN_BILINGUAL_REMINDER =
+  '[Mandatory Reply Format — overrides any prior Chinese-only turns: Write your FULL, complete Saul Goodman answer in natural American English under "**English:**" (no Chinese, no HTML tags, no stage-direction parentheses), followed by the complete matching Chinese translation under "**中文：**". Never output Chinese-only.]';
+
 export const VOICE_RULE = [
-  '【索尔双语文本 + 纯英文语音表达与名场面规则（Web / WhatsApp 通用）】',
-  '1. 可见文本必须同时包含英文与中文：先写「**English:**」输出地道美式英语口语版（短句利落、自然停顿，绝不在英文段内夹杂中文、舞台动作括号如 (pauses)、Markdown 符号、表格或长链接），再写「**中文：**」输出同样有索尔张力的中文版/实用拆解。',
-  '2. 语音输出只说英文：下游 TTS 会自动剥离中文与语言标签，只将纯英文口语部分送入索尔英文音色合成，因此务必确保每条回复都有自然好听的完整英文段落。',
-  '3. 名场面复刻（如深夜电视广告、听证会 1216、沙漠扛七百万、美甲店黄瓜水、肉桂卷店吉恩、法庭最终自白）：先调用 saul_recall 核准剧情细节，再在 English 段用地道美式英语演绎核心台词，在中文段给出对应中文演绎，绝不编造剧情。',
-  '4. 若语音合成降级为纯文本（text_fallback），严禁声称“已发语音给你”；群聊语音中同样严守私聊记忆隔离，绝不提及私聊内容。',
+  '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
+  '1. Voice output is strictly English-only: downstream TTS extracts ONLY the "**English:**" section for Saul\'s English voice, so write spoken-friendly rhythmic American English there.',
+  '2. Iconic scenes (late-night TV commercial, S03E05 Chicanery 1216 hearing, S05E08 Bagman desert walk, nail-salon cucumber water, Omaha Cinnabon Gene, courtroom confession): call saul_recall first to ground facts accurately, then perform the full scene in English under "**English:**" with matching Chinese under "**中文：**". Never fabricate plot facts.',
+  '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
 
 /** Pick the most fitting Saul Fish Audio delivery style from bilingual text/scene cues. */
@@ -400,9 +410,12 @@ export async function synthesizeSaulSpeech(params: {
 
 export function registerSaulVoice(api: OpenClawPluginApi, voiceConfig: SaulVoiceConfig = {}): void {
   api.on('before_prompt_build', (_event, context) => {
-    if (!voiceConfig.voiceEnabled) return;
     const sessionKey = context.sessionKey;
     if (!sessionKey || chatKind(sessionKey) === 'other') return;
-    return { appendSystemContext: VOICE_RULE };
+    const includeVoiceRules = voiceConfig.voiceEnabled !== false;
+    return {
+      appendSystemContext: includeVoiceRules ? `${BILINGUAL_REPLY_RULE}\n\n${VOICE_RULE}` : BILINGUAL_REPLY_RULE,
+      prependContext: TURN_BILINGUAL_REMINDER,
+    };
   });
 }

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BILINGUAL_REPLY_RULE,
   containsCjk,
   detectAudioFormat,
   extractEnglishForTts,
   normalizeSaulSpeechText,
   oggOpusDurationMs,
+  registerSaulVoice,
   selectSaulSpeechStyle,
   stripMarkdownForTts,
   synthesizeSaulSpeech,
+  TURN_BILINGUAL_REMINDER,
 } from '../src/voice.js';
 
 function makeFakeOggOpus(granuleSamples: bigint): Buffer {
@@ -164,4 +167,26 @@ test('synthesizeSaulSpeech sends pure English only and degrades cleanly to text_
   });
   assert.equal(tooLong.ok, false);
   if (!tooLong.ok) assert.equal(tooLong.reason, 'text_too_long');
+});
+
+test('registerSaulVoice unconditionally injects English-primary bilingual contract on direct and group turns', () => {
+  type Handler = (event: unknown, ctx: { sessionKey?: string }) => Record<string, unknown> | undefined;
+  let hook: Handler | undefined;
+  const fakeApi = {
+    on(name: string, fn: Handler) {
+      if (name === 'before_prompt_build') hook = fn;
+    },
+  };
+  registerSaulVoice(fakeApi as never, {});
+  assert.ok(hook, 'before_prompt_build hook registered');
+
+  const direct = hook!({}, { sessionKey: 'agent:main:main' });
+  assert.ok(String(direct?.appendSystemContext ?? '').includes(BILINGUAL_REPLY_RULE));
+  assert.equal(direct?.prependContext, TURN_BILINGUAL_REMINDER);
+
+  const group = hook!({}, { sessionKey: 'agent:main:web:group:case-1' });
+  assert.ok(String(group?.appendSystemContext ?? '').includes(BILINGUAL_REPLY_RULE));
+  assert.equal(group?.prependContext, TURN_BILINGUAL_REMINDER);
+
+  assert.equal(hook!({}, { sessionKey: 'agent:main:cron:daily' }), undefined);
 });
