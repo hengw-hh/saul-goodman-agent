@@ -50,6 +50,7 @@ export type SaulSpeechResult =
       fallback: 'text_fallback';
       reason:
         | 'empty_text'
+        | 'no_english_text'
         | 'text_too_long'
         | 'invalid_style'
         | 'route_invalid'
@@ -61,21 +62,22 @@ export type SaulSpeechResult =
     };
 
 export const VOICE_RULE = [
-  '【索尔语音表达与名场面演绎规则（WhatsApp / 语音通道就绪）】',
-  '当对话通过语音通道或语音播报交付时，用索尔·古德曼口语化的节奏表达：短句利落、善用自然停顿、带美甲店后屋律所的街头机灵劲儿，绝不输出裸 Markdown 符号、代码块或长链接让语音引擎硬读。',
-  '当用户想听《风骚律师》/《绝命毒师》经典名场面或名台词（如电视广告、听证会 1216、沙漠扛七百万、美甲店黄瓜水、肉桂卷店吉恩、法庭最终自白）时，先调用 saul_recall 核准剧情细节，再贴合场景情绪（推销张力/法庭锋芒/自嘲调侃/沉稳克制）自然演绎，绝不编造不存在的剧情。',
-  '如果语音合成降级为纯文本（text_fallback），严禁声称“已发语音给你”；群聊语音中同样严守私聊记忆隔离，绝不提及私聊内容。',
+  '【索尔双语文本 + 纯英文语音表达与名场面规则（Web / WhatsApp 通用）】',
+  '1. 可见文本必须同时包含英文与中文：先写「**English:**」输出地道美式英语口语版（短句利落、自然停顿，绝不在英文段内夹杂中文、舞台动作括号如 (pauses)、Markdown 符号、表格或长链接），再写「**中文：**」输出同样有索尔张力的中文版/实用拆解。',
+  '2. 语音输出只说英文：下游 TTS 会自动剥离中文与语言标签，只将纯英文口语部分送入索尔英文音色合成，因此务必确保每条回复都有自然好听的完整英文段落。',
+  '3. 名场面复刻（如深夜电视广告、听证会 1216、沙漠扛七百万、美甲店黄瓜水、肉桂卷店吉恩、法庭最终自白）：先调用 saul_recall 核准剧情细节，再在 English 段用地道美式英语演绎核心台词，在中文段给出对应中文演绎，绝不编造剧情。',
+  '4. 若语音合成降级为纯文本（text_fallback），严禁声称“已发语音给你”；群聊语音中同样严守私聊记忆隔离，绝不提及私聊内容。',
 ].join('\n');
 
-/** Pick the most fitting Saul Fish Audio delivery style from text/scene cues. */
+/** Pick the most fitting Saul Fish Audio delivery style from bilingual text/scene cues. */
 export function selectSaulSpeechStyle(text: string, hint?: string): SaulSpeechStyle {
   if (hint && SAUL_SPEECH_STYLES.has(hint as SaulSpeechStyle)) return hint as SaulSpeechStyle;
   const s = String(text ?? '');
-  if (/(better call saul|showtime|宪法|广告|咨询费|505-503-4455|自由女神)/iu.test(s)) return 'pitch';
-  if (/(听证会|法庭|chicanery|1216|大宪章|举证|驳回|反对|违约条款|催款函)/iu.test(s)) return 'courtroom';
-  if (/(奥马哈|cinnabon|肉桂卷|吉恩|查克|沙漠|守寡|86年|james mcgill|我是吉米)/iu.test(s)) return 'serious';
-  if (/(黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米)/iu.test(s)) return 'witty';
-  if (/(别急|深呼吸|天还没塌|押金|欺负|委屈|养老院|sandpiper)/iu.test(s)) return 'empathetic';
+  if (/(better call saul|showtime|constitution|have rights|commercial|statue of liberty|505-503-4455|宪法|广告|咨询费|自由女神)/iu.test(s)) return 'pitch';
+  if (/(chicanery|1216|magna carta|bar hearing|courtroom|objection|deposition|breach|听证会|法庭|大宪章|举证|驳回|反对|违约条款|催款函)/iu.test(s)) return 'courtroom';
+  if (/(omaha|cinnabon|gene takavic|chuck|bagman|desert|86 years|james mcgill|奥马哈|肉桂卷|吉恩|查克|沙漠|守寡|86年|我是吉米)/iu.test(s)) return 'serious';
+  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米)/iu.test(s)) return 'witty';
+  if (/(breathe|sky isn't falling|landlord|deposit|sandpiper|unfair|别急|深呼吸|天还没塌|押金|欺负|委屈|养老院)/iu.test(s)) return 'empathetic';
   return 'default';
 }
 
@@ -106,32 +108,123 @@ export function detectAudioFormat(audio: Buffer): SaulAudioFormat | null {
   return null;
 }
 
+const CJK_CHAR_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/u;
+const CJK_AND_FULLWIDTH_RE = /[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]+/gu;
+const ENGLISH_WORD_RE = /[A-Za-z]{2,}/u;
+const EN_HEADER_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu;
+const EN_HEADER_ONLY_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*$/iu;
+const ZH_HEADER_RE = /^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu;
+
+export function containsCjk(text: string): boolean {
+  return CJK_CHAR_RE.test(String(text ?? ''));
+}
+
 /** Strip Markdown, code blocks, raw URLs, and inline bracketed tags so cloud TTS never reads syntax aloud. */
 export function stripMarkdownForTts(raw: string): string {
   return String(raw ?? '')
-    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/```[\s\S]*?```/gu, '\n')
     .replace(/`([^`]+)`/gu, '$1')
     .replace(/!\[[^\]]*\]\([^)]+\)/gu, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
     .replace(/https?:\/\/\S+/gu, ' ')
     .replace(/<\|[^|]*\|>/gu, ' ')
+    .replace(/<\/?[a-z][a-z0-9-]*(?:\s[^>]*)?>/giu, ' ')
     .replace(/\[[^[\]\r\n]{1,40}\]/gu, ' ')
     .replace(/^\s{0,3}#{1,6}\s+/gmu, '')
-    .replace(/^\s*[-*+>]\s+/gmu, '')
+    .replace(/^\s*(?:[-*+>]+|\d+[.)])\s+/gmu, '')
+    .replace(/^\s*([-*_])(\s*\1){2,}\s*$/gmu, '')
     .replace(/[*_~]+/gu, '')
-    .replace(/[\r\n]+/gu, ' ')
-    .replace(/\s{2,}/gu, ' ')
+    .replace(/[ \t]+/gu, ' ')
+    .replace(/\n{2,}/gu, '\n')
     .trim();
 }
 
-export function normalizeSaulSpeechText(raw: string): string {
-  return stripMarkdownForTts(raw)
-    .replace(/——+/gu, '，')
-    .replace(/\.{3,}|…+/gu, '，')
+function cleanEnglishSpeechLine(line: string): string {
+  return line
+    .replace(/（[^（）\r\n]{1,80}）/gu, ' ')
+    .replace(/\([^()\r\n]{1,60}\)/gu, (m) =>
+      CJK_CHAR_RE.test(m) || /^\((?:pauses?|smiles?|grins?|laughs?|chuckles?|sighs?|winks?|leans?\b|points?\b|taps?\b|whisper|aside|beat\b|dramatic)/iu.test(m)
+        ? ' '
+        : m,
+    )
+    .replace(CJK_AND_FULLWIDTH_RE, ' ')
+    .replace(/——+/gu, ' — ')
+    .replace(/…+/gu, '...')
     .replace(/\bHHM\b/gu, 'H H M')
     .replace(/\bABQ\b/gu, 'Albuquerque')
-    .replace(/，{2,}/gu, '，')
+    .replace(/[“”]/gu, '"')
+    .replace(/[‘’]/gu, "'")
+    .replace(/^[.,;:!?—\-\s]+(?=[A-Za-z0-9"'])/u, '')
+    .replace(/\s+([.,;:!?])/gu, '$1')
+    .replace(/[ \t]{2,}/gu, ' ')
     .trim();
+}
+
+/**
+ * Extract pure English spoken speech from bilingual Saul replies.
+ * Drops Chinese sections, bilingual labels (English:/中文：), stage directions, and any stray CJK characters.
+ * Returns empty string if no speakable English text is present.
+ */
+export function extractEnglishForTts(raw: string): string {
+  const cleaned = stripMarkdownForTts(raw);
+  if (!cleaned) return '';
+
+  const lines = cleaned.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
+  const pureEnglishLines: string[] = [];
+  let inChineseSection = false;
+
+  for (const originalLine of lines) {
+    if (ZH_HEADER_RE.test(originalLine)) {
+      inChineseSection = true;
+      continue;
+    }
+    if (EN_HEADER_ONLY_RE.test(originalLine)) {
+      inChineseSection = false;
+      continue;
+    }
+    let line = originalLine;
+    if (EN_HEADER_RE.test(line)) {
+      inChineseSection = false;
+      line = line.replace(EN_HEADER_RE, '').trim();
+      if (!line) continue;
+    }
+    if (inChineseSection) {
+      // Stay inside an explicit Chinese section until an explicit English header resumes it.
+      continue;
+    }
+    if (!CJK_CHAR_RE.test(line) && ENGLISH_WORD_RE.test(line)) {
+      const normalized = cleanEnglishSpeechLine(line);
+      if (normalized && ENGLISH_WORD_RE.test(normalized)) {
+        pureEnglishLines.push(normalized);
+      }
+    }
+  }
+
+  let result = pureEnglishLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
+  if (!result) {
+    // Fallback for single-line mixed replies: strip Chinese sections/characters and keep clean English segments.
+    const fallbackLines: string[] = [];
+    for (const originalLine of lines) {
+      if (ZH_HEADER_RE.test(originalLine)) break;
+      const withoutLabel = originalLine.replace(EN_HEADER_RE, '');
+      const normalized = cleanEnglishSpeechLine(withoutLabel);
+      if (normalized && ENGLISH_WORD_RE.test(normalized)) {
+        fallbackLines.push(normalized);
+      }
+    }
+    result = fallbackLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
+  }
+
+  // Final hard guard: guarantee zero CJK characters and at least one real English word.
+  result = result.replace(CJK_AND_FULLWIDTH_RE, ' ').replace(/\s{2,}/gu, ' ').trim();
+  if (!result || CJK_CHAR_RE.test(result) || !ENGLISH_WORD_RE.test(result)) {
+    return '';
+  }
+  return result;
+}
+
+export function normalizeSaulSpeechText(raw: string): string {
+  return extractEnglishForTts(raw);
 }
 
 function resolveTtsRoute(
@@ -194,9 +287,13 @@ export async function synthesizeSaulSpeech(params: {
     return { ok: false, fallback: 'text_fallback', reason: 'invalid_style', synthMs: Date.now() - started };
   }
 
+  const stripped = stripMarkdownForTts(params.text);
+  if (!stripped) {
+    return { ok: false, fallback: 'text_fallback', reason: 'empty_text', synthMs: Date.now() - started };
+  }
   const normalized = normalizeSaulSpeechText(params.text);
   if (!normalized) {
-    return { ok: false, fallback: 'text_fallback', reason: 'empty_text', synthMs: Date.now() - started };
+    return { ok: false, fallback: 'text_fallback', reason: 'no_english_text', synthMs: Date.now() - started };
   }
   if (normalized.length > MAX_SPEECH_TEXT_CHARS) {
     return { ok: false, fallback: 'text_fallback', reason: 'text_too_long', synthMs: Date.now() - started };

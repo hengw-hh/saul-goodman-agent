@@ -18,17 +18,46 @@ function loadSaulStyleProfile(){
  return null;
 }
 const STYLE_PROFILE=loadSaulStyleProfile();
-const DEFAULT_PERSONA=STYLE_PROFILE?.cloudPersona||'索尔·古德曼（Jimmy McGill），中年男性律师兼天生推销员，嗓音略带沙哑磁性、咬字干脆、节奏轻快自然。';
+const DEFAULT_PERSONA=STYLE_PROFILE?.cloudPersona||'Saul Goodman (Jimmy McGill), middle-aged American strip-mall defense lawyer and born salesman from Albuquerque. Raspy warm baritone, crisp articulation, lively rhythmic cadence.';
 const STYLE_PROMPTS={
- default:STYLE_PROFILE?.emotions?.default||'松弛老练、略带街头戏谑和游刃有余的自信；核心筹码加重，句尾干脆。',
- pitch:STYLE_PROFILE?.emotions?.pitch||'经典电视广告推销员模式（Better Call Saul!）：音量饱满、语调上扬有戏剧张力与节奏停顿。',
- courtroom:STYLE_PROFILE?.emotions?.courtroom||'法庭辩论与律协听证会模式：节奏步步紧逼、逻辑锋利，关键事实前放慢半拍制造压迫感。',
- sharp:STYLE_PROFILE?.emotions?.courtroom||'锋利直接、节奏紧凑、直击要点。',
- witty:STYLE_PROFILE?.emotions?.witty||'街头黑色幽默与调侃模式：语速轻快、带促狭笑意与反讽停顿。',
- serious:STYLE_PROFILE?.emotions?.serious||'卸下浮夸外壳的 Jimmy McGill 模式：语速放慢、声线压低沉稳、真实克制。',
- empathetic:STYLE_PROFILE?.emotions?.empathetic||'替小人物出气与安抚受委屈客户的模式：先温和稳住场子，再笃定护短。',
+ default:STYLE_PROFILE?.emotions?.default||'Relaxed, street-smart, lightly wry and effortlessly confident; punch the key leverage words and land endings cleanly.',
+ pitch:STYLE_PROFILE?.emotions?.pitch||'Classic late-night TV commercial salesman mode (Better Call Saul!): bold projection, upbeat dramatic cadence, crisp breath beats before punchlines.',
+ courtroom:STYLE_PROFILE?.emotions?.courtroom||'Courtroom cross-examination and bar hearing mode (Chicanery): razor-sharp pacing, escalating tension, deliberate pause before the decisive fact.',
+ sharp:STYLE_PROFILE?.emotions?.courtroom||'Sharp, direct, crisp pacing.',
+ witty:STYLE_PROFILE?.emotions?.witty||'Streetwise dark humor and playful banter mode: brisk tempo, wry grin in the voice, comedic beat before the twist.',
+ serious:STYLE_PROFILE?.emotions?.serious||'Unmasked Jimmy McGill mode: slower cadence, lower grounded voice, restrained and sincere.',
+ empathetic:STYLE_PROFILE?.emotions?.empathetic||'Sticking up for the little guy mode: warm steady opening shifting into practical loyal energy.',
 };
-function styleInstruction(style){return `${DEFAULT_PERSONA}${STYLE_PROMPTS[style]||STYLE_PROMPTS.default}`;}
+function styleInstruction(style){return `${DEFAULT_PERSONA} ${STYLE_PROMPTS[style]||STYLE_PROMPTS.default}`;}
+const CJK_CHAR_RE=/[\u3400-\u9FFF\uF900-\uFAFF]/u;
+const CJK_FULLWIDTH_RE=/[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]+/gu;
+const ENGLISH_WORD_RE=/[A-Za-z]{2,}/u;
+export function extractEnglishSpeech(text){
+ const lines=String(text||'').replace(/<\/?[a-z][a-z0-9-]*(?:\s[^>]*)?>/giu,' ').split(/\r?\n/u).map(l=>l.trim()).filter(Boolean);
+ const kept=[];let inZh=false;
+ for(const raw of lines){
+  if(/^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu.test(raw)){inZh=true;continue;}
+  if(/^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*$/iu.test(raw)){inZh=false;continue;}
+  const isEnHeader=/^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu.test(raw);
+  if(isEnHeader)inZh=false;
+  if(inZh)continue;
+  const line=raw.replace(/^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu,'').trim();
+  if(!line)continue;
+  if(!CJK_CHAR_RE.test(line)&&ENGLISH_WORD_RE.test(line))kept.push(line);
+ }
+ let out=kept.join(' ').trim();
+ if(!out){
+  const fb=[];
+  for(const raw of lines){
+   if(/^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu.test(raw))break;
+   const cleaned=raw.replace(/^(?:english|en|英文)\s*[:：-]?\s*/iu,'').replace(CJK_FULLWIDTH_RE,' ').replace(/\s{2,}/gu,' ').trim();
+   if(cleaned&&ENGLISH_WORD_RE.test(cleaned))fb.push(cleaned);
+  }
+  out=fb.join(' ').trim();
+ }
+ out=out.replace(CJK_FULLWIDTH_RE,' ').replace(/\s{2,}/gu,' ').trim();
+ return out&&!CJK_CHAR_RE.test(out)&&ENGLISH_WORD_RE.test(out)?out:'';
+}
 const MIME={opus:'audio/ogg',mp3:'audio/mpeg',wav:'audio/wav'};
 const digest=s=>createHash('sha256').update(String(s||'')).digest();
 const auth=(a,k)=>Boolean(k)&&timingSafeEqual(digest(a||''),digest(`Bearer ${k}`));
@@ -68,7 +97,7 @@ export function createTtsServer({bridgeKey,fishKey,voiceId=process.env.SAUL_TTS_
   if(![undefined,'saul-tts',...CLOUD_MODELS].includes(data.model)||typeof data.input!=='string'||!data.input.trim()||data.input.length>MAX_TEXT)return send(400,{error:{type:'invalid_request',message:'invalid_request'}});
   if((data.voice??'saul-v1')!=='saul-v1')return send(400,{error:{type:'invalid_request',message:'invalid_request'}});
   const style=data.style||'default',format=safeFormat(data.response_format);if(!STYLES.has(style))return send(400,{error:{type:'invalid_request',message:'invalid_request'}});
-  request=createHash('sha256').update(data.input).digest('hex').slice(0,12);const text=data.stripInlineTags===false?data.input:stripInlineTags(data.input);if(!text)return send(400,{error:{type:'invalid_request',message:'invalid_request'}});
+  request=createHash('sha256').update(data.input).digest('hex').slice(0,12);const stripped=data.stripInlineTags===false?data.input:stripInlineTags(data.input);if(!stripped)return send(400,{error:{type:'invalid_request',message:'invalid_request'}});const englishOnly=process.env.SAUL_TTS_ENGLISH_ONLY!=='0';const text=englishOnly?extractEnglishSpeech(stripped):stripped;if(!text)return send(400,{error:{type:'english_only_required',message:'english_only_required',fallback:'text_fallback'}});
   if(!fishKey||!voiceId)return send(503,failure());
   const deadline=Date.now()+Math.min(deadlineMs,DEFAULT_DEADLINE_MS);let release;try{release=await acquire();}catch{return send(503,failure());}
   try{

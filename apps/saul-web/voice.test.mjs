@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createSaulWebServer, stripMarkdownForTts, SECURITY_HEADERS } from './server.mjs';
+import { createSaulWebServer, extractEnglishForTts, stripMarkdownForTts, SECURITY_HEADERS } from './server.mjs';
 
 const KEY = 'nine-router-test-key-abcdef123456';
 const up = { mode: 'ok', stt: [], tts: [] };
@@ -161,32 +161,41 @@ test('stripMarkdownForTts keeps spoken text only', () => {
   assert.equal(stripMarkdownForTts('啊'.repeat(5000)).length, 1200);
 });
 
-test('POST /api/voice/tts passes audio through with proper payload', async () => {
+test('POST /api/voice/tts extracts English-only speech from bilingual text and passes audio through', async () => {
   up.mode = 'ok';
   const app = await startApp({ nineRouterKey: KEY });
   try {
-    const res = await tts(app.base, { text: '**S’all good**, man. ' + '长'.repeat(3000), style: 'sly' });
+    const bilingual = '**English:**\n**S’all good**, man. ' + 'a '.repeat(800) + '\n\n**中文：**\n一切搞定，伙计！';
+    const res = await tts(app.base, { text: bilingual, style: 'witty' });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-type'), 'audio/mpeg');
+    assert.equal(res.headers.get('x-saul-tts-lang'), 'en');
     assert.equal(Buffer.from(await res.arrayBuffer()).toString(), 'ID3fakeaudio');
     const seen = up.tts.at(-1);
     assert.equal(seen.headers.authorization, `Bearer ${KEY}`);
     assert.equal(seen.body.model, 'saul-tts');
     assert.equal(seen.body.voice, 'saul-v1');
     assert.equal(seen.body.response_format, 'mp3');
-    assert.equal(seen.body.style, 'sly');
-    assert.equal(seen.body.input.length, 1200);
-    assert.ok(seen.body.input.startsWith('S’all good, man.'));
+    assert.equal(seen.body.style, 'witty');
+    assert.ok(seen.body.input.length <= 1200 && seen.body.input.length > 0);
+    assert.ok(seen.body.input.startsWith("S'all good, man."), seen.body.input);
+    assert.equal(/[\u3400-\u9FFF]/u.test(seen.body.input), false, seen.body.input);
+    assert.equal(seen.body.input.includes('English:'), false);
+
+    // Pure bilingual extraction check (HTML tags + quotes inside Chinese block stay out)
+    const extracted = extractEnglishForTts('**English:**\nDid you know that you have rights? (smiles)\n\n**中文：**\n你知道自己拥有权利吗？\n> "Better Call Saul!"\n<details><summary>拆局</summary></details>');
+    assert.equal(extracted, 'Did you know that you have rights?');
+    assert.equal(extractEnglishForTts('纯中文没有英文'), '');
   } finally {
     await app.stop();
   }
 });
 
-test('POST /api/voice/tts failures return text_fallback without key', async () => {
+test('POST /api/voice/tts failures return text_fallback without key and reject Chinese-only text', async () => {
   up.mode = 'fail';
   let app = await startApp({ nineRouterKey: KEY });
   try {
-    let res = await tts(app.base, { text: '你好' });
+    let res = await tts(app.base, { text: 'Better Call Saul!' });
     assert.equal(res.status, 502);
     const text = await res.text();
     assert.ok(!text.includes(KEY));
@@ -195,11 +204,18 @@ test('POST /api/voice/tts failures return text_fallback without key', async () =
     assert.equal(j.fallback, 'text_fallback');
     assert.equal(j.error.code, 'tts_failed');
 
+    // Pure Chinese rejected before calling upstream
+    res = await tts(app.base, { text: '你好，这是一段纯中文回复。' });
+    assert.equal(res.status, 400);
+    const cnErr = await res.json();
+    assert.equal(cnErr.fallback, 'text_fallback');
+    assert.equal(cnErr.error.code, 'no_english_text');
+
     res = await tts(app.base, { text: '```\nonly code\n```' });
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error.code, 'empty_text');
 
-    res = await tts(app.base, { text: 'hi' }, { Origin: 'https://evil.example' });
+    res = await tts(app.base, { text: 'hi there' }, { Origin: 'https://evil.example' });
     assert.equal(res.status, 403);
     assert.equal((await res.json()).fallback, 'text_fallback');
   } finally {
@@ -208,7 +224,7 @@ test('POST /api/voice/tts failures return text_fallback without key', async () =
   }
   app = await startApp();
   try {
-    const j = await (await tts(app.base, { text: 'hi' })).json();
+    const j = await (await tts(app.base, { text: 'hi there' })).json();
     assert.equal(j.fallback, 'text_fallback');
     assert.equal(j.error.code, 'voice_not_configured');
   } finally {

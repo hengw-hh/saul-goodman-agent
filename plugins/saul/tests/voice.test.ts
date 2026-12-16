@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  containsCjk,
   detectAudioFormat,
+  extractEnglishForTts,
   normalizeSaulSpeechText,
   oggOpusDurationMs,
   selectSaulSpeechStyle,
@@ -17,30 +19,39 @@ function makeFakeOggOpus(granuleSamples: bigint): Buffer {
   return buf;
 }
 
-test('stripMarkdownForTts and normalizeSaulSpeechText clean syntax without losing meaning', () => {
-  const input = [
-    '### 合同排雷',
-    '**核心结论**：去 [HHM 官网](https://example.com) 看下条款 `section 4` [清嗓子]。',
+test('extractEnglishForTts and normalizeSaulSpeechText isolate pure English from bilingual replies', () => {
+  const bilingual = [
+    '**English:**',
+    'Did you know that you have rights? (smiles) Check [HHM](https://example.com) in ABQ — Better Call Saul!',
     '```js\nconsole.log("ignore");\n```',
-    '- 第一步：保留证据',
+    '',
+    '**中文：**',
+    '你知道自己拥有权利吗？先别慌，打给我再说——宪法说你有权利。',
+    '> "Quoted English inside Chinese block should stay out."',
+    '<details><summary>展开</summary>细节</details>',
   ].join('\n');
-  const cleaned = stripMarkdownForTts(input);
-  assert.doesNotMatch(cleaned, /###|\*\*|```|https:\/\/|\[清嗓子\]/);
-  assert.match(cleaned, /合同排雷/);
-  assert.match(cleaned, /HHM 官网/);
-  assert.match(cleaned, /保留证据/);
+  const cleaned = stripMarkdownForTts(bilingual);
+  assert.doesNotMatch(cleaned, /\*\*|```|https:\/\/|<details>|<\/details>/);
 
-  const normalized = normalizeSaulSpeechText('我在 ABQ 对付 HHM 律所——你懂的...');
-  assert.match(normalized, /Albuquerque/);
-  assert.match(normalized, /H H M/);
-  assert.doesNotMatch(normalized, /——|\.\.\./);
+  const spoken = extractEnglishForTts(bilingual);
+  assert.equal(containsCjk(spoken), false, spoken);
+  assert.doesNotMatch(spoken, /English:|中文|smiles|console\.log|details|Quoted English/i);
+  assert.match(spoken, /Did you know that you have rights\?/);
+  assert.match(spoken, /H H M/);
+  assert.match(spoken, /Albuquerque/);
+  assert.match(spoken, /Better Call Saul!/);
 
-  assert.equal(selectSaulSpeechStyle('Better Call Saul! 宪法说你有权利'), 'pitch');
-  assert.equal(selectSaulSpeechStyle('在 1216 律协听证会上当众反击'), 'courtroom');
-  assert.equal(selectSaulSpeechStyle('在奥马哈 Cinnabon 肉桂卷店的日子'), 'serious');
-  assert.equal(selectSaulSpeechStyle('美甲店后屋的黄瓜水只给付费客户'), 'witty');
-  assert.equal(selectSaulSpeechStyle('深呼吸，被房东克扣押金天还没塌'), 'empathetic');
-  assert.equal(selectSaulSpeechStyle('普通聊两句'), 'default');
+  // Pure Chinese input returns empty string (never feeds Chinese to English voice).
+  assert.equal(extractEnglishForTts('深呼吸，伙计，天还没塌。'), '');
+  assert.equal(normalizeSaulSpeechText('**中文：** 纯中文回复，没有英文台词。'), '');
+
+  // English & Chinese cues both drive style selection.
+  assert.equal(selectSaulSpeechStyle('Did you know that you have rights? The Constitution says you do!'), 'pitch');
+  assert.equal(selectSaulSpeechStyle('Chicanery at the bar hearing over 1216 and Magna Carta'), 'courtroom');
+  assert.equal(selectSaulSpeechStyle('Working at Cinnabon in Omaha as Gene Takavic'), 'serious');
+  assert.equal(selectSaulSpeechStyle('Cucumber water for customer only at the nail salon'), 'witty');
+  assert.equal(selectSaulSpeechStyle('Take a deep breath, that landlord cannot keep your deposit'), 'empathetic');
+  assert.equal(selectSaulSpeechStyle('Just grabbing coffee'), 'default');
 });
 
 test('oggOpusDurationMs and detectAudioFormat validate audio headers accurately', () => {
@@ -60,14 +71,14 @@ test('oggOpusDurationMs and detectAudioFormat validate audio headers accurately'
   assert.equal(detectAudioFormat(Buffer.from('not-an-audio-file-at-all-0123456789')), null);
 });
 
-test('synthesizeSaulSpeech succeeds with Opus duration parsing and degrades cleanly to text_fallback on failures', async () => {
+test('synthesizeSaulSpeech sends pure English only and degrades cleanly to text_fallback', async () => {
   const ogg = makeFakeOggOpus(144000n); // 3000ms
   let capturedBody: Record<string, unknown> | undefined;
   let capturedAuth = '';
   const logs: string[] = [];
 
   const okRes = await synthesizeSaulSpeech({
-    text: '**深呼吸，伙计**，天还没塌。',
+    text: '**English:**\nTake a breath, pal. The sky is not falling.\n\n**中文：**\n深呼吸，伙计，天还没塌。',
     style: 'witty',
     format: 'opus',
     voiceConfig: {
@@ -97,13 +108,31 @@ test('synthesizeSaulSpeech succeeds with Opus duration parsing and degrades clea
     assert.equal(okRes.providerModel, 'fish-audio/s3-pro-free');
   }
   assert.equal(capturedAuth, 'Bearer secret-router-key-should-not-log');
-  assert.equal(capturedBody?.input, '深呼吸，伙计，天还没塌。');
+  assert.equal(capturedBody?.input, 'Take a breath, pal. The sky is not falling.');
+  assert.equal(containsCjk(String(capturedBody?.input ?? '')), false);
   assert.equal(capturedBody?.style, 'witty');
-  assert.equal(logs.some((l) => l.includes('secret-router-key') || l.includes('深呼吸')), false);
+  assert.equal(logs.some((l) => l.includes('secret-router-key') || l.includes('Take a breath')), false);
+
+  // Pure Chinese degrades cleanly with no_english_text without hitting upstream
+  const pureChinese = await synthesizeSaulSpeech({
+    text: '纯中文测试，不应送进英文音色。',
+    voiceConfig: {
+      ttsBaseUrl: 'http://nine-router:20128/v1',
+      apiKey: 'test-key',
+      fetchImpl: (async () => {
+        throw new Error('should not call upstream');
+      }) as typeof globalThis.fetch,
+    },
+  });
+  assert.equal(pureChinese.ok, false);
+  if (!pureChinese.ok) {
+    assert.equal(pureChinese.fallback, 'text_fallback');
+    assert.equal(pureChinese.reason, 'no_english_text');
+  }
 
   // Upstream 503 degrades gracefully to text_fallback
   const fail503 = await synthesizeSaulSpeech({
-    text: '测试降级',
+    text: 'Fallback test line.',
     voiceConfig: {
       ttsBaseUrl: 'http://nine-router:20128/v1',
       apiKey: 'test-key',
@@ -118,7 +147,7 @@ test('synthesizeSaulSpeech succeeds with Opus duration parsing and degrades clea
 
   // Missing API key degrades gracefully to text_fallback
   const noKey = await synthesizeSaulSpeech({
-    text: '测试缺密钥',
+    text: 'Missing key test.',
     voiceConfig: { ttsBaseUrl: 'http://nine-router:20128/v1' },
     env: {},
   });
