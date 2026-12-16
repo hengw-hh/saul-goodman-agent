@@ -160,7 +160,7 @@ export async function provisionSpeech({
       ),
     );
     summary.aliases.push(
-      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-tts', model: 'selfhosted-tts/saul-tts' }, fetchImpl),
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-tts', model: 'selfhosted-tts/saul-tts/saul-v1' }, fetchImpl),
     );
   } else {
     summary.skipped.push('saul-tts (SAUL_TTS_BRIDGE_KEY missing)');

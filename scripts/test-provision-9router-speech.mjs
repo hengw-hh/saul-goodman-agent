@@ -54,7 +54,7 @@ test('provisionSpeech registers ASR/TTS bridges and Fish Audio idempotently with
   assert.equal(first.providers.length, 3);
   assert.equal(first.providers.every((p) => p.action === 'created'), true);
   assert.equal(aliases['saul-asr'], 'selfhosted-stt/qwen-audio-3.0-asr-flash');
-  assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts');
+  assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts/saul-v1');
 
   // Second run is idempotent: providers are kept, not duplicated.
   const second = await provisionSpeech({
