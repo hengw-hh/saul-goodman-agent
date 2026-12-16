@@ -2,7 +2,9 @@ name: saul-goodman
 
 services:
   nine-router:
-    image: decolua/9router:0.6.1@sha256:1490de1ceac4e4f24b2ef7b17cd6b1100f9438868f4f23e9329fadc543785b84
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.9router
     restart: unless-stopped
     init: true
     ports:
@@ -21,6 +23,16 @@ services:
       REQUIRE_API_KEY: "true"
       ENABLE_REQUEST_LOGS: "false"
       OBSERVABILITY_ENABLED: "true"
+      SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
+      SAUL_ASR_BRIDGE_ENABLED: ${SAUL_ASR_BRIDGE_ENABLED:-0}
+      SAUL_TTS_BRIDGE_ENABLED: ${SAUL_TTS_BRIDGE_ENABLED:-0}
+      SAUL_ASR_MODEL: ${SAUL_ASR_MODEL:-qwen-audio-3.0-asr-flash}
+      SAUL_DASHSCOPE_ASR_URL: ${SAUL_DASHSCOPE_ASR_URL:-https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation}
+      SAUL_DASHSCOPE_API_KEY: ${SAUL_DASHSCOPE_API_KEY:-}
+      SAUL_ASR_BRIDGE_KEY: ${SAUL_ASR_BRIDGE_KEY:-}
+      SAUL_TTS_BRIDGE_KEY: ${SAUL_TTS_BRIDGE_KEY:-}
+      SAUL_FISH_AUDIO_API_KEY: ${SAUL_FISH_AUDIO_API_KEY:-}
+      SAUL_TTS_FISH_VOICE_ID: ${SAUL_TTS_FISH_VOICE_ID:-}
     volumes:
       - saul-nine-router-data:/app/data
     networks: [saul-backend]

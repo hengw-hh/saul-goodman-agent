@@ -770,6 +770,7 @@ code { font-family: var(--font-mono); }
 .composer .btn--ghost { color: var(--paper-ink); border-color: rgba(43, 33, 25, .3); background: rgba(43, 33, 25, .05); }
 .composer #stopBtn { color: var(--red-deep); border-color: var(--red); }
 .composer.is-busy .btn--primary { animation: none; }
+.composer .btn--mic.is-recording { color: #fff; background: var(--red); border-color: var(--red); }
 .composer__fine { max-width: 880px; margin: 6px auto 0; font-size: 11px; color: var(--muted); text-align: center; }
 
 /* ---------------- dialog ---------------- */

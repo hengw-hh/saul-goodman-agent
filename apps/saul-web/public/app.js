@@ -28,6 +28,7 @@ const els = {
   input: $('input'),
   sendBtn: $('sendBtn'),
   stopBtn: $('stopBtn'),
+  micBtn: $('micBtn'),
   composerHint: $('composerHint'),
   dialog: $('settingsDialog'),
   settingsForm: $('settingsForm'),
@@ -323,11 +324,128 @@ function welcomeCard() {
   );
 }
 
+/* ---------------- voice (minimal) ---------------- */
+
+const voice = { rec: null, audio: null, url: '', btn: null };
+
+/** Encode Float32 mono samples to 16 kHz PCM16 WAV. */
+function encodeWav(chunks, srcRate) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const input = new Float32Array(total);
+  let off = 0;
+  for (const c of chunks) { input.set(c, off); off += c.length; }
+  const rate = 16000;
+  const ratio = srcRate / rate;
+  const len = Math.floor(total / ratio);
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, len * 2, true);
+  for (let i = 0; i < len; i++) {
+    const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+async function toggleRecording() {
+  if (voice.rec) return stopRecording();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return toast('麦克风被拒之门外——在浏览器里给律所开个权限吧');
+  }
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks = [];
+  node.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  src.connect(node);
+  node.connect(ctx.destination);
+  const started = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    els.micBtn.textContent = `⏹ 录音中 0:${String(s).padStart(2, '0')}`;
+    if (s >= 60) stopRecording();
+  };
+  voice.rec = { stream, ctx, node, src, chunks, timer: setInterval(tick, 250) };
+  els.micBtn.classList.add('is-recording');
+  tick();
+}
+
+async function stopRecording() {
+  const r = voice.rec;
+  if (!r) return;
+  voice.rec = null;
+  clearInterval(r.timer);
+  r.node.disconnect();
+  r.src.disconnect();
+  r.stream.getTracks().forEach((t) => t.stop());
+  const wav = encodeWav(r.chunks, r.ctx.sampleRate);
+  r.ctx.close();
+  els.micBtn.classList.remove('is-recording');
+  els.micBtn.textContent = '…';
+  els.micBtn.disabled = true;
+  try {
+    const res = await fetch('/api/voice/stt', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || !j.ok) return toast(j?.error?.message ?? '转写失败，Saul 没听清');
+    if (!j.text) return toast('没听到内容，再说一遍？');
+    els.input.value = els.input.value ? `${els.input.value} ${j.text}` : j.text;
+    autoGrow();
+    els.input.focus();
+  } catch {
+    toast('语音服务连不上');
+  } finally {
+    els.micBtn.textContent = '🎤';
+    els.micBtn.disabled = false;
+  }
+}
+
+function stopSpeaking() {
+  voice.audio?.pause();
+  if (voice.url) URL.revokeObjectURL(voice.url);
+  if (voice.btn) voice.btn.textContent = '🔊 播报';
+  voice.audio = null;
+  voice.url = '';
+  voice.btn = null;
+}
+
+async function toggleSpeak(msg, btn) {
+  const wasMine = voice.btn === btn;
+  stopSpeaking();
+  if (wasMine) return;
+  voice.btn = btn;
+  btn.textContent = '…';
+  try {
+    const res = await fetch('/api/voice/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: msg.content }) });
+    if (voice.btn !== btn) return;
+    if (!res.ok || !(res.headers.get('content-type') ?? '').startsWith('audio/')) {
+      const j = await res.json().catch(() => ({}));
+      stopSpeaking();
+      return toast(j?.error?.message ?? '播报暂不可用，请看文字版');
+    }
+    voice.url = URL.createObjectURL(await res.blob());
+    voice.audio = new Audio(voice.url);
+    voice.audio.onended = stopSpeaking;
+    btn.textContent = '⏹ 停止';
+    await voice.audio.play();
+  } catch {
+    if (voice.btn === btn) stopSpeaking();
+    toast('播报失败，请看文字版');
+  }
+}
+
 function makeMessageTools(msg, isLastAssistant) {
   return h(
     'footer',
     { class: 'msg__tools' },
     h('button', { type: 'button', class: 'tool', onclick: () => copyText(msg.content) }, '⧉ 复制'),
+    msg.content && !msg.error ? h('button', { type: 'button', class: 'tool tool--speak', onclick: (e) => toggleSpeak(msg, e.currentTarget) }, '🔊 播报') : null,
     isLastAssistant ? h('button', { type: 'button', class: 'tool', onclick: regenerate }, '↻ 重新生成') : null,
     msg.error && !state.settings.demo
       ? h('button', { type: 'button', class: 'tool tool--accent', onclick: () => setDemo(true, true) }, '▶ 开启演示模式')
@@ -674,6 +792,7 @@ els.input.addEventListener('keydown', (e) => {
 });
 els.input.addEventListener('input', autoGrow);
 els.stopBtn.addEventListener('click', stopStreaming);
+els.micBtn.addEventListener('click', toggleRecording);
 els.newCaseBtn.addEventListener('click', createCase);
 els.exportBtn.addEventListener('click', exportCase);
 els.drawerToggle.addEventListener('click', () => (els.sidebar.classList.contains('is-open') ? closeDrawer() : openDrawer()));

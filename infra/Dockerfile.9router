@@ -1,0 +1,15 @@
+FROM decolua/9router:0.6.1@sha256:1490de1ceac4e4f24b2ef7b17cd6b1100f9438868f4f23e9329fadc543785b84
+
+RUN apk add --no-cache ffmpeg
+COPY infra/9router/asr-bridge.mjs /opt/saul/asr-bridge.mjs
+COPY infra/9router/tts-bridge.mjs /opt/saul/tts-bridge.mjs
+COPY infra/9router/start-9router.mjs /opt/saul/start-9router.mjs
+COPY knowledge-seed/saul-voice-style.json /opt/saul/saul-voice-style.json
+COPY infra/9router/patch-stt-multipart-body.mjs /opt/saul/patch-stt-multipart-body.mjs
+COPY infra/9router/patch-fish-audio-opus.mjs /opt/saul/patch-fish-audio-opus.mjs
+COPY infra/9router/patch-selfhosted-tts-style.mjs /opt/saul/patch-selfhosted-tts-style.mjs
+RUN node /opt/saul/patch-stt-multipart-body.mjs --root /app --apply \
+ && node /opt/saul/patch-fish-audio-opus.mjs --root /app \
+ && node /opt/saul/patch-selfhosted-tts-style.mjs --root /app
+
+CMD ["node", "/opt/saul/start-9router.mjs"]

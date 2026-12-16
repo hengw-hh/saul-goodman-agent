@@ -40,13 +40,29 @@
       "embeddingModel": {
         "type": "string",
         "minLength": 1
+      },
+      "voiceEnabled": {
+        "type": "boolean"
+      },
+      "ttsBaseUrl": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ttsModel": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ttsVoice": {
+        "type": "string",
+        "minLength": 1
       }
     },
     "additionalProperties": false
   },
   "skills": [
     "skills/saul-memory",
-    "skills/saul-recall"
+    "skills/saul-recall",
+    "skills/saul-voice"
   ],
   "contracts": {
     "tools": [

@@ -2,6 +2,7 @@ import { definePluginEntry } from 'openclaw/plugin-sdk/core';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
+import { registerSaulVoice, type SaulVoiceConfig } from './voice.js';
 
 interface SaulPluginRawConfig {
   timezoneOffsetHours?: number;
@@ -11,6 +12,10 @@ interface SaulPluginRawConfig {
   ragMinVectorScore?: number;
   embeddingBaseUrl?: string;
   embeddingModel?: string;
+  voiceEnabled?: boolean;
+  ttsBaseUrl?: string;
+  ttsModel?: string;
+  ttsVoice?: string;
 }
 
 const saulPluginConfigSchema = {
@@ -24,6 +29,10 @@ const saulPluginConfigSchema = {
       ragMinVectorScore: { type: 'number', minimum: 0, maximum: 1 },
       embeddingBaseUrl: { type: 'string', minLength: 1 },
       embeddingModel: { type: 'string', minLength: 1 },
+      voiceEnabled: { type: 'boolean' },
+      ttsBaseUrl: { type: 'string', minLength: 1 },
+      ttsModel: { type: 'string', minLength: 1 },
+      ttsVoice: { type: 'string', minLength: 1 },
     },
     additionalProperties: false,
   },
@@ -49,8 +58,15 @@ const entry = definePluginEntry({
       ...(rawConfig.embeddingBaseUrl ? { embeddingBaseUrl: rawConfig.embeddingBaseUrl } : {}),
       ...(rawConfig.embeddingModel ? { embeddingModel: rawConfig.embeddingModel } : {}),
     };
+    const voiceConfig: SaulVoiceConfig = {
+      ...(typeof rawConfig.voiceEnabled === 'boolean' ? { voiceEnabled: rawConfig.voiceEnabled } : {}),
+      ...(rawConfig.ttsBaseUrl ? { ttsBaseUrl: rawConfig.ttsBaseUrl } : {}),
+      ...(rawConfig.ttsModel ? { ttsModel: rawConfig.ttsModel } : {}),
+      ...(rawConfig.ttsVoice ? { ttsVoice: rawConfig.ttsVoice } : {}),
+    };
     registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
     registerSaulRecall(api, { ragConfig });
+    registerSaulVoice(api, voiceConfig);
   },
 });
 

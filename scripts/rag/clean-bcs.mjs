@@ -15,6 +15,7 @@ const DEFAULT_RAW_DIR = join(ROOT, '.local', 'rag', 'raw');
 const DEFAULT_CLEAN_DIR = join(ROOT, '.local', 'rag', 'clean');
 const DEFAULT_CUSTOM_DIR = join(ROOT, '.local', 'rag', 'custom');
 const ALIASES_PATH = join(ROOT, 'knowledge-seed', 'bcs-aliases.json');
+const ICONIC_SCENES_PATH = join(ROOT, 'knowledge-seed', 'saul-iconic-scenes.json');
 
 const OUT_OF_UNIVERSE_HEADINGS =
   /^(production|development|writing|filming|casting|reception|viewership|ratings|critical response|accolades|awards|cultural impact|concept and creation|characterization|merchandising|references|external links|see also|notes|bibliography|further reading|home media|release|broadcast|music|soundtrack|spin-offs?)$/iu;
@@ -398,11 +399,51 @@ async function loadCustomCards(customDir, aliases) {
   return chunks;
 }
 
+/** Load curated iconic Saul scenes pack (original factual summaries + voice delivery cues). */
+async function loadIconicScenes(scenesPath, aliases) {
+  if (!(await exists(scenesPath))) return [];
+  const data = JSON.parse(await readFile(scenesPath, 'utf8'));
+  const scenes = Array.isArray(data?.scenes) ? data.scenes : [];
+  return scenes.map((scene) => {
+    const body = [
+      `剧情与名场面：${scene.summary}`,
+      scene.deliveryCues ? `索尔演绎节奏提示（style=${scene.recommendedStyle ?? 'default'}）：${scene.deliveryCues}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const triggersText = Array.isArray(scene.triggers) ? scene.triggers.join('、') : '';
+    const aliasMatches = matchAliases(`${scene.title} ${triggersText} ${scene.summary}`, aliases);
+    const header = buildContextualHeader({
+      showLabel: 'Saul Iconic Scene',
+      title: `${scene.code ?? ''} ${scene.title}`.trim(),
+      zhTitle: triggersText ? `触发词: ${triggersText}` : undefined,
+      era: scene.era ?? 'saul_peak',
+      aliasMatches,
+    });
+    return {
+      id: scene.id,
+      namespace: 'canon',
+      doc_type: 'iconic_scene',
+      title: scene.title,
+      content: `${header}\n${body}`,
+      metadata: {
+        code: scene.code ?? null,
+        era: scene.era ?? 'saul_peak',
+        recommendedStyle: scene.recommendedStyle ?? 'default',
+        triggers: scene.triggers ?? [],
+        characters: aliasMatches.map((a) => a.canonical),
+        source: 'knowledge-seed',
+      },
+    };
+  });
+}
+
 export async function runClean({
   rawDir = DEFAULT_RAW_DIR,
   cleanDir = DEFAULT_CLEAN_DIR,
   customDir = DEFAULT_CUSTOM_DIR,
   aliasesPath = ALIASES_PATH,
+  scenesPath = ICONIC_SCENES_PATH,
   log = console.log,
 } = {}) {
   const manifest = JSON.parse(await readFile(aliasesPath, 'utf8'));
@@ -617,7 +658,11 @@ export async function runClean({
     }
   }
 
-  // 5. Optional user-provided custom cards under `.local/rag/custom/`.
+  // 5. Curated iconic Saul scenes pack (for high-precision iconic scene reenactment + voice style cues).
+  const iconicSceneChunks = await loadIconicScenes(scenesPath, aliases);
+  chunks.push(...iconicSceneChunks);
+
+  // 6. Optional user-provided custom cards under `.local/rag/custom/`.
   const customChunks = await loadCustomCards(customDir, aliases);
   chunks.push(...customChunks);
 
@@ -634,6 +679,7 @@ export async function runClean({
     bbEpisodesCovered: bbEpisodeCovered,
     standaloneCharactersCovered: standaloneCharCovered,
     secondaryCharactersCovered: secondaryCharCovered,
+    iconicScenesLoaded: iconicSceneChunks.length,
     customCardsLoaded: customChunks.length,
     totalChunks: chunks.length,
     chunksByType: byType,

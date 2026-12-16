@@ -41,6 +41,7 @@ export const SECURITY_HEADERS = Object.freeze({
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self'",
+    "media-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
@@ -51,7 +52,7 @@ export const SECURITY_HEADERS = Object.freeze({
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=(), payment=()',
 });
 
 /** Parse a dotenv-style file into a plain object (no expansion, no exports). */
@@ -104,6 +105,14 @@ export function resolveConfig(options = {}) {
     /** Re-read lazily so a freshly initialised infra/.env is picked up without restart. */
     getToken() {
       return usable(options.token) ?? usable(env.OPENCLAW_GATEWAY_TOKEN) ?? usable(readEnvFileSafe(envFile).OPENCLAW_GATEWAY_TOKEN);
+    },
+    nineRouterUrl: String(options.nineRouterUrl ?? env.NINE_ROUTER_URL ?? 'http://127.0.0.1:20138').replace(/\/+$/u, ''),
+    asrModel: options.asrModel ?? env.SAUL_ASR_MODEL_ALIAS ?? 'saul-asr',
+    ttsModel: options.ttsModel ?? env.SAUL_TTS_MODEL_ALIAS ?? 'saul-tts',
+    ttsVoice: options.ttsVoice ?? env.SAUL_TTS_VOICE ?? 'saul-v1',
+    /** 9Router key for voice; server-side only, never returned to the browser. */
+    getNineRouterKey() {
+      return usable(options.nineRouterKey) ?? usable(env.SAUL_9ROUTER_API_KEY) ?? usable(readEnvFileSafe(envFile).SAUL_9ROUTER_API_KEY);
     },
     isModelConfigured() {
       if (typeof options.modelConfigured === 'boolean') return options.modelConfigured;
@@ -369,6 +378,172 @@ async function serveStatic(req, res, config, pathname) {
   }
 }
 
+/* ---------------- voice (9Router asr/tts bridge) ---------------- */
+
+export const VOICE_MAX_AUDIO_BYTES = 7 * 1024 * 1024;
+export const VOICE_MIN_AUDIO_BYTES = 1024;
+export const VOICE_MAX_TEXT_CHARS = 1200;
+const VOICE_MAX_TTS_BYTES = 12 * 1024 * 1024;
+const AUDIO_TYPES = { 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3' };
+const TTS_FORMATS = new Set(['mp3', 'wav', 'opus', 'aac', 'flac', 'pcm']);
+
+/** Strip markdown into plain spoken text. */
+export function stripMarkdownForTts(text) {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?(```|$)/gu, ' ')
+    .replace(/`([^`]*)`/gu, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/https?:\/\/\S+/gu, '')
+    .replace(/^\s{0,3}(#{1,6}|>+|[-*+]|\d+[.)])\s+/gmu, '')
+    .replace(/^\s*([-*_])(\s*\1){2,}\s*$/gmu, '')
+    .replace(/(\*\*|__|~~|\*|_)(\S[^\n]*?)\1/gu, '$2')
+    .replace(/[|#>*_~`]/gu, ' ')
+    .replace(/[ \t]+/gu, ' ')
+    .replace(/\s*\n\s*/gu, '\n')
+    .trim()
+    .slice(0, VOICE_MAX_TEXT_CHARS);
+}
+
+async function readRawBody(req, max) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > max) {
+      const err = new Error('too large');
+      err.status = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Build a multipart/form-data body by hand (no FormData dependency on boundaries). */
+export function buildMultipart(fields, file) {
+  const boundary = `----saulweb${crypto.randomUUID().replace(/-/gu, '')}`;
+  const parts = [];
+  for (const [k, v] of Object.entries(fields)) {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+  }
+  parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${file.filename}"\r\nContent-Type: ${file.type}\r\n\r\n`));
+  parts.push(file.data, Buffer.from(`\r\n--${boundary}--\r\n`));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+async function upstreamError(r, key) {
+  const raw = await r.text().catch(() => '');
+  let detail = raw;
+  try {
+    const j = JSON.parse(raw);
+    detail = j?.error?.message ?? j?.message ?? raw;
+    if (typeof detail !== 'string') detail = JSON.stringify(detail);
+  } catch { /* raw */ }
+  return redact(detail, [key]);
+}
+
+async function handleStt(req, res, config) {
+  if (!isSameOrigin(req)) return sendError(res, 403, 'cross_origin_forbidden', '跨站请求被拒绝。');
+  const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  const ext = AUDIO_TYPES[type];
+  if (!ext) return sendError(res, 415, 'unsupported_audio', '只收 audio/wav、audio/webm、audio/ogg 或 audio/mpeg。');
+  let data;
+  try {
+    data = await readRawBody(req, VOICE_MAX_AUDIO_BYTES);
+  } catch {
+    return sendError(res, 413, 'audio_too_large', '录音太长了（超过 7 MiB），挑重点说。');
+  }
+  if (data.length < VOICE_MIN_AUDIO_BYTES) return sendError(res, 400, 'audio_too_small', '录音太短了，Saul 什么都没听到。');
+  const key = config.getNineRouterKey();
+  if (!key) return sendError(res, 503, 'voice_not_configured', '语音线路还没接通：请在 infra/.env 配置 SAUL_9ROUTER_API_KEY。');
+  const { body, contentType } = buildMultipart({ model: config.asrModel }, { filename: `speech.${ext}`, type, data });
+  const started = Date.now();
+  let r;
+  try {
+    r = await fetch(`${config.nineRouterUrl}/v1/audio/transcriptions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
+      body,
+      signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+    });
+  } catch {
+    return sendError(res, 502, 'voice_unreachable', `无法连接 9Router（${config.nineRouterUrl}）。`);
+  }
+  if (!r.ok) {
+    const detail = await upstreamError(r, key);
+    const code = r.status === 401 || r.status === 403 ? 'voice_unauthorized' : 'stt_failed';
+    return sendError(res, r.status >= 500 ? 502 : r.status, code, code === 'voice_unauthorized' ? '9Router 拒绝了语音请求：API Key 无效。' : `语音转写失败（HTTP ${r.status}）。`, { upstreamStatus: r.status, detail });
+  }
+  const raw = await r.text();
+  let text = raw;
+  try { text = JSON.parse(raw).text ?? ''; } catch { /* plain text response */ }
+  send(res, 200, { ok: true, text: String(text).trim(), durationMs: Date.now() - started });
+}
+
+function ttsError(res, status, code, message, extra = {}) {
+  send(res, status, { ok: false, fallback: 'text_fallback', error: { code, message, ...extra } });
+}
+
+function inferSaulStyle(text) {
+  const s = String(text ?? '');
+  if (/(better call saul|showtime|宪法|广告|咨询费|505-503-4455|自由女神)/iu.test(s)) return 'pitch';
+  if (/(听证会|法庭|chicanery|1216|大宪章|举证|驳回|反对|违约条款|催款函)/iu.test(s)) return 'courtroom';
+  if (/(奥马哈|cinnabon|肉桂卷|吉恩|查克|沙漠|守寡|86年|james mcgill|我是吉米)/iu.test(s)) return 'serious';
+  if (/(黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米)/iu.test(s)) return 'witty';
+  if (/(别急|深呼吸|天还没塌|押金|欺负|委屈|养老院|sandpiper)/iu.test(s)) return 'empathetic';
+  return 'default';
+}
+
+async function handleTts(req, res, config) {
+  if (!isSameOrigin(req)) return ttsError(res, 403, 'cross_origin_forbidden', '跨站请求被拒绝。');
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch {
+    return ttsError(res, 400, 'invalid_json', '请求体不是合法 JSON。');
+  }
+  const input = stripMarkdownForTts(body.text);
+  if (!input) return ttsError(res, 400, 'empty_text', '没有可播报的文字。');
+  const format = TTS_FORMATS.has(body.format) ? body.format : 'mp3';
+  const key = config.getNineRouterKey();
+  if (!key) return ttsError(res, 503, 'voice_not_configured', '语音线路还没接通：请配置 SAUL_9ROUTER_API_KEY。');
+  const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 64) : inferSaulStyle(input);
+  const payload = { model: config.ttsModel, voice: typeof body.voice === 'string' && body.voice ? body.voice.slice(0, 64) : config.ttsVoice, input, response_format: format, style };
+  let r;
+  try {
+    r = await fetch(`${config.nineRouterUrl}/v1/audio/speech`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+    });
+  } catch {
+    return ttsError(res, 502, 'voice_unreachable', `无法连接 9Router（${config.nineRouterUrl}）。`);
+  }
+  const ctype = r.headers.get('content-type') ?? '';
+  if (!r.ok || !ctype.startsWith('audio/')) {
+    const detail = await upstreamError(r, key);
+    const code = r.status === 401 || r.status === 403 ? 'voice_unauthorized' : 'tts_failed';
+    return ttsError(res, r.ok ? 502 : r.status >= 500 ? 502 : r.status, code, `语音合成失败（HTTP ${r.status}），请阅读文字版。`, { upstreamStatus: r.status, detail });
+  }
+  const declared = Number(r.headers.get('content-length') ?? 0);
+  if (declared > VOICE_MAX_TTS_BYTES) {
+    await r.body?.cancel().catch(() => {});
+    return ttsError(res, 502, 'tts_too_large', '合成音频过大。');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > VOICE_MAX_TTS_BYTES) return ttsError(res, 502, 'tts_too_large', '合成音频过大。');
+    chunks.push(chunk);
+  }
+  const audio = Buffer.concat(chunks);
+  res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': ctype, 'Content-Length': audio.length, 'Cache-Control': 'no-store' });
+  res.end(audio);
+}
+
 /** Create (but do not start) the HTTP server. */
 export function createSaulWebServer(options = {}) {
   const config = resolveConfig(options);
@@ -383,6 +558,25 @@ export function createSaulWebServer(options = {}) {
       if (pathname === '/api/chat') {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only', {});
         return await handleChat(req, res, config);
+      }
+      if (pathname === '/api/voice/config') {
+        if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');
+        return send(res, 200, {
+          ok: true,
+          voiceConfigured: Boolean(config.getNineRouterKey()),
+          asrModel: config.asrModel,
+          ttsModel: config.ttsModel,
+          maxAudioBytes: VOICE_MAX_AUDIO_BYTES,
+          maxTextChars: VOICE_MAX_TEXT_CHARS,
+        });
+      }
+      if (pathname === '/api/voice/stt') {
+        if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
+        return await handleStt(req, res, config);
+      }
+      if (pathname === '/api/voice/tts') {
+        if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
+        return await handleTts(req, res, config);
       }
       if (pathname.startsWith('/api/')) return sendError(res, 404, 'not_found', 'Unknown API route');
       if (req.method !== 'GET' && req.method !== 'HEAD') return sendError(res, 405, 'method_not_allowed', 'GET only');
