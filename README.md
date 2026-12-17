@@ -70,9 +70,12 @@ docker compose --env-file infra/.env -f infra/compose.yaml down
 
 ```powershell
 corepack enable
-pnpm install
+pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm build
 pnpm test
 pnpm check:secrets
+pnpm check:privacy
 ```
+
+GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）会在每次 `main` 推送和 Pull Request 自动执行上述全量门禁，并在涉及镜像/插件/配置变更时执行 `infra/Dockerfile.9router` 与 `infra/Dockerfile.openclaw` 构建干跑。
