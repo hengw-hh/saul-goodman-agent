@@ -18,6 +18,7 @@ import {
   groupRagNamespace,
   type RagRuntimeConfig,
 } from './rag-runtime.js';
+import { saulTelemetry } from './telemetry.js';
 
 const RememberParameters = Type.Object(
   {
@@ -187,10 +188,27 @@ export async function runRemember(
   context: OpenClawPluginToolContext,
   dependencies: RememberDependencies = {},
 ): Promise<RememberResult | { ok: false; status: 'refused'; reason: GuardRefusal; message: string }> {
+  const started = Date.now();
   const scope: MemoryScope = params.scope === 'public' ? 'public' : 'private';
   const action: MemoryAction = params.action === 'forget' ? 'forget' : 'add';
   const refusal = authorizeRemember(context, scope, dependencies.registry ?? turnTrust);
   if (refusal) {
+    saulTelemetry.recordSpan({
+      kind: 'tool_call',
+      name: REMEMBER_TOOL_NAME,
+      status: 'refused',
+      startTimeMs: started,
+      durationMs: Date.now() - started,
+      sessionKey: context.sessionKey,
+      attributes: {
+        toolName: REMEMBER_TOOL_NAME,
+        chatKind: chatKind(context.sessionKey),
+        scope,
+        action,
+        reason: refusal,
+        taintBlocked: refusal === 'tainted_turn',
+      },
+    });
     api.logger.info(`saul_remember refused scope=${scope} action=${action} reason=${refusal}`);
     return { ok: false, status: 'refused', reason: refusal, message: guardMessages[refusal] };
   }
@@ -278,6 +296,21 @@ export async function runRemember(
     }
   }
 
+  saulTelemetry.recordSpan({
+    kind: 'tool_call',
+    name: REMEMBER_TOOL_NAME,
+    status: result.ok ? 'ok' : 'refused',
+    startTimeMs: started,
+    durationMs: Date.now() - started,
+    sessionKey: context.sessionKey,
+    attributes: {
+      toolName: REMEMBER_TOOL_NAME,
+      chatKind: chatKind(context.sessionKey),
+      scope,
+      action,
+      ...(result.ok ? {} : { reason: result.reason }),
+    },
+  });
   api.logger.info(
     `saul_remember ${result.ok ? 'ok' : 'refused'} scope=${scope} action=${action} status=${result.status}${
       result.ok ? ` provenance=${result.provenance}` : ` reason=${result.reason}`

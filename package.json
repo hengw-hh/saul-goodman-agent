@@ -7,7 +7,9 @@
   "scripts": {
     "build": "pnpm --filter @saul/plugin build",
     "typecheck": "pnpm --filter @saul/plugin typecheck",
-    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs scripts/test-provision-9router-speech.mjs scripts/test-setup-whatsapp.mjs scripts/test-setup-morning-briefing.mjs scripts/test-check-privacy-boundary.mjs scripts/rag/test-rag-pipeline.mjs apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-patches.mjs infra/openclaw/test-whatsapp-patches.mjs",
+    "test": "pnpm --filter @saul/plugin test && node --test scripts/test-init-saul.mjs scripts/test-provision-9router-speech.mjs scripts/test-setup-whatsapp.mjs scripts/test-setup-morning-briefing.mjs scripts/test-check-privacy-boundary.mjs scripts/rag/test-rag-pipeline.mjs scripts/eval/test-eval.mjs apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-patches.mjs infra/openclaw/test-whatsapp-patches.mjs",
+    "eval:offline": "node scripts/eval/run-eval.mjs --mode offline",
+    "eval:live": "node scripts/eval/run-eval.mjs --mode live",
     "test:briefing": "node --test scripts/test-setup-morning-briefing.mjs",
     "test:rag": "node --test scripts/rag/test-rag-pipeline.mjs",
     "test:web": "node --test apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs",

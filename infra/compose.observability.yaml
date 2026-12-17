@@ -1,0 +1,18 @@
+# Optional on-demand OpenTelemetry trace viewer (Jaeger All-in-One with native OTLP/HTTP).
+# Disabled by default (zero daily memory overhead). Launch only when debugging traces:
+#   SAUL_OTLP_ENDPOINT=http://jaeger:4318/v1/traces docker compose --env-file infra/.env -f infra/compose.yaml -f infra/compose.observability.yaml --profile observability up -d
+
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: "5000"
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks: [saul-backend]
+    mem_limit: 256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

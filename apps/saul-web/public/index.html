@@ -110,6 +110,9 @@
           <button class="btn btn--ghost" id="themeBtn" type="button" title="切换主题：深夜律所 / 牛皮纸卷宗">
             <span aria-hidden="true">◐</span> <span class="hide-sm" id="themeLabel">牛皮纸</span>
           </button>
+          <button class="btn btn--ghost" id="metricsBtn" type="button" title="律所观测看板（TTFT / RAG / 工具 / TTS）">
+            <span aria-hidden="true">📊</span> <span class="hide-sm">观测</span>
+          </button>
           <button class="btn btn--ghost" id="settingsBtn" type="button" title="律所设置">
             <span aria-hidden="true">⚙</span> <span class="hide-sm">设置</span>
           </button>
@@ -199,6 +202,43 @@
       <footer class="dialog__foot">
         <span class="mono dialog__fine">S’all good, man.</span>
         <button class="btn btn--primary" type="submit" value="save" id="settingsSave">保存 · 盖章生效</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ============ OBSERVABILITY DIALOG ============ -->
+  <dialog class="dialog dialog--wide" id="metricsDialog" aria-labelledby="metricsTitle">
+    <form method="dialog" class="dialog__card">
+      <header class="dialog__head">
+        <span class="mono dialog__file">FORM SG-247 · OFFICE TELEMETRY (ZERO PII)</span>
+        <h2 id="metricsTitle">Saul 观测看板</h2>
+        <button class="btn btn--icon" value="cancel" type="submit" aria-label="关闭">✕</button>
+      </header>
+
+      <div class="metrics-bar">
+        <span class="mono metrics-bar__meta" id="metricsSummary">正在读取本地滚动遥测库…</span>
+        <div class="dialog__row">
+          <button class="btn btn--ghost" type="button" id="metricsWin24Btn">24h</button>
+          <button class="btn btn--ghost" type="button" id="metricsWin168Btn">7d</button>
+          <button class="btn btn--ghost" type="button" id="metricsRefreshBtn">↻ 刷新</button>
+        </div>
+      </div>
+
+      <section class="metrics-grid" id="metricsGrid" aria-label="关键指标概览"></section>
+
+      <section class="dialog__section">
+        <h3>工具调用与防注入拦截</h3>
+        <div class="metrics-list" id="metricsTools"></div>
+      </section>
+
+      <section class="dialog__section">
+        <h3>最近脱敏 Span 时间线（无正文 / 无密钥 / 无手机号）</h3>
+        <div class="metrics-spans" id="metricsSpans"></div>
+      </section>
+
+      <footer class="dialog__foot">
+        <span class="mono dialog__fine">SQLite rolling 7d / 10k spans · OTLP optional</span>
+        <button class="btn btn--primary" type="submit" value="close">合上卷宗</button>
       </footer>
     </form>
   </dialog>

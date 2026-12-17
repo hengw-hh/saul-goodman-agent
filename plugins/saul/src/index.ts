@@ -3,6 +3,7 @@ import { registerSaulDailyBriefing } from './daily-briefing.js';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
+import { registerSaulTelemetry } from './telemetry.js';
 import { registerSaulVoice, type SaulVoiceConfig, type SaulWhatsAppVoicePolicy } from './voice.js';
 import { registerSaulVision } from './vision.js';
 import { registerSaulWebLookup } from './web-lookup.js';
@@ -21,6 +22,8 @@ interface SaulPluginRawConfig {
   ttsModel?: string;
   ttsVoice?: string;
   whatsappVoicePolicy?: SaulWhatsAppVoicePolicy;
+  telemetryDbPath?: string;
+  otlpEndpoint?: string;
 }
 
 const saulPluginConfigSchema = {
@@ -39,6 +42,8 @@ const saulPluginConfigSchema = {
       ttsModel: { type: 'string', minLength: 1 },
       ttsVoice: { type: 'string', minLength: 1 },
       whatsappVoicePolicy: { type: 'string', enum: ['always', 'on_demand', 'voice_only', 'off'] },
+      telemetryDbPath: { type: 'string', minLength: 1 },
+      otlpEndpoint: { type: 'string', minLength: 1 },
     },
     additionalProperties: false,
   },
@@ -71,6 +76,10 @@ const entry = definePluginEntry({
       ...(rawConfig.ttsVoice ? { ttsVoice: rawConfig.ttsVoice } : {}),
       ...(rawConfig.whatsappVoicePolicy ? { whatsappVoicePolicy: rawConfig.whatsappVoicePolicy } : {}),
     };
+    registerSaulTelemetry(api, {
+      ...(rawConfig.telemetryDbPath ? { dbPath: rawConfig.telemetryDbPath } : {}),
+      ...(rawConfig.otlpEndpoint ? { otlpEndpoint: rawConfig.otlpEndpoint } : {}),
+    });
     registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
     registerSaulVision(api);
     registerSaulRecall(api, { ragConfig });
@@ -82,3 +91,14 @@ const entry = definePluginEntry({
 });
 
 export default entry;
+
+export { searchRagDatabase } from './rag-runtime.js';
+export { TurnTrustRegistry, authorizeRemember, isTrustedUserOrigin } from './remember.js';
+export { sanitizeEntry } from './memory-store.js';
+export { hasInboundImageContext } from './vision.js';
+export {
+  containsCjk,
+  extractEnglishForTts,
+  MAX_SPEECH_TEXT_CHARS,
+  WHATSAPP_MAX_SPEECH_CHARS,
+} from './voice.js';

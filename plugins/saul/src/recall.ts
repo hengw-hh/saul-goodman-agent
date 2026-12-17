@@ -5,6 +5,7 @@ import {
   type OpenClawPluginToolContext,
 } from 'openclaw/plugin-sdk/core';
 import { chatKind } from './remember.js';
+import { saulTelemetry } from './telemetry.js';
 import {
   DEFAULT_RAG_TOP_K,
   MAX_RAG_TOP_K,
@@ -81,6 +82,7 @@ export async function runRecall(
     source,
   });
 
+  const started = Date.now();
   const outcome = await searchRagDatabase({
     dbPath,
     queryText: query,
@@ -90,14 +92,54 @@ export async function runRecall(
     env: dependencies.env,
     nowMs: dependencies.nowMs?.(),
   });
+  const durationMs = Date.now() - started;
 
   if (outcome.ok) {
+    const top1 = outcome.hits[0];
+    saulTelemetry.recordSpan({
+      kind: 'rag_recall',
+      name: RECALL_TOOL_NAME,
+      status: 'ok',
+      startTimeMs: started,
+      durationMs,
+      sessionKey: context.sessionKey,
+      attributes: {
+        toolName: RECALL_TOOL_NAME,
+        source,
+        chatKind: kind,
+        namespaceCount: namespaces.length,
+        hitCount: outcome.hits.length,
+        ...(top1
+          ? {
+              top1Score: top1.score,
+              top1VectorScore: top1.vectorScore,
+              top1TextScore: top1.textScore,
+              ftsUsed: top1.textScore > 0,
+            }
+          : {}),
+      },
+    });
     api.logger.info(
       `saul_recall ok source=${source} ns=${namespaces.join(',')} hits=${outcome.hits.length}${
-        outcome.hits[0] ? ` topScore=${outcome.hits[0].score}` : ''
+        top1 ? ` topScore=${top1.score}` : ''
       }`,
     );
   } else {
+    saulTelemetry.recordSpan({
+      kind: 'rag_recall',
+      name: RECALL_TOOL_NAME,
+      status: outcome.status === 'refused' ? 'refused' : 'error',
+      startTimeMs: started,
+      durationMs,
+      sessionKey: context.sessionKey,
+      attributes: {
+        toolName: RECALL_TOOL_NAME,
+        source,
+        chatKind: kind,
+        namespaceCount: namespaces.length,
+        reason: outcome.status,
+      },
+    });
     api.logger.info(`saul_recall ${outcome.status} source=${source}: ${outcome.message}`);
   }
   return outcome;

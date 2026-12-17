@@ -247,6 +247,7 @@ export function createFreeCloudCircuit({
   let until = 0;
   let step = 0;
   let probe = false;
+  let trips = 0;
   const isTracked = (model) => model === 'fish-audio/s3-pro-free';
   function beginAttempt(model = 'fish-audio/s3-pro-free') {
     if (!isTracked(model)) return { allowed: true, isProbe: false };
@@ -272,6 +273,7 @@ export function createFreeCloudCircuit({
     if (timedOut || failures >= failureThreshold) {
       until = nowFn() + Math.min(maxCooldownMs, cooldownMs * 2 ** step);
       step++;
+      trips++;
     }
   }
   function status() {
@@ -281,6 +283,7 @@ export function createFreeCloudCircuit({
       consecutiveFailures: failures,
       cooldownStep: step,
       probeInFlight: probe,
+      trips,
     };
   }
   return {
@@ -396,6 +399,24 @@ export function createTtsServer({
   const audioCache = new Map();
   let active = 0;
   const queue = [];
+  const latencies = [];
+  const stats = {
+    requestsTotal: 0,
+    okTotal: 0,
+    errorTotal: 0,
+    fallbackTotal: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    modelCounts: {},
+    errorBuckets: {},
+  };
+
+  function latencySummary() {
+    if (latencies.length === 0) return { p50: 0, p95: 0, max: 0, sampleCount: 0 };
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const pick = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+    return { p50: pick(50), p95: pick(95), max: sorted[sorted.length - 1], sampleCount: sorted.length };
+  }
 
   function readCache(key) {
     if (maxCacheEntries <= 0 || cacheTtlMs <= 0) return null;
@@ -453,21 +474,45 @@ export function createTtsServer({
     const start = Date.now();
     let request = 'none';
     const send = (status, body, type = 'application/json', extraHeaders = {}) => {
+      const ms = Date.now() - start;
       const b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
       res.writeHead(status, { 'content-type': type, 'content-length': b.length, ...extraHeaders });
       res.end(b);
       if (req.url !== '/healthz') {
-        log(JSON.stringify({ request, outcome: status === 200 ? 'ok' : 'unavailable', ms: Date.now() - start }));
+        stats.requestsTotal++;
+        if (status === 200) {
+          stats.okTotal++;
+          const provider = extraHeaders['x-saul-tts-provider'];
+          if (provider) stats.modelCounts[provider] = (stats.modelCounts[provider] || 0) + 1;
+          if (extraHeaders['x-saul-tts-cache'] === 'hit') stats.cacheHits++;
+          else if (extraHeaders['x-saul-tts-cache'] === 'miss') stats.cacheMisses++;
+        } else {
+          stats.errorTotal++;
+          const errType = body?.error?.type || `http_${status}`;
+          stats.errorBuckets[errType] = (stats.errorBuckets[errType] || 0) + 1;
+          if (body?.error?.fallback === 'text_fallback') stats.fallbackTotal++;
+        }
+        latencies.push(Math.max(0, ms));
+        if (latencies.length > 256) latencies.shift();
+        log(JSON.stringify({ request, outcome: status === 200 ? 'ok' : 'unavailable', ms }));
       }
     };
     if (req.method === 'GET' && req.url === '/healthz') {
+      const cStatus = circuit.status();
+      const cacheLookups = stats.cacheHits + stats.cacheMisses;
       return send(200, {
         status: 'ready',
         models: activeModels,
-        circuit: circuit.status(),
+        circuit: cStatus,
         cloudConcurrency: CLOUD_CONCURRENCY,
         queueLimit: MAX_TTS_QUEUE,
         cacheSize: audioCache.size,
+        metrics: {
+          ...stats,
+          cacheHitRate: cacheLookups > 0 ? Number((stats.cacheHits / cacheLookups).toFixed(4)) : 0,
+          freeCircuitTrips: cStatus.trips,
+          latencyMs: latencySummary(),
+        },
       });
     }
     if (req.method !== 'POST' || req.url !== '/v1/audio/speech') {
@@ -520,6 +565,7 @@ export function createTtsServer({
       return send(200, cached.audio, MIME[format], {
         'x-saul-tts-provider': cached.model,
         'x-saul-tts-cache': 'hit',
+        'x-saul-tts-circuit': circuit.status().open ? 'open' : 'closed',
       });
     }
 
@@ -587,6 +633,7 @@ export function createTtsServer({
           return send(200, audio, MIME[format], {
             'x-saul-tts-provider': model,
             'x-saul-tts-cache': 'miss',
+            'x-saul-tts-circuit': circuit.status().open ? 'open' : 'closed',
           });
         } catch (e) {
           circuit.recordFailure(model, {

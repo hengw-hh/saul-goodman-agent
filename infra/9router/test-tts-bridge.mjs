@@ -127,6 +127,15 @@ test('TTS serves audio with balanced latency, 32kbps opus, LRU cache hit, secret
     assert.equal(zhOnly.status, 400);
     assert.equal((await zhOnly.json()).error.type, 'english_only_required');
     assert.ok(logs.every((s) => !s.includes(VOICE) && !s.includes('fish-secret') && !s.includes('Saul voice test')));
+
+    const h2 = await (await fetch(`${x.url}/healthz`)).json();
+    assert.equal(h2.metrics.okTotal, 4);
+    assert.equal(h2.metrics.cacheHits, 1);
+    assert.equal(h2.metrics.cacheMisses, 3);
+    assert.equal(h2.metrics.cacheHitRate, 0.25);
+    assert.equal(h2.metrics.errorBuckets.english_only_required, 1);
+    assert.ok(h2.metrics.latencyMs.sampleCount >= 5);
+    assert.equal(h2.metrics.freeCircuitTrips, 0);
   } finally {
     await x.close();
   }

@@ -16,7 +16,16 @@ const els = {
   neonText: $('neonText'),
   themeBtn: $('themeBtn'),
   themeLabel: $('themeLabel'),
+  metricsBtn: $('metricsBtn'),
   settingsBtn: $('settingsBtn'),
+  metricsDialog: $('metricsDialog'),
+  metricsSummary: $('metricsSummary'),
+  metricsGrid: $('metricsGrid'),
+  metricsTools: $('metricsTools'),
+  metricsSpans: $('metricsSpans'),
+  metricsWin24Btn: $('metricsWin24Btn'),
+  metricsWin168Btn: $('metricsWin168Btn'),
+  metricsRefreshBtn: $('metricsRefreshBtn'),
   caseFileNo: $('caseFileNo'),
   caseTitle: $('caseTitle'),
   caseMeta: $('caseMeta'),
@@ -49,6 +58,7 @@ const state = {
   settings: loadSettings(),
   health: null,
   stream: null, // { controller, caseId }
+  metricsHours: 24,
 };
 
 /* ---------------- helpers ---------------- */
@@ -778,6 +788,126 @@ function openSettings() {
   checkHealth();
 }
 
+/* ---------------- observability dialog ---------------- */
+
+function fmtPct(rate) {
+  return `${Math.round((Number(rate) || 0) * 100)}%`;
+}
+
+function renderMetricsData(m) {
+  if (!m || !m.ok) {
+    els.metricsSummary.textContent = '无法读取 /api/metrics';
+    els.metricsGrid.replaceChildren();
+    els.metricsTools.replaceChildren();
+    els.metricsSpans.replaceChildren();
+    return;
+  }
+  els.metricsSummary.textContent = m.dbAvailable
+    ? `最近 ${m.windowHours}h · 共 ${m.totalSpans} 条脱敏 Span（SQLite 滚动遥测）`
+    : `最近 ${m.windowHours}h · 尚无遥测数据（对话或触发工具后自动生成）`;
+
+  const card = (k, v, sub) =>
+    h(
+      'div',
+      { class: 'metric-card' },
+      h('div', { class: 'metric-card__k mono', text: k }),
+      h('div', { class: 'metric-card__v', text: v }),
+      h('div', { class: 'metric-card__sub mono', text: sub }),
+    );
+
+  const webTtft = m.turns?.webTtftMs?.sampleCount
+    ? `Web TTFT P50 ${m.turns.webTtftMs.p50}ms / P95 ${m.turns.webTtftMs.p95}ms`
+    : 'Web TTFT 暂无样本';
+  const ragTop = m.rag?.top1Score?.sampleCount
+    ? `Top1 avg ${m.rag.top1Score.avg} · P50 ${m.rag.top1Score.p50} · ≥0.65:${m.rag.scoreBuckets?.['>=0.65'] ?? 0}`
+    : 'Top1 暂无命中样本';
+  const ttsMargin =
+    m.tts?.englishChars?.minMarginTo900 !== null && m.tts?.englishChars?.minMarginTo900 !== undefined
+      ? `EN max ${m.tts.englishChars.max}c · 距900余量 ${m.tts.englishChars.minMarginTo900}c`
+      : '尚无语音合成样本';
+
+  els.metricsGrid.replaceChildren(
+    card(
+      'TURNS / TTFT',
+      `${m.turns?.count ?? 0} 轮 (${fmtPct(m.turns?.okRate)})`,
+      `Turn P50 ${m.turns?.latencyMs?.p50 ?? 0}ms / P95 ${m.turns?.latencyMs?.p95 ?? 0}ms · ${webTtft}`,
+    ),
+    card(
+      'RAG RECALL',
+      `${m.rag?.count ?? 0} 次 · 命中 ${fmtPct(m.rag?.hitRate)}`,
+      `${ragTop} · P50 ${m.rag?.latencyMs?.p50 ?? 0}ms`,
+    ),
+    card(
+      'TOOLS & TAINT',
+      `${m.tools?.total ?? 0} 次 · 成功 ${fmtPct(m.tools?.okRate)}`,
+      `防注入污点拦截 ${m.tools?.taintBlocked ?? 0} 次`,
+    ),
+    card(
+      'TTS & VOICE',
+      `${m.tts?.count ?? 0} 次 · 缓存 ${fmtPct(m.tts?.cacheHitRate)}`,
+      `降级 ${m.tts?.fallbackCount ?? 0} · 熔断 ${m.tts?.circuitOpenCount ?? 0} · ${ttsMargin}`,
+    ),
+  );
+
+  const toolEntries = Object.entries(m.tools?.byTool ?? {});
+  if (toolEntries.length === 0) {
+    els.metricsTools.replaceChildren(h('span', { class: 'pill pill--warn', text: '窗口内暂无工具调用记录' }));
+  } else {
+    els.metricsTools.replaceChildren(
+      ...toolEntries.map(([name, st]) =>
+        h('span', {
+          class: `pill ${st.error > 0 ? 'pill--warn' : 'pill--ok'} mono`,
+          text: `${name}: ${st.ok}/${st.total} ok${st.refused ? ` · ${st.refused} refused` : ''}${st.error ? ` · ${st.error} err` : ''}`,
+        }),
+      ),
+    );
+  }
+
+  const spans = Array.isArray(m.recentSpans) ? m.recentSpans : [];
+  if (spans.length === 0) {
+    els.metricsSpans.replaceChildren(h('div', { class: 'span-row mono', text: '暂无最近 Span 记录。' }));
+  } else {
+    els.metricsSpans.replaceChildren(
+      ...spans.map((sp) => {
+        const badgeCls = sp.status === 'ok' ? 'pill--ok' : 'pill--warn';
+        const attrPreview = Object.entries(sp.attributes ?? {})
+          .slice(0, 4)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(' ');
+        return h(
+          'div',
+          { class: 'span-row mono' },
+          h(
+            'span',
+            { class: 'span-row__main' },
+            h('span', { class: `pill ${badgeCls}`, text: sp.status }),
+            h('strong', { text: `${sp.kind}:${sp.name}` }),
+            attrPreview ? h('span', { text: attrPreview }) : null,
+          ),
+          h('span', { class: 'span-row__meta', text: `${sp.durationMs}ms · ${fmtTime(sp.startTimeMs)}` }),
+        );
+      }),
+    );
+  }
+}
+
+async function loadMetrics(hours = state.metricsHours) {
+  state.metricsHours = hours;
+  els.metricsSummary.textContent = '正在刷新本地观测指标…';
+  try {
+    const r = await fetch(`/api/metrics?hours=${encodeURIComponent(hours)}`, { cache: 'no-store' });
+    const data = await r.json();
+    renderMetricsData(data);
+  } catch {
+    renderMetricsData(null);
+  }
+}
+
+function openMetrics() {
+  els.metricsDialog.showModal();
+  loadMetrics(state.metricsHours);
+}
+
 /* ---------------- wire up ---------------- */
 
 els.composer.addEventListener('submit', (e) => {
@@ -802,6 +932,10 @@ els.themeBtn.addEventListener('click', () => {
   saveSettings(state.settings);
   applyTheme();
 });
+els.metricsBtn.addEventListener('click', openMetrics);
+els.metricsWin24Btn.addEventListener('click', () => loadMetrics(24));
+els.metricsWin168Btn.addEventListener('click', () => loadMetrics(168));
+els.metricsRefreshBtn.addEventListener('click', () => loadMetrics(state.metricsHours));
 els.settingsBtn.addEventListener('click', openSettings);
 els.recheckBtn.addEventListener('click', checkHealth);
 els.tokenClearBtn.addEventListener('click', () => {

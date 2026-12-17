@@ -1,5 +1,6 @@
 import { Type, type Static } from 'typebox';
 import { jsonResult, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+import { saulTelemetry } from './telemetry.js';
 import { fetchDailyWeather, type DailyWeatherFailure, type DailyWeatherResult, type WeatherFetchDeps } from './weather.js';
 import { computeDailyWuXing, type DailyWuXingGuide } from './wuxing.js';
 
@@ -47,6 +48,7 @@ export async function runDailyBriefing(
   params: DailyBriefingParams,
   opts: { timezoneOffsetHours?: number; now?: Date; weatherDeps?: WeatherFetchDeps } = {},
 ): Promise<DailyBriefingData> {
+  const started = Date.now();
   const wuxing = computeDailyWuXing({
     date: params.date,
     now: opts.now,
@@ -56,6 +58,14 @@ export async function runDailyBriefing(
     city: params.city,
     timezone: params.timezone ?? 'Asia/Shanghai',
     deps: opts.weatherDeps,
+  });
+  saulTelemetry.recordSpan({
+    kind: 'tool_call',
+    name: DAILY_BRIEFING_TOOL_NAME,
+    status: weather.ok ? 'ok' : 'fallback',
+    startTimeMs: started,
+    durationMs: Date.now() - started,
+    attributes: { toolName: DAILY_BRIEFING_TOOL_NAME, weatherOk: weather.ok },
   });
   return { ok: true, wuxing, weather };
 }

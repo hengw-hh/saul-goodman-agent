@@ -1,8 +1,10 @@
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { opusWaveform } from './delivery-waveform.js';
 import { chatKind } from './remember.js';
+import { saulTelemetry } from './telemetry.js';
 import {
   extractEnglishForTts,
+  MAX_SPEECH_TEXT_CHARS,
   selectSaulSpeechStyle,
   synthesizeSaulSpeech,
   WHATSAPP_MAX_SPEECH_CHARS,
@@ -152,6 +154,7 @@ export function createSaulWhatsAppDeliveryBoundary(
       const promptHint = port.inboundText?.trim() || latestPromptBySession.get(port.sessionKey)?.text || '';
 
       const deliverFinalText = async (rawReply: string): Promise<{ visibleReplySent: boolean }> => {
+        const deliveryStarted = Date.now();
         const replyText = rawReply.trim();
         if (!replyText) return { visibleReplySent: visible };
 
@@ -175,6 +178,10 @@ export function createSaulWhatsAppDeliveryBoundary(
             replyText,
             policy: effectivePolicy,
           });
+        const englishOnly = extractEnglishForTts(replyText);
+        const englishChars = englishOnly.length;
+        const marginTo900 = WHATSAPP_MAX_SPEECH_CHARS - englishChars;
+        const marginTo1200 = MAX_SPEECH_TEXT_CHARS - englishChars;
 
         const synthesizeVoicePayload = async (): Promise<{
           ok: true;
@@ -182,7 +189,6 @@ export function createSaulWhatsAppDeliveryBoundary(
           mimeType: string;
           waveform?: Uint8Array;
         } | { ok: false; reason: string }> => {
-          const englishOnly = extractEnglishForTts(replyText);
           if (!englishOnly) {
             api.logger.info(`saul_whatsapp voice_fallback reason=no_english_text`);
             return { ok: false, reason: 'no_english_text' };
@@ -199,6 +205,7 @@ export function createSaulWhatsAppDeliveryBoundary(
               apiConfig: deps.apiConfig ?? api.config,
               voiceConfig,
               env: deps.env,
+              sessionKey: port.sessionKey,
               logger: api.logger,
             });
           } catch {
@@ -217,10 +224,13 @@ export function createSaulWhatsAppDeliveryBoundary(
           };
         };
 
-        let voiceOutcome: 'sent' | 'skipped' | 'text_fallback' = 'skipped';
+        const voiceState: { outcome: 'sent' | 'skipped' | 'text_fallback'; fallbackReason?: string } = {
+          outcome: 'skipped',
+        };
         const sendVoicePayload = async (prepared: Awaited<ReturnType<typeof synthesizeVoicePayload>>) => {
           if (!prepared.ok) {
-            voiceOutcome = 'text_fallback';
+            voiceState.outcome = 'text_fallback';
+            voiceState.fallbackReason = prepared.reason;
             return;
           }
           try {
@@ -230,9 +240,10 @@ export function createSaulWhatsAppDeliveryBoundary(
               ...(prepared.waveform ? { waveform: prepared.waveform } : {}),
             });
             visible = true;
-            voiceOutcome = 'sent';
+            voiceState.outcome = 'sent';
           } catch {
-            voiceOutcome = 'text_fallback';
+            voiceState.outcome = 'text_fallback';
+            voiceState.fallbackReason = 'send_voice_failed';
             api.logger.warn('saul_whatsapp send_voice_failed fallback=text_fallback');
           }
         };
@@ -249,7 +260,7 @@ export function createSaulWhatsAppDeliveryBoundary(
           } catch (firstErr) {
             // If voice already went out, retry once after a short pause so a transient socket hiccup
             // does not leave an orphaned voice-only message without its paired bilingual text.
-            if (voiceOutcome !== 'sent') throw firstErr;
+            if (voiceState.outcome !== 'sent') throw firstErr;
             await new Promise((r) => setTimeout(r, 300));
             await port.sendText(replyText);
           }
@@ -260,11 +271,49 @@ export function createSaulWhatsAppDeliveryBoundary(
           visible = true;
         } catch (err) {
           if (!visible) settledTurns.delete(deliveryKey);
+          saulTelemetry.recordSpan({
+            kind: 'whatsapp_delivery',
+            name: 'saul.whatsapp_delivery',
+            status: 'error',
+            startTimeMs: deliveryStarted,
+            durationMs: Date.now() - deliveryStarted,
+            sessionKey: port.sessionKey,
+            attributes: {
+              chatKind: chatKind(port.sessionKey),
+              policy: effectivePolicy,
+              inboundVoice: port.inboundVoice,
+              attachedVoice: voiceState.outcome === 'sent',
+              voiceOutcome: voiceState.outcome,
+              englishChars,
+              marginTo900,
+              marginTo1200,
+              ...(voiceState.fallbackReason ? { fallbackReason: voiceState.fallbackReason } : {}),
+            },
+          });
           throw err;
         }
 
+        saulTelemetry.recordSpan({
+          kind: 'whatsapp_delivery',
+          name: 'saul.whatsapp_delivery',
+          status: voiceState.outcome === 'text_fallback' ? 'fallback' : 'ok',
+          startTimeMs: deliveryStarted,
+          durationMs: Date.now() - deliveryStarted,
+          sessionKey: port.sessionKey,
+          attributes: {
+            chatKind: chatKind(port.sessionKey),
+            policy: effectivePolicy,
+            inboundVoice: port.inboundVoice,
+            attachedVoice: voiceState.outcome === 'sent',
+            voiceOutcome: voiceState.outcome,
+            englishChars,
+            marginTo900,
+            marginTo1200,
+            ...(voiceState.fallbackReason ? { fallbackReason: voiceState.fallbackReason } : {}),
+          },
+        });
         api.logger.info(
-          `saul_whatsapp delivered policy=${effectivePolicy} inboundVoice=${port.inboundVoice} voice=${voiceOutcome} textSent=true`,
+          `saul_whatsapp delivered policy=${effectivePolicy} inboundVoice=${port.inboundVoice} voice=${voiceState.outcome} textSent=true`,
         );
         return { visibleReplySent: visible };
       };
