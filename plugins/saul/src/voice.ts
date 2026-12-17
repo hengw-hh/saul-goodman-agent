@@ -1,5 +1,6 @@
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { chatKind } from './remember.js';
+import { saulTelemetry } from './telemetry.js';
 
 export const SAUL_TTS_MODEL = 'saul-tts';
 export const SAUL_DEFAULT_VOICE = 'saul-v1';
@@ -57,6 +58,8 @@ export type SaulSpeechResult =
       mimeType: string;
       durationMs?: number;
       providerModel: string;
+      cacheHit?: boolean;
+      circuitOpen?: boolean;
       synthMs: number;
     }
   | {
@@ -351,27 +354,49 @@ export async function synthesizeSaulSpeech(params: {
   apiConfig?: Record<string, unknown>;
   voiceConfig?: SaulVoiceConfig;
   env?: NodeJS.ProcessEnv;
+  sessionKey?: string;
   logger?: Pick<OpenClawPluginApi['logger'], 'info' | 'warn'>;
 }): Promise<SaulSpeechResult> {
   const started = Date.now();
+  const recordTts = (
+    status: 'ok' | 'fallback',
+    attrs: Record<string, unknown>,
+  ): void => {
+    saulTelemetry.recordSpan({
+      kind: 'tts_synth',
+      name: 'saul.tts_synth',
+      status,
+      startTimeMs: started,
+      durationMs: Date.now() - started,
+      sessionKey: params.sessionKey,
+      attributes: attrs,
+    });
+  };
   const style = params.style ?? 'default';
   if (!SAUL_SPEECH_STYLES.has(style)) {
+    recordTts('fallback', { style, reason: 'invalid_style' });
     return { ok: false, fallback: 'text_fallback', reason: 'invalid_style', synthMs: Date.now() - started };
   }
 
   const stripped = stripMarkdownForTts(params.text);
   if (!stripped) {
+    recordTts('fallback', { style, reason: 'empty_text' });
     return { ok: false, fallback: 'text_fallback', reason: 'empty_text', synthMs: Date.now() - started };
   }
   const normalized = normalizeSaulSpeechText(params.text);
   if (!normalized) {
+    recordTts('fallback', { style, reason: 'no_english_text', englishChars: 0 });
     return { ok: false, fallback: 'text_fallback', reason: 'no_english_text', synthMs: Date.now() - started };
   }
+  const englishChars = normalized.length;
+  const marginTo900 = WHATSAPP_MAX_SPEECH_CHARS - englishChars;
+  const marginTo1200 = MAX_SPEECH_TEXT_CHARS - englishChars;
   const charBudget = Math.max(80, Math.min(MAX_SPEECH_TEXT_CHARS, params.maxChars ?? MAX_SPEECH_TEXT_CHARS));
   let spokenInput = normalized;
   let wasTruncated = false;
   if (normalized.length > charBudget) {
     if (params.truncateOverLimit === false) {
+      recordTts('fallback', { style, reason: 'text_too_long', englishChars, marginTo900, marginTo1200 });
       return { ok: false, fallback: 'text_fallback', reason: 'text_too_long', synthMs: Date.now() - started };
     }
     const condensed = condenseSpeechText(normalized, charBudget);
@@ -383,15 +408,18 @@ export async function synthesizeSaulSpeech(params: {
   const env = params.env ?? process.env;
   const route = resolveTtsRoute(params.apiConfig, voiceConfig, env);
   if (!route) {
+    recordTts('fallback', { style, reason: 'route_invalid', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'route_invalid', synthMs: Date.now() - started };
   }
   if (!route.apiKey || route.apiKey === 'replace-via-init-saul') {
+    recordTts('fallback', { style, reason: 'credential_unavailable', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'credential_unavailable', synthMs: Date.now() - started };
   }
 
   const remaining = params.deadlineAt ? params.deadlineAt - Date.now() : route.timeoutMs;
   const timeoutMs = Math.min(route.timeoutMs, remaining);
   if (timeoutMs <= 0) {
+    recordTts('fallback', { style, reason: 'deadline_exceeded', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'deadline_exceeded', synthMs: Date.now() - started };
   }
 
@@ -417,20 +445,38 @@ export async function synthesizeSaulSpeech(params: {
     });
   } catch (err) {
     const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const reason = isTimeout ? 'deadline_exceeded' : 'provider_failed';
+    recordTts('fallback', { style, format, reason, englishChars, marginTo900, marginTo1200, truncated: wasTruncated });
     return {
       ok: false,
       fallback: 'text_fallback',
-      reason: isTimeout ? 'deadline_exceeded' : 'provider_failed',
+      reason,
       synthMs: Date.now() - started,
     };
   }
 
+  const circuitHeader = response.headers.get('x-saul-tts-circuit')?.trim().toLowerCase();
+  const circuitOpen = circuitHeader === 'open';
+  const cacheHeader = response.headers.get('x-saul-tts-cache')?.trim().toLowerCase();
+  const cacheHit = cacheHeader === 'hit';
+
   if (!response.ok || !response.headers.get('content-type')?.startsWith('audio/')) {
+    recordTts('fallback', {
+      style,
+      format,
+      reason: 'provider_failed',
+      circuitOpen,
+      englishChars,
+      marginTo900,
+      marginTo1200,
+      truncated: wasTruncated,
+    });
     return { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: Date.now() - started };
   }
 
   const reader = response.body?.getReader();
   if (!reader) {
+    recordTts('fallback', { style, format, reason: 'audio_invalid', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
   }
 
@@ -442,11 +488,13 @@ export async function synthesizeSaulSpeech(params: {
       if (done) break;
       total += value.length;
       if (total > MAX_SPEECH_AUDIO_BYTES) {
+        recordTts('fallback', { style, format, reason: 'audio_invalid', englishChars, marginTo900, marginTo1200 });
         return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
       }
       chunks.push(value);
     }
   } catch {
+    recordTts('fallback', { style, format, reason: 'provider_failed', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'provider_failed', synthMs: Date.now() - started };
   } finally {
     await reader.cancel().catch(() => undefined);
@@ -455,12 +503,26 @@ export async function synthesizeSaulSpeech(params: {
   const audio = Buffer.concat(chunks);
   const detected = detectAudioFormat(audio);
   if (!detected) {
+    recordTts('fallback', { style, format, reason: 'audio_invalid', englishChars, marginTo900, marginTo1200 });
     return { ok: false, fallback: 'text_fallback', reason: 'audio_invalid', synthMs: Date.now() - started };
   }
 
   const synthMs = Date.now() - started;
   const providerModel = response.headers.get('x-saul-tts-provider')?.trim() || route.model;
   const durationMs = detected === 'opus' ? oggOpusDurationMs(audio) : undefined;
+  recordTts('ok', {
+    providerModel,
+    style,
+    format: detected,
+    cacheHit,
+    circuitOpen,
+    englishChars,
+    marginTo900,
+    marginTo1200,
+    truncated: wasTruncated,
+    audioBytes: audio.length,
+    ...(durationMs !== undefined ? { audioMs: durationMs } : {}),
+  });
   // Never log raw text, audio bytes, keys, or upstream voice IDs.
   params.logger?.info(
     `saul_speech ok model=${providerModel} format=${detected} style=${style} chars=${spokenInput.length}${
@@ -474,6 +536,8 @@ export async function synthesizeSaulSpeech(params: {
     mimeType: MIME_BY_FORMAT[detected],
     ...(durationMs !== undefined ? { durationMs } : {}),
     providerModel,
+    cacheHit,
+    circuitOpen,
     synthMs,
   };
 }

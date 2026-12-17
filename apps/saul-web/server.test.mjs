@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createSaulWebServer, parseEnvFile, redact, SECURITY_HEADERS } from './server.mjs';
 
 const TOKEN = 'test-gateway-token-1234567890abcdef';
@@ -404,4 +405,76 @@ test('helpers: parseEnvFile and redact', () => {
   assert.ok(!out.includes(TOKEN));
   assert.ok(!out.includes('abcdefghijkl'));
   assert.ok(!out.includes('ABCDEFGHIJKLMNOP'));
+});
+
+test('GET /api/metrics returns empty summary when DB missing, aggregates spans safely, and blocks cross-origin', async () => {
+  const missingDb = join(tmp, 'no-such-telemetry.sqlite');
+  let app = await startApp({ token: TOKEN, telemetryDbPath: missingDb });
+  try {
+    const emptyRes = await fetch(`${app.base}/api/metrics`);
+    assert.equal(emptyRes.status, 200);
+    assertSecurityHeaders(emptyRes);
+    const emptyJson = await emptyRes.json();
+    assert.equal(emptyJson.ok, true);
+    assert.equal(emptyJson.dbAvailable, false);
+    assert.equal(emptyJson.totalSpans, 0);
+
+    const cross = await fetch(`${app.base}/api/metrics`, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(cross.status, 403);
+    await cross.text();
+  } finally {
+    await app.stop();
+  }
+
+  const telDb = join(tmp, 'metrics-test.sqlite');
+  const db = new DatabaseSync(telDb);
+  const now = Date.now();
+  try {
+    db.exec(`
+      CREATE TABLE telemetry_spans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT NOT NULL,
+        span_id TEXT NOT NULL,
+        parent_span_id TEXT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        start_time_ms INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        session_hash TEXT,
+        attributes_json TEXT NOT NULL
+      );
+    `);
+    const ins = db.prepare(
+      `INSERT INTO telemetry_spans (trace_id, span_id, parent_span_id, kind, name, status, start_time_ms, duration_ms, session_hash, attributes_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    ins.run('a'.repeat(32), '1'.repeat(16), null, 'turn', 'saul.turn', 'ok', now - 1000, 1200, 'abc123def456', JSON.stringify({ chatKind: 'direct' }));
+    ins.run('a'.repeat(32), '2'.repeat(16), '1'.repeat(16), 'rag_recall', 'saul_recall', 'ok', now - 900, 80, 'abc123def456', JSON.stringify({ toolName: 'saul_recall', hitCount: 2, top1Score: 0.71, ftsUsed: true }));
+    ins.run('a'.repeat(32), '3'.repeat(16), '1'.repeat(16), 'tool_call', 'saul_remember', 'refused', now - 800, 12, 'abc123def456', JSON.stringify({ toolName: 'saul_remember', taintBlocked: true, reason: 'tainted_turn' }));
+    ins.run('a'.repeat(32), '4'.repeat(16), '1'.repeat(16), 'tts_synth', 'saul.tts_synth', 'ok', now - 500, 950, 'abc123def456', JSON.stringify({ providerModel: 'fish-audio/s3-pro-free', cacheHit: true, circuitOpen: false, englishChars: 420, marginTo900: 480, marginTo1200: 780 }));
+  } finally {
+    db.close();
+  }
+
+  app = await startApp({ token: TOKEN, telemetryDbPath: telDb });
+  try {
+    const res = await fetch(`${app.base}/api/metrics?hours=24`);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(!text.includes(TOKEN));
+    const json = JSON.parse(text);
+    assert.equal(json.dbAvailable, true);
+    assert.equal(json.totalSpans, 4);
+    assert.equal(json.turns.count, 1);
+    assert.equal(json.rag.count, 1);
+    assert.equal(json.rag.hitRate, 1);
+    assert.equal(json.rag.top1Score.p50, 0.71);
+    assert.equal(json.tools.taintBlocked, 1);
+    assert.equal(json.tts.cacheHits, 1);
+    assert.equal(json.tts.englishChars.minMarginTo900, 480);
+    assert.equal(json.recentSpans.length, 4);
+  } finally {
+    await app.stop();
+  }
 });

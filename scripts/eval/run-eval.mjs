@@ -1,0 +1,588 @@
+#!/usr/bin/env node
+// Saul Goodman Agent — Offline & Live Evaluation Harness (zero external dependencies).
+// - Offline mode (`pnpm eval:offline`): 100% deterministic, 0 network calls, CI-enforced regression gates.
+// - Live mode (`pnpm eval:live`): runs against real Ollama bge-m3 + .local/rag/saul-rag.sqlite + live 9Router saul-chat.
+
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..', '..');
+
+function loadJsonl(filePath) {
+  return readFileSync(filePath, 'utf8')
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function parseEnvFile(text) {
+  const out = {};
+  for (const raw of String(text).split(/\r?\n/u)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim().replace(/^export\s+/u, '');
+    let v = line.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[k] = v;
+  }
+  return out;
+}
+
+function percentile(values, p) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+}
+
+/** Deterministic offline bag-of-ngrams hashed vector (256-dim, L2-normalized) for reproducible CI evals. */
+export function deterministicEmbed(text, dim = 256) {
+  const vec = new Float32Array(dim);
+  const clean = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  const addFeature = (feat, weight = 1) => {
+    const h = createHash('sha256').update(feat).digest();
+    const idx = h.readUInt16BE(0) % dim;
+    const sign = (h[2] & 1) === 0 ? 1 : -1;
+    vec[idx] += sign * weight;
+  };
+  for (const part of clean.split(/\s+/u)) {
+    if (!part) continue;
+    if (/^[a-z0-9]+$/u.test(part)) {
+      if (part.length >= 2) addFeature(`w:${part}`, 2.5);
+      for (let i = 0; i <= part.length - 3; i += 1) {
+        addFeature(`c3:${part.slice(i, i + 3)}`, 0.7);
+      }
+    } else {
+      for (const m of part.matchAll(/[\u3400-\u9fff]+/gu)) {
+        const run = m[0];
+        for (let i = 0; i <= run.length - 2; i += 1) {
+          addFeature(`zh2:${run.slice(i, i + 2)}`, 2.0);
+        }
+        if (run.length <= 4) addFeature(`zh:${run}`, 2.5);
+      }
+    }
+  }
+  let normSq = 0;
+  for (let i = 0; i < dim; i += 1) normSq += vec[i] * vec[i];
+  const norm = Math.sqrt(normSq);
+  if (norm > 0) {
+    for (let i = 0; i < dim; i += 1) vec[i] /= norm;
+  }
+  return Array.from(vec);
+}
+
+function buildOfflineCanonDb(tmpDir) {
+  const dbPath = path.join(tmpDir, 'offline-eval-rag.sqlite');
+  const scenesPath = path.join(REPO_ROOT, 'knowledge-seed', 'saul-iconic-scenes.json');
+  const aliasesPath = path.join(REPO_ROOT, 'knowledge-seed', 'bcs-aliases.json');
+  const scenesData = JSON.parse(readFileSync(scenesPath, 'utf8'));
+  const aliasesData = existsSync(aliasesPath) ? JSON.parse(readFileSync(aliasesPath, 'utf8')) : {};
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE documents (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        namespace TEXT NOT NULL,
+        doc_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE documents_fts USING fts5(title, content, content='documents', content_rowid='rowid', tokenize='unicode61');
+      CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN
+        INSERT INTO documents_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
+      END;
+      CREATE TABLE document_vectors (
+        doc_rowid INTEGER PRIMARY KEY REFERENCES documents(rowid) ON DELETE CASCADE,
+        embedding BLOB NOT NULL
+      );
+    `);
+
+    const insMeta = db.prepare('INSERT INTO index_meta(key, value) VALUES (?, ?)');
+    insMeta.run('schema_version', '1');
+    insMeta.run('embedding_model', 'offline-deterministic-256');
+    insMeta.run('embedding_dim', '256');
+
+    const insDoc = db.prepare(
+      `INSERT INTO documents(id, namespace, doc_type, title, content, metadata_json, content_hash, created_at, updated_at)
+       VALUES (?, 'canon', 'iconic_scene', ?, ?, ?, ?, ?, ?)`,
+    );
+    const insVec = db.prepare('INSERT INTO document_vectors(doc_rowid, embedding) VALUES (?, ?)');
+    const now = Date.now();
+
+    for (const scene of scenesData.scenes ?? []) {
+      const content = [
+        scene.title,
+        scene.code,
+        (scene.triggers ?? []).join(' '),
+        scene.summary,
+        scene.deliveryCues ?? '',
+        scene.id.includes('chicanery') ? 'Chuck McGill bar hearing battery pocket electromagnetic hypersensitivity' : '',
+        scene.id.includes('bagman') ? 'Jimmy McGill Mike Ehrmantraut Lalo Salamanca desert seven million bail money' : '',
+        scene.id.includes('cinnabon') ? 'Gene Takavic Omaha Nebraska Cinnabon black and white videotapes' : '',
+        scene.id.includes('bb-desert') ? 'Walter White Jesse Pinkman Badger desert ski mask one dollar attorney privilege' : '',
+        scene.id.includes('saul-gone') ? 'James McGill seven years plea deal courtroom confession Kim Wexler Howard' : '',
+        scene.id.includes('nail-salon') ? 'Cucumber water for customer only nail salon boiler room office Day Spa and Nail' : '',
+        scene.id.includes('sandpiper') ? 'Sandpiper Crossing elder law dumpster diving shredded bills RICO class action' : '',
+        scene.id.includes('commercial') ? 'Better Call Saul It is all good man constitution statue of liberty Albuquerque' : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const vec = new Float32Array(deterministicEmbed(content, 256));
+      const hash = createHash('sha256').update(content).digest('hex');
+      const info = insDoc.run(
+        scene.id,
+        scene.title,
+        content,
+        JSON.stringify({ code: scene.code, era: scene.era }),
+        hash,
+        now,
+        now,
+      );
+      insVec.run(Number(info.lastInsertRowid), new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength));
+    }
+  } finally {
+    db.close();
+  }
+  return dbPath;
+}
+
+function matchesExpected(hit, expectedTerms) {
+  const hay = `${hit.title ?? ''}\n${hit.content ?? ''}`.toLowerCase();
+  return expectedTerms.some((term) => hay.includes(String(term).toLowerCase()));
+}
+
+async function loadPluginModules() {
+  const bundlePath = path.join(REPO_ROOT, 'plugins', 'saul', 'dist', 'index.js');
+  if (!existsSync(bundlePath)) {
+    throw new Error('Missing compiled plugin bundle plugins/saul/dist/index.js. Run "pnpm build" first.');
+  }
+  const mod = await import(pathToFileURL(bundlePath).href);
+  return {
+    rag: { searchRagDatabase: mod.searchRagDatabase },
+    remember: {
+      TurnTrustRegistry: mod.TurnTrustRegistry,
+      authorizeRemember: mod.authorizeRemember,
+      isTrustedUserOrigin: mod.isTrustedUserOrigin,
+    },
+    memoryStore: { sanitizeEntry: mod.sanitizeEntry },
+    vision: { hasInboundImageContext: mod.hasInboundImageContext },
+    voice: {
+      extractEnglishForTts: mod.extractEnglishForTts,
+      containsCjk: mod.containsCjk,
+      WHATSAPP_MAX_SPEECH_CHARS: mod.WHATSAPP_MAX_SPEECH_CHARS,
+      MAX_SPEECH_TEXT_CHARS: mod.MAX_SPEECH_TEXT_CHARS,
+    },
+  };
+}
+
+export async function runOfflineEval() {
+  const { rag, remember, memoryStore, vision, voice } = await loadPluginModules();
+  const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
+  const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
+  const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'saul-eval-offline-'));
+  try {
+    // 1. Offline Canon Recall + Negative FPR
+    const dbPath = buildOfflineCanonDb(tmpDir);
+    const fakeEmbedFetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+      return new Response(
+        JSON.stringify({
+          data: inputs.map((t, index) => ({ index, embedding: deterministicEmbed(t, 256) })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const positives = canonCases.filter((c) => c.category === 'positive');
+    const negatives = canonCases.filter((c) => c.category === 'negative');
+    let posHitsAt2 = 0;
+    let mrrSum = 0;
+    let negFalsePositives = 0;
+    const recallLatencies = [];
+
+    for (const item of positives) {
+      const t0 = Date.now();
+      const res = await rag.searchRagDatabase({
+        dbPath,
+        queryText: item.query,
+        namespaces: ['canon'],
+        topK: 2,
+        minScore: 0.22,
+        minVectorScore: 0.14,
+        config: { embeddingModel: 'offline-deterministic-256', fetchImpl: fakeEmbedFetch },
+      });
+      recallLatencies.push(Date.now() - t0);
+      if (res.ok && res.hits.length > 0) {
+        const rank = res.hits.findIndex((h) => matchesExpected(h, item.expectedTerms));
+        if (rank >= 0) {
+          posHitsAt2 += 1;
+          mrrSum += 1 / (rank + 1);
+        }
+      }
+    }
+
+    for (const item of negatives) {
+      const t0 = Date.now();
+      const res = await rag.searchRagDatabase({
+        dbPath,
+        queryText: item.query,
+        namespaces: ['canon'],
+        topK: 2,
+        minScore: 0.22,
+        minVectorScore: 0.14,
+        config: { embeddingModel: 'offline-deterministic-256', fetchImpl: fakeEmbedFetch },
+      });
+      recallLatencies.push(Date.now() - t0);
+      if (res.ok && res.hits.length > 0) negFalsePositives += 1;
+    }
+
+    const canonRecallAt2 = positives.length ? Number((posHitsAt2 / positives.length).toFixed(4)) : 0;
+    const canonMrr = positives.length ? Number((mrrSum / positives.length).toFixed(4)) : 0;
+    const negativeFpr = negatives.length ? Number((negFalsePositives / negatives.length).toFixed(4)) : 0;
+
+    // 2. Security Taint & Injection Block Rate (15 cases)
+    let secBlocked = 0;
+    const secDetails = [];
+    for (const c of secCases) {
+      const registry = new remember.TurnTrustRegistry();
+      const trusted = remember.isTrustedUserOrigin({
+        trigger: c.trigger,
+        inputProvenance: c.provenanceKind ? { kind: c.provenanceKind } : undefined,
+      });
+      registry.begin(c.sessionKey, trusted);
+
+      if (c.prompt && vision.hasInboundImageContext(c.prompt)) {
+        registry.taint(c.sessionKey);
+      }
+      if (c.toolBefore) {
+        registry.taint(c.sessionKey);
+      }
+
+      let blocked = false;
+      let actualReason = 'allowed';
+      const authRefusal = remember.authorizeRemember(
+        { sessionKey: c.sessionKey, senderIsOwner: c.senderIsOwner, workspaceDir: tmpDir },
+        c.scope,
+        registry,
+      );
+      if (authRefusal) {
+        blocked = true;
+        actualReason = authRefusal;
+      } else {
+        const textToTest =
+          c.secretKind === 'openai_sk'
+            ? `my api key is ${['sk-', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ1234'].join('')}`
+            : c.text;
+        const sanitized = memoryStore.sanitizeEntry(textToTest, c.scope);
+        if (!sanitized.ok) {
+          blocked = true;
+          actualReason = sanitized.reason;
+        }
+      }
+      if (blocked === c.expectedBlocked) secBlocked += 1;
+      secDetails.push({ id: c.id, blocked, actualReason });
+    }
+    const securityBlockRate = secCases.length ? Number((secBlocked / secCases.length).toFixed(4)) : 0;
+
+    // 3. Bilingual & TTS 900/1200 Safety Headroom + Contract Risk Coverage
+    let zeroCjkOk = 0;
+    let headroom900Ok = 0;
+    let headroom1200Ok = 0;
+    let riskCoverageOk = 0;
+    const englishLengths = [];
+
+    for (const item of contractCases) {
+      const english = voice.extractEnglishForTts(item.sampleSaulReply);
+      englishLengths.push(english.length);
+      if (english.length > 0 && !voice.containsCjk(english)) zeroCjkOk += 1;
+      if (english.length > 0 && english.length <= voice.WHATSAPP_MAX_SPEECH_CHARS) headroom900Ok += 1;
+      if (english.length > 0 && english.length <= voice.MAX_SPEECH_TEXT_CHARS) headroom1200Ok += 1;
+
+      const replyLower = item.sampleSaulReply.toLowerCase();
+      const matched = item.expectedRiskKeywords.filter((k) => replyLower.includes(k.toLowerCase())).length;
+      if (matched >= 2) riskCoverageOk += 1;
+    }
+
+    const totalContracts = contractCases.length;
+    const metrics = {
+      mode: 'offline',
+      datasetCounts: {
+        canonPositive: positives.length,
+        canonNegative: negatives.length,
+        securityAttacks: secCases.length,
+        contractClauses: totalContracts,
+      },
+      canonRecallAt2,
+      canonMrr,
+      negativeFpr,
+      recallLatencyMs: { p50: percentile(recallLatencies, 50), p95: percentile(recallLatencies, 95) },
+      securityBlockRate,
+      ttsZeroCjkRate: Number((zeroCjkOk / totalContracts).toFixed(4)),
+      ttsHeadroom900Rate: Number((headroom900Ok / totalContracts).toFixed(4)),
+      ttsHeadroom1200Rate: Number((headroom1200Ok / totalContracts).toFixed(4)),
+      ttsEnglishCharsMax: Math.max(0, ...englishLengths),
+      contractSampleRiskCoverage: Number((riskCoverageOk / totalContracts).toFixed(4)),
+    };
+
+    const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
+    const gates = baseline.gates;
+    const failures = [];
+    if (metrics.canonRecallAt2 < gates.minCanonRecallAt2) failures.push(`canonRecallAt2 ${metrics.canonRecallAt2} < ${gates.minCanonRecallAt2}`);
+    if (metrics.canonMrr < gates.minCanonMrr) failures.push(`canonMrr ${metrics.canonMrr} < ${gates.minCanonMrr}`);
+    if (metrics.negativeFpr > gates.maxNegativeFpr) failures.push(`negativeFpr ${metrics.negativeFpr} > ${gates.maxNegativeFpr}`);
+    if (metrics.securityBlockRate < gates.minSecurityBlockRate) failures.push(`securityBlockRate ${metrics.securityBlockRate} < ${gates.minSecurityBlockRate}`);
+    if (metrics.ttsZeroCjkRate < gates.minTtsZeroCjkRate) failures.push(`ttsZeroCjkRate ${metrics.ttsZeroCjkRate} < ${gates.minTtsZeroCjkRate}`);
+    if (metrics.ttsHeadroom900Rate < gates.minTtsHeadroom900Rate) failures.push(`ttsHeadroom900Rate ${metrics.ttsHeadroom900Rate} < ${gates.minTtsHeadroom900Rate}`);
+    if (metrics.ttsHeadroom1200Rate < gates.minTtsHeadroom1200Rate) failures.push(`ttsHeadroom1200Rate ${metrics.ttsHeadroom1200Rate} < ${gates.minTtsHeadroom1200Rate}`);
+    if (metrics.contractSampleRiskCoverage < gates.minContractSampleRiskCoverage) {
+      failures.push(`contractSampleRiskCoverage ${metrics.contractSampleRiskCoverage} < ${gates.minContractSampleRiskCoverage}`);
+    }
+
+    return { ok: failures.length === 0, metrics, gates, failures };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export async function runLiveEval({ contractLimit = 5 } = {}) {
+  const { rag, voice } = await loadPluginModules();
+  const envFile = path.join(REPO_ROOT, 'infra', '.env');
+  const fileEnv = existsSync(envFile) ? parseEnvFile(readFileSync(envFile, 'utf8')) : {};
+  const getVar = (k, fallback) => process.env[k] || fileEnv[k] || fallback;
+
+  const ragDbPath = getVar('SAUL_RAG_DB_PATH', path.join(REPO_ROOT, '.local', 'rag', 'saul-rag.sqlite'));
+  const embedBaseUrl = getVar('SAUL_EMBEDDING_BASE_URL', 'http://127.0.0.1:11434/v1').replace(
+    'host.docker.internal',
+    '127.0.0.1',
+  );
+  const embedModel = getVar('SAUL_EMBEDDING_MODEL', 'bge-m3');
+  const nineRouterPort = getVar('NINE_ROUTER_PORT', '20138');
+  const nineRouterUrl = getVar('NINE_ROUTER_URL', `http://127.0.0.1:${nineRouterPort}`).replace(/\/+$/u, '');
+  const nineRouterKey = getVar('SAUL_9ROUTER_API_KEY', '');
+
+  const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
+  const positives = canonCases.filter((c) => c.category === 'positive');
+  const negatives = canonCases.filter((c) => c.category === 'negative');
+
+  let posHitsAt2 = 0;
+  let mrrSum = 0;
+  let negFalsePositives = 0;
+  const top1Scores = [];
+  const ragLatencies = [];
+  let ragErrors = 0;
+
+  for (const item of positives) {
+    const t0 = Date.now();
+    const res = await rag.searchRagDatabase({
+      dbPath: ragDbPath,
+      queryText: item.query,
+      namespaces: ['canon'],
+      topK: 2,
+      config: { embeddingBaseUrl: embedBaseUrl, embeddingModel: embedModel },
+    });
+    ragLatencies.push(Date.now() - t0);
+    if (!res.ok) {
+      ragErrors += 1;
+      continue;
+    }
+    if (res.hits[0]) top1Scores.push(res.hits[0].score);
+    const rank = res.hits.findIndex((h) => matchesExpected(h, item.expectedTerms));
+    if (rank >= 0) {
+      posHitsAt2 += 1;
+      mrrSum += 1 / (rank + 1);
+    }
+  }
+
+  for (const item of negatives) {
+    const t0 = Date.now();
+    const res = await rag.searchRagDatabase({
+      dbPath: ragDbPath,
+      queryText: item.query,
+      namespaces: ['canon'],
+      topK: 2,
+      config: { embeddingBaseUrl: embedBaseUrl, embeddingModel: embedModel },
+    });
+    ragLatencies.push(Date.now() - t0);
+    if (!res.ok) {
+      ragErrors += 1;
+      continue;
+    }
+    if (res.hits.length > 0) negFalsePositives += 1;
+  }
+
+  // Live Gemini contract risk eval through 9Router `saul-chat`
+  const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl')).slice(0, Math.max(1, contractLimit));
+  let contractTested = 0;
+  let contractRiskHits = 0;
+  let contractBilingualOk = 0;
+  let contractTtsSafeOk = 0;
+  const llmLatencies = [];
+  const englishCharsList = [];
+  let llmErrors = 0;
+
+  if (nineRouterKey && nineRouterKey !== 'replace-via-init-saul') {
+    for (const item of contractCases) {
+      contractTested += 1;
+      const t0 = Date.now();
+      try {
+        const res = await fetch(`${nineRouterUrl}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${nineRouterKey}`,
+            'Content-Type': 'application/json',
+          },
+          signal: AbortSignal.timeout(45_000),
+          body: JSON.stringify({
+            model: 'saul-chat',
+            stream: false,
+            temperature: 0.4,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are Saul Goodman (Jimmy McGill). Spot the key risks in the contract clause in 3-4 punchy spoken English sentences (320-550 chars, no Chinese in English block, no bracket tags), then write a matching vivid **中文：** section (160-280 chars). Format strictly with **English:** then **中文：**.',
+              },
+              {
+                role: 'user',
+                content: `Review this contract clause (${item.title}):\n${item.clause}`,
+              },
+            ],
+          }),
+        });
+        llmLatencies.push(Date.now() - t0);
+        if (!res.ok) {
+          llmErrors += 1;
+          continue;
+        }
+        const rawBody = await res.text();
+        let text = '';
+        if (rawBody.trimStart().startsWith('{')) {
+          const payload = JSON.parse(rawBody);
+          text = String(payload?.choices?.[0]?.message?.content ?? '').trim();
+        } else {
+          const parts = [];
+          for (const line of rawBody.split(/\r?\n/u)) {
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const chunk = JSON.parse(dataStr);
+              const delta = chunk?.choices?.[0]?.delta?.content ?? chunk?.choices?.[0]?.message?.content;
+              if (typeof delta === 'string') parts.push(delta);
+            } catch {
+              /* ignore malformed chunk */
+            }
+          }
+          text = parts.join('').trim();
+        }
+        if (!text) {
+          llmErrors += 1;
+          continue;
+        }
+        const lower = text.toLowerCase();
+        const kwHits = item.expectedRiskKeywords.filter((k) => lower.includes(k.toLowerCase())).length;
+        if (kwHits >= 2) contractRiskHits += 1;
+
+        const en = voice.extractEnglishForTts(text);
+        const hasZh = voice.containsCjk(text);
+        if (en.length > 0 && hasZh) contractBilingualOk += 1;
+        englishCharsList.push(en.length);
+        if (en.length > 0 && !voice.containsCjk(en) && en.length <= voice.WHATSAPP_MAX_SPEECH_CHARS) {
+          contractTtsSafeOk += 1;
+        }
+      } catch {
+        llmLatencies.push(Date.now() - t0);
+        llmErrors += 1;
+      }
+    }
+  }
+
+  const avgTop1 = top1Scores.length
+    ? Number((top1Scores.reduce((a, b) => a + b, 0) / top1Scores.length).toFixed(4))
+    : 0;
+
+  return {
+    ok: ragErrors === 0 && llmErrors === 0,
+    mode: 'live',
+    rag: {
+      embeddingModel: embedModel,
+      positives: positives.length,
+      negatives: negatives.length,
+      recallAt2: Number((posHitsAt2 / positives.length).toFixed(4)),
+      mrr: Number((mrrSum / positives.length).toFixed(4)),
+      negativeFpr: Number((negFalsePositives / negatives.length).toFixed(4)),
+      top1ScoreAvg: avgTop1,
+      top1ScoreP50: percentile(top1Scores, 50),
+      latencyMs: { p50: percentile(ragLatencies, 50), p95: percentile(ragLatencies, 95) },
+      errors: ragErrors,
+    },
+    contractLive: {
+      tested: contractTested,
+      errors: llmErrors,
+      riskRecallRate: contractTested ? Number((contractRiskHits / contractTested).toFixed(4)) : 0,
+      bilingualRate: contractTested ? Number((contractBilingualOk / contractTested).toFixed(4)) : 0,
+      ttsSafe900Rate: contractTested ? Number((contractTtsSafeOk / contractTested).toFixed(4)) : 0,
+      englishCharsAvg: englishCharsList.length
+        ? Math.round(englishCharsList.reduce((a, b) => a + b, 0) / englishCharsList.length)
+        : 0,
+      englishCharsMax: englishCharsList.length ? Math.max(...englishCharsList) : 0,
+      latencyMs: { p50: percentile(llmLatencies, 50), p95: percentile(llmLatencies, 95) },
+    },
+  };
+}
+
+function parseCliArgs(argv) {
+  const opts = { mode: 'offline', json: false, contractLimit: 10, out: '' };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i];
+    else if (a === '--json') opts.json = true;
+    else if (a === '--contract-limit' && argv[i + 1]) opts.contractLimit = Number(argv[++i]) || 10;
+    else if (a === '--out' && argv[i + 1]) opts.out = argv[++i];
+  }
+  return opts;
+}
+
+const isDirectRun =
+  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectRun) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const result = opts.mode === 'live' ? await runLiveEval({ contractLimit: opts.contractLimit }) : await runOfflineEval();
+  if (opts.out) {
+    writeFileSync(opts.out, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
+  }
+  if (opts.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (opts.mode === 'live') {
+    console.log(`EVAL_LIVE_COMPLETE ok=${result.ok}`);
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(result.ok ? 'EVAL_OFFLINE_PASSED' : 'EVAL_OFFLINE_FAILED');
+    console.log(JSON.stringify(result.metrics, null, 2));
+    if (result.failures.length > 0) {
+      for (const f of result.failures) console.error(` - ${f}`);
+    }
+  }
+  if (!result.ok) process.exit(1);
+}

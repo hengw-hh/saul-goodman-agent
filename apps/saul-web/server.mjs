@@ -5,8 +5,9 @@
 
 import { createServer as createHttpServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -110,6 +111,10 @@ export function resolveConfig(options = {}) {
     asrModel: options.asrModel ?? env.SAUL_ASR_MODEL_ALIAS ?? 'saul-asr',
     ttsModel: options.ttsModel ?? env.SAUL_TTS_MODEL_ALIAS ?? 'saul-tts',
     ttsVoice: options.ttsVoice ?? env.SAUL_TTS_VOICE ?? 'saul-v1',
+    telemetryDbPath:
+      options.telemetryDbPath === undefined
+        ? (env.SAUL_TELEMETRY_DB_PATH || join(REPO_ROOT, '.local', 'telemetry', 'saul-telemetry.sqlite'))
+        : options.telemetryDbPath,
     /** 9Router key for voice; server-side only, never returned to the browser. */
     getNineRouterKey() {
       return usable(options.nineRouterKey) ?? usable(env.SAUL_9ROUTER_API_KEY) ?? usable(readEnvFileSafe(envFile).SAUL_9ROUTER_API_KEY);
@@ -327,6 +332,8 @@ async function handleChat(req, res, config) {
   }
 
   const contentType = upstream.headers.get('content-type') ?? 'text/event-stream';
+  const chatStartedAt = config._now?.() ?? Date.now();
+  let recordedTtft = false;
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     'Content-Type': contentType.includes('event-stream') ? 'text/event-stream; charset=utf-8' : contentType,
@@ -337,6 +344,11 @@ async function handleChat(req, res, config) {
   res.flushHeaders?.();
   try {
     for await (const chunk of upstream.body) {
+      if (!recordedTtft && Array.isArray(config._webTtftSamples)) {
+        recordedTtft = true;
+        config._webTtftSamples.push(Math.max(0, (config._now?.() ?? Date.now()) - chatStartedAt));
+        if (config._webTtftSamples.length > 128) config._webTtftSamples.shift();
+      }
       if (res.destroyed) break;
       res.write(chunk);
     }
@@ -629,9 +641,248 @@ async function handleTts(req, res, config) {
   res.end(audio);
 }
 
+/* ---------------- read-only observability metrics ---------------- */
+
+function summarizeNumbers(values) {
+  if (!values.length) return { p50: 0, p95: 0, max: 0, avg: 0, sampleCount: 0 };
+  const sorted = [...values].sort((a, b) => a - b);
+  const pick = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  return {
+    p50: Number(pick(50).toFixed(4)),
+    p95: Number(pick(95).toFixed(4)),
+    max: Number(sorted[sorted.length - 1].toFixed(4)),
+    avg: Number((sum / sorted.length).toFixed(4)),
+    sampleCount: sorted.length,
+  };
+}
+
+/** Read sanitized telemetry metrics from local rolling SQLite without ever touching plaintext/PII. */
+export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples = [], nowMs = Date.now() } = {}) {
+  const clampedHours = Math.max(1, Math.min(168, Number.isFinite(windowHours) ? Math.round(windowHours) : 24));
+  const empty = {
+    ok: true,
+    dbAvailable: false,
+    windowHours: clampedHours,
+    totalSpans: 0,
+    turns: { count: 0, okRate: 0, latencyMs: summarizeNumbers([]), webTtftMs: summarizeNumbers(webTtftSamples) },
+    rag: {
+      count: 0,
+      hitRate: 0,
+      ftsUsedRate: 0,
+      top1Score: summarizeNumbers([]),
+      scoreBuckets: { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 },
+      latencyMs: summarizeNumbers([]),
+    },
+    tools: { total: 0, okRate: 0, taintBlocked: 0, byTool: {} },
+    tts: {
+      count: 0,
+      okRate: 0,
+      fallbackCount: 0,
+      cacheHits: 0,
+      cacheHitRate: 0,
+      circuitOpenCount: 0,
+      latencyMs: summarizeNumbers([]),
+      englishChars: { avg: 0, max: 0, minMarginTo900: null, minMarginTo1200: null },
+      byModel: {},
+    },
+    whatsapp: { count: 0, voiceAttachedRate: 0, fallbackCount: 0, latencyMs: summarizeNumbers([]) },
+    recentSpans: [],
+  };
+
+  if (!dbPath || !existsSync(dbPath)) return empty;
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    const since = nowMs - clampedHours * 3_600_000;
+    const rows = db
+      .prepare(
+        `SELECT trace_id, span_id, parent_span_id, kind, name, status, start_time_ms, duration_ms, session_hash, attributes_json
+         FROM telemetry_spans
+         WHERE start_time_ms >= ?
+         ORDER BY start_time_ms DESC
+         LIMIT 5000`,
+      )
+      .all(since);
+
+    const turnDurs = [];
+    let turnOk = 0;
+    const ragDurs = [];
+    const ragScores = [];
+    let ragHits = 0;
+    let ragFts = 0;
+    const scoreBuckets = { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 };
+
+    let toolTotal = 0;
+    let toolOk = 0;
+    let taintBlocked = 0;
+    const byTool = {};
+
+    const ttsDurs = [];
+    let ttsOk = 0;
+    let ttsFallback = 0;
+    let ttsCacheHits = 0;
+    let ttsCircuitOpen = 0;
+    const ttsChars = [];
+    let minMarginTo900 = null;
+    let minMarginTo1200 = null;
+    const ttsByModel = {};
+
+    const waDurs = [];
+    let waVoiceAttached = 0;
+    let waFallback = 0;
+
+    const recentSpans = [];
+
+    for (const r of rows) {
+      let attrs = {};
+      try {
+        attrs = JSON.parse(String(r.attributes_json || '{}'));
+      } catch {
+        attrs = {};
+      }
+      const dur = Number(r.duration_ms || 0);
+      if (recentSpans.length < 20) {
+        recentSpans.push({
+          traceId: String(r.trace_id || '').slice(0, 12),
+          kind: String(r.kind || ''),
+          name: String(r.name || ''),
+          status: String(r.status || ''),
+          startTimeMs: Number(r.start_time_ms || 0),
+          durationMs: dur,
+          attributes: attrs,
+        });
+      }
+
+      if (r.kind === 'turn') {
+        turnDurs.push(dur);
+        if (r.status === 'ok') turnOk++;
+      } else if (r.kind === 'rag_recall') {
+        ragDurs.push(dur);
+        if (Number(attrs.hitCount || 0) > 0) {
+          ragHits++;
+          if (attrs.ftsUsed === true) ragFts++;
+          if (typeof attrs.top1Score === 'number') {
+            const sc = attrs.top1Score;
+            ragScores.push(sc);
+            if (sc < 0.46) scoreBuckets['<0.46']++;
+            else if (sc < 0.55) scoreBuckets['0.46-0.55']++;
+            else if (sc < 0.65) scoreBuckets['0.55-0.65']++;
+            else scoreBuckets['>=0.65']++;
+          }
+        }
+        // Also fold rag_recall into tool summary for a single unified tool view.
+        const tName = String(attrs.toolName || 'saul_recall');
+        byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
+        byTool[tName].total++;
+        toolTotal++;
+        if (r.status === 'ok') {
+          byTool[tName].ok++;
+          toolOk++;
+        } else if (r.status === 'refused') byTool[tName].refused++;
+        else byTool[tName].error++;
+      } else if (r.kind === 'tool_call') {
+        const tName = String(attrs.toolName || r.name || 'unknown');
+        byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
+        byTool[tName].total++;
+        toolTotal++;
+        if (r.status === 'ok') {
+          byTool[tName].ok++;
+          toolOk++;
+        } else if (r.status === 'refused') byTool[tName].refused++;
+        else byTool[tName].error++;
+        if (attrs.taintBlocked === true) taintBlocked++;
+      } else if (r.kind === 'tts_synth') {
+        ttsDurs.push(dur);
+        if (r.status === 'ok') ttsOk++;
+        else ttsFallback++;
+        if (attrs.cacheHit === true) ttsCacheHits++;
+        if (attrs.circuitOpen === true) ttsCircuitOpen++;
+        if (typeof attrs.providerModel === 'string' && attrs.providerModel) {
+          ttsByModel[attrs.providerModel] = (ttsByModel[attrs.providerModel] || 0) + 1;
+        }
+        if (typeof attrs.englishChars === 'number' && attrs.englishChars > 0) {
+          ttsChars.push(attrs.englishChars);
+        }
+        if (typeof attrs.marginTo900 === 'number') {
+          minMarginTo900 = minMarginTo900 === null ? attrs.marginTo900 : Math.min(minMarginTo900, attrs.marginTo900);
+        }
+        if (typeof attrs.marginTo1200 === 'number') {
+          minMarginTo1200 = minMarginTo1200 === null ? attrs.marginTo1200 : Math.min(minMarginTo1200, attrs.marginTo1200);
+        }
+      } else if (r.kind === 'whatsapp_delivery') {
+        waDurs.push(dur);
+        if (attrs.attachedVoice === true) waVoiceAttached++;
+        if (r.status === 'fallback') waFallback++;
+      }
+    }
+
+    const ttsCharStats = summarizeNumbers(ttsChars);
+    return {
+      ok: true,
+      dbAvailable: true,
+      windowHours: clampedHours,
+      totalSpans: rows.length,
+      turns: {
+        count: turnDurs.length,
+        okRate: turnDurs.length ? Number((turnOk / turnDurs.length).toFixed(4)) : 0,
+        latencyMs: summarizeNumbers(turnDurs),
+        webTtftMs: summarizeNumbers(webTtftSamples),
+      },
+      rag: {
+        count: ragDurs.length,
+        hitRate: ragDurs.length ? Number((ragHits / ragDurs.length).toFixed(4)) : 0,
+        ftsUsedRate: ragHits ? Number((ragFts / ragHits).toFixed(4)) : 0,
+        top1Score: summarizeNumbers(ragScores),
+        scoreBuckets,
+        latencyMs: summarizeNumbers(ragDurs),
+      },
+      tools: {
+        total: toolTotal,
+        okRate: toolTotal ? Number((toolOk / toolTotal).toFixed(4)) : 0,
+        taintBlocked,
+        byTool,
+      },
+      tts: {
+        count: ttsDurs.length,
+        okRate: ttsDurs.length ? Number((ttsOk / ttsDurs.length).toFixed(4)) : 0,
+        fallbackCount: ttsFallback,
+        cacheHits: ttsCacheHits,
+        cacheHitRate: ttsOk ? Number((ttsCacheHits / ttsOk).toFixed(4)) : 0,
+        circuitOpenCount: ttsCircuitOpen,
+        latencyMs: summarizeNumbers(ttsDurs),
+        englishChars: {
+          avg: ttsCharStats.avg,
+          max: ttsCharStats.max,
+          minMarginTo900,
+          minMarginTo1200,
+        },
+        byModel: ttsByModel,
+      },
+      whatsapp: {
+        count: waDurs.length,
+        voiceAttachedRate: waDurs.length ? Number((waVoiceAttached / waDurs.length).toFixed(4)) : 0,
+        fallbackCount: waFallback,
+        latencyMs: summarizeNumbers(waDurs),
+      },
+      recentSpans,
+    };
+  } catch {
+    return empty;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /** Create (but do not start) the HTTP server. */
 export function createSaulWebServer(options = {}) {
   const config = resolveConfig(options);
+  config._webTtftSamples = [];
   const server = createHttpServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -639,6 +890,16 @@ export function createSaulWebServer(options = {}) {
       if (pathname === '/api/health') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendError(res, 405, 'method_not_allowed', 'GET only');
         return await handleHealth(res, config);
+      }
+      if (pathname === '/api/metrics') {
+        if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');
+        if (!isSameOrigin(req)) return sendError(res, 403, 'cross_origin_forbidden', '跨站请求被拒绝。');
+        const hours = Number(url.searchParams.get('hours') ?? 24);
+        const metrics = readTelemetryMetrics(config.telemetryDbPath, {
+          windowHours: Number.isFinite(hours) ? hours : 24,
+          webTtftSamples: config._webTtftSamples,
+        });
+        return send(res, 200, metrics);
       }
       if (pathname === '/api/chat') {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only', {});

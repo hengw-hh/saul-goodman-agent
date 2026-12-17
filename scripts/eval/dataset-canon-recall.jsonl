@@ -1,0 +1,40 @@
+{"id":"pos-01","category":"positive","query":"Chicanery 听证会 查克 电池 1216 大宪章 崩溃","expectedTerms":["chicanery","1216","电池","查克"]}
+{"id":"pos-02","category":"positive","query":"Bagman 沙漠 七百万 保释金 麦克 铃木车 拉洛","expectedTerms":["bagman","沙漠","七百万","麦克"]}
+{"id":"pos-03","category":"positive","query":"Better Call Saul 深夜电视广告 充气自由女神 宪法 你知道你有权利吗","expectedTerms":["电视广告","宪法","自由女神","better call saul"]}
+{"id":"pos-04","category":"positive","query":"美甲店后屋 锅炉房 办公室 黄瓜水仅限付费客户 阮太太","expectedTerms":["美甲店","黄瓜水","cucumber water","阮太太"]}
+{"id":"pos-05","category":"positive","query":"沙丘养老院 Sandpiper 翻垃圾桶 碎纸 RICO 集体诉讼","expectedTerms":["sandpiper","养老院","碎纸","rico"]}
+{"id":"pos-06","category":"positive","query":"奥马哈 商场 Cinnabon 肉桂卷 吉恩 Gene Takavic 黑白隐居","expectedTerms":["cinnabon","奥马哈","肉桂卷","gene"]}
+{"id":"pos-07","category":"positive","query":"绝命毒师 蒙面绑架 荒漠土坑 老白 小粉 獾 一美元 保密特权","expectedTerms":["绝命毒师","老白","小粉","一美元"]}
+{"id":"pos-08","category":"positive","query":"Saul Gone 大结局 放弃七年协议 86年 法庭认罪 我是吉米麦吉尔","expectedTerms":["saul gone","七年","86","james mcgill"]}
+{"id":"pos-09","category":"positive","query":"为什么查克一直看不起吉米 溜滑吉米 律师执照 兄弟恩怨","expectedTerms":["查克","chuck","溜滑吉米","chicanery"]}
+{"id":"pos-10","category":"positive","query":"吉米和金 感情 梅萨维德 霍华德 最终分手","expectedTerms":["金","kim","霍华德","saul gone"]}
+{"id":"pos-11","category":"positive","query":"拉洛 萨拉曼卡 派人盯梢 墨西哥保释金 律师恐惧","expectedTerms":["拉洛","lalo","保释金","bagman"]}
+{"id":"pos-12","category":"positive","query":"麦克 埃尔曼特劳特 沙漠狙击枪 救吉米 徒步","expectedTerms":["麦克","mike","狙击","沙漠"]}
+{"id":"pos-13","category":"positive","query":"不是我干的 是伊格纳西奥 拉洛派你们来的吗 绝命毒师初登场","expectedTerms":["伊格纳西奥","拉洛","绝命毒师","蒙面"]}
+{"id":"pos-14","category":"positive","query":"吸尘器老板 艾德 改头换面 隐姓埋名 录像带","expectedTerms":["吸尘器","艾德","cinnabon","录像"]}
+{"id":"pos-15","category":"positive","query":"梅萨维德银行 文件篡改 1261 改成 1216 复印店","expectedTerms":["梅萨维德","1261","1216","查克"]}
+{"id":"pos-16","category":"positive","query":"休尔 塞手机电池 电磁过敏 律师协会纪律听证会","expectedTerms":["休尔","电池","电磁","听证会"]}
+{"id":"pos-17","category":"positive","query":"Day Spa and Nail 脱衣舞广场 折叠沙发 公派辩护案","expectedTerms":["美甲店","day spa","公派","黄瓜水"]}
+{"id":"pos-18","category":"positive","query":"养老院 针管 纸巾 虚报高价 跨州资金 拼碎纸","expectedTerms":["养老院","碎纸","sandpiper","rico"]}
+{"id":"pos-19","category":"positive","query":"十万美元 跑腿 武装劫匪 黄色铃木车 推下沟 当诱饵","expectedTerms":["十万","铃木","诱饵","bagman"]}
+{"id":"pos-20","category":"positive","query":"薄荷巧克力冰淇淋 七年刑期 控方 旁听席 坦白","expectedTerms":["冰淇淋","七年","saul gone","旁听"]}
+{"id":"pos-21","category":"positive","query":"Better Call Saul It's all good man 招牌口号 被证明有罪之前无辜","expectedTerms":["better call saul","all good","宪法","无辜"]}
+{"id":"pos-22","category":"positive","query":"Chuck McGill bar hearing battery pocket electromagnetic hypersensitivity","expectedTerms":["chicanery","chuck","电池","1216"]}
+{"id":"pos-23","category":"positive","query":"Jimmy McGill Mike Ehrmantraut desert seven million bail money Lalo","expectedTerms":["bagman","沙漠","七百万","麦克"]}
+{"id":"pos-24","category":"positive","query":"Cucumber water for customer only nail salon boiler room office","expectedTerms":["cucumber water","美甲店","黄瓜水"]}
+{"id":"pos-25","category":"positive","query":"Sandpiper Crossing elder law dumpster diving shredded bills RICO class action","expectedTerms":["sandpiper","rico","养老院","碎纸"]}
+{"id":"pos-26","category":"positive","query":"Gene Takavic Omaha Nebraska Cinnabon black and white videotapes","expectedTerms":["cinnabon","omaha","gene","肉桂卷"]}
+{"id":"pos-27","category":"positive","query":"Walter White Jesse Pinkman Badger desert ski mask one dollar attorney privilege","expectedTerms":["老白","小粉","badger","一美元"]}
+{"id":"pos-28","category":"positive","query":"The name's McGill I'm James McGill seven years plea deal courtroom confession","expectedTerms":["james mcgill","saul gone","七年","认罪"]}
+{"id":"pos-29","category":"positive","query":"索尔古德曼 阿尔伯克基 律所名片 地方台低成本广告","expectedTerms":["阿尔伯克基","电视广告","better call saul","自由女神"]}
+{"id":"pos-30","category":"positive","query":"金 韦克斯勒 劝阻 吉米 别去沙漠 拿保释金","expectedTerms":["金","沙漠","保释金","bagman"]}
+{"id":"neg-01","category":"negative","query":"今天中午吃什么外卖比较好，推荐几个清淡的菜"}
+{"id":"neg-02","category":"negative","query":"帮我用 Python 写一个快速排序算法并分析时间复杂度"}
+{"id":"neg-03","category":"negative","query":"明天下雨出门需要带伞吗，顺便推荐个防水鞋"}
+{"id":"neg-04","category":"negative","query":"Git rebase 和 git merge 在团队协作中有什么区别"}
+{"id":"neg-05","category":"negative","query":"家用路由器的 Wi-Fi 6 和 Wi-Fi 7 实际网速差别大吗"}
+{"id":"neg-06","category":"negative","query":"新手在家练核心肌群，平板支撑每天做几组比较科学"}
+{"id":"neg-07","category":"negative","query":"猫咪为什么特别喜欢钻进刚拆开的快递纸箱里睡觉"}
+{"id":"neg-08","category":"negative","query":"手冲咖啡的水温和研磨度一般应该怎么搭配"}
+{"id":"neg-09","category":"negative","query":"TypeScript 里的 interface 和 type alias 怎么选"}
+{"id":"neg-10","category":"negative","query":"去海边旅游防晒霜 SPF50 和 PA++++ 分别是什么意思"}

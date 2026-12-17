@@ -45,6 +45,9 @@ jobs:
       - name: Run offline unit tests
         run: pnpm test
 
+      - name: Run offline deterministic eval regression gate
+        run: pnpm eval:offline
+
       - name: Scan tracked files for leaked secrets
         run: pnpm check:secrets
 

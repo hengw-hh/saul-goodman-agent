@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import { Type, type Static } from 'typebox';
 import { jsonResult, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { chatKind } from './remember.js';
+import { saulTelemetry } from './telemetry.js';
 
 export const WEB_LOOKUP_TOOL_NAME = 'saul_web_lookup';
 
@@ -436,6 +437,7 @@ export async function runWebLookup(
       message: string;
     }
 > {
+  const started = Date.now();
   const query = String(params.query ?? '').trim();
   if (!query) {
     return { ok: false, status: 'invalid_query', message: 'Query must be non-empty.' };
@@ -474,6 +476,14 @@ export async function runWebLookup(
   }
 
   if (succeededCount === 0) {
+    saulTelemetry.recordSpan({
+      kind: 'tool_call',
+      name: WEB_LOOKUP_TOOL_NAME,
+      status: 'error',
+      startTimeMs: started,
+      durationMs: Date.now() - started,
+      attributes: { toolName: WEB_LOOKUP_TOOL_NAME, scope, reason: 'unavailable' },
+    });
     api.logger.warn(`saul_web_lookup unavailable scope=${scope} sources=${sources.join(',')}`);
     return {
       ok: false,
@@ -482,6 +492,14 @@ export async function runWebLookup(
     };
   }
 
+  saulTelemetry.recordSpan({
+    kind: 'tool_call',
+    name: WEB_LOOKUP_TOOL_NAME,
+    status: 'ok',
+    startTimeMs: started,
+    durationMs: Date.now() - started,
+    attributes: { toolName: WEB_LOOKUP_TOOL_NAME, scope, hitCount: hits.length },
+  });
   api.logger.info(
     `saul_web_lookup ok scope=${scope} sources=${sources.join(',')} hits=${hits.length}`,
   );

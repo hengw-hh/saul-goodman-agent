@@ -22,14 +22,32 @@ function isWav16kMonoPcm(b) { return b.length >= 44 && b.toString('ascii',0,4)==
 export function convertToWav(audio) { return new Promise((resolve,reject) => { const p=spawn('ffmpeg',['-hide_banner','-loglevel','error','-nostdin','-i','pipe:0','-ac','1','-ar','16000','-c:a','pcm_s16le','-f','wav','pipe:1'],{stdio:['pipe','pipe','ignore']}); const parts=[]; let size=0; const timer=setTimeout(()=>p.kill('SIGKILL'),30_000); p.stdout.on('data',c=>{size+=c.length;if(size>MAX_WAV)p.kill('SIGKILL');else parts.push(c)});p.on('error',e=>{clearTimeout(timer);reject(e)});p.on('close',code=>{clearTimeout(timer);if(code||size<44||size>MAX_WAV)reject(Error('convert_failed'));else resolve(Buffer.concat(parts))});p.stdin.on('error',()=>{});p.stdin.end(audio); }); }
 function transcript(data) { const o=data?.output?.output ?? data?.output ?? data; const t=o?.text ?? o?.sentence?.text; return typeof t==='string'&&t.trim()?t.trim():null; }
 function hostAllowed(host) { return host==='dashscope.aliyuncs.com' || host==='maas.qianwenaiapi.com' || (host.endsWith('.maas.aliyuncs.com') && host.length > '.maas.aliyuncs.com'.length); }
+function latencySummary(samples) {
+  if (!samples.length) return { p50: 0, p95: 0, max: 0, sampleCount: 0 };
+  const sorted = [...samples].sort((a, b) => a - b);
+  const pick = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+  return { p50: pick(50), p95: pick(95), max: sorted[sorted.length - 1], sampleCount: sorted.length };
+}
 
 export function createAsrServer({ bridgeKey, upstreamKey, upstreamUrl=`https://dashscope.aliyuncs.com${DASH_SCOPE_PATH}`, model=process.env.SAUL_ASR_MODEL||DEFAULT_MODEL, fetchFn=fetch, convert=convertToWav, nowFn=()=>Date.now(), log=console.info }={}) {
   const endpoint=new URL(upstreamUrl); if(endpoint.protocol!=='https:'||!hostAllowed(endpoint.hostname)||endpoint.pathname!==DASH_SCOPE_PATH) throw Error('invalid_asr_endpoint');
   const cache=new Map(), inFlight=new Map();
+  const latencies=[];
+  const stats={ requestsTotal:0, okTotal:0, errorTotal:0, cacheHits:0, cacheMisses:0, cacheCoalesced:0, errorBuckets:{} };
+  const recordMetric=(status, outcome, cacheState, ms)=>{
+    stats.requestsTotal++;
+    if (status===200) stats.okTotal++;
+    else { stats.errorTotal++; const bucket=String(outcome||'error'); stats.errorBuckets[bucket]=(stats.errorBuckets[bucket]||0)+1; }
+    if (cacheState==='hit') stats.cacheHits++;
+    else if (cacheState==='miss') stats.cacheMisses++;
+    else if (cacheState==='coalesced') stats.cacheCoalesced++;
+    latencies.push(Math.max(0, ms));
+    if (latencies.length>256) latencies.shift();
+  };
   return createServer(async(req,res)=>{
     const started=Date.now(); let hash='none', sizeBucket='unknown', durationBucket='unknown', cacheState='none', outcome='error';
-    const send=(status,body)=>{ outcome=status===200?'ok':body?.error?.type||'error'; const b=Buffer.from(JSON.stringify(body));res.writeHead(status,{'content-type':'application/json','content-length':b.length});res.end(b);if(req.url!='/healthz')log(JSON.stringify({request:hash,sizeBucket,durationBucket,cacheState,outcome,ms:Date.now()-started})); };
-    if(req.method==='GET'&&req.url==='/healthz')return send(200,{status:'ready',model});
+    const send=(status,body)=>{ outcome=status===200?'ok':body?.error?.type||'error'; const ms=Date.now()-started; const b=Buffer.from(JSON.stringify(body));res.writeHead(status,{'content-type':'application/json','content-length':b.length});res.end(b);if(req.url!='/healthz'){ recordMetric(status, outcome, cacheState, ms); log(JSON.stringify({request:hash,sizeBucket,durationBucket,cacheState,outcome,ms})); } };
+    if(req.method==='GET'&&req.url==='/healthz'){ const cacheLookups=stats.cacheHits+stats.cacheMisses+stats.cacheCoalesced; return send(200,{status:'ready',model,cacheSize:cache.size,metrics:{...stats,cacheHitRate:cacheLookups>0?Number(((stats.cacheHits+stats.cacheCoalesced)/cacheLookups).toFixed(4)):0,latencyMs:latencySummary(latencies)}}); }
     if(req.method!=='POST'||req.url!=='/v1/audio/transcriptions')return send(404,response(404,'not_found').body);
     if(!authorized(req.headers.authorization,bridgeKey))return send(401,response(401,'unauthorized').body);
     const ct=req.headers['content-type']||'',len=Number(req.headers['content-length']);
