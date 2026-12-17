@@ -1,0 +1,8 @@
+# Deny by default. Build context must never transfer local secrets or runtime memories.
+*
+!infra/
+!infra/Dockerfile.9router
+!infra/9router/
+!infra/9router/**
+!knowledge-seed/
+!knowledge-seed/saul-voice-style.json

@@ -6,5 +6,10 @@
 !plugins/
 !plugins/saul/
 !plugins/saul/**
+plugins/saul/node_modules
+plugins/saul/dist
+plugins/saul/*.tsbuildinfo
 !infra/
 !infra/Dockerfile.openclaw
+!infra/openclaw/
+!infra/openclaw/**

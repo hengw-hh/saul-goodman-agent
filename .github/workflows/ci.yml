@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-test-secrets:
+    name: Lint, Typecheck, Test & Secret/Privacy Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Run offline unit tests
+        run: pnpm test
+
+      - name: Scan tracked files for leaked secrets
+        run: pnpm check:secrets
+
+      - name: Enforce tracked privacy & runtime memory boundaries
+        run: pnpm check:privacy
+
+  docker-build-check:
+    name: Docker Build Dry-Run (9Router & OpenClaw)
+    runs-on: ubuntu-latest
+    needs: lint-test-secrets
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Docker dry-run build is required
+        id: docker-filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=push_to_main" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          echo "Changed files:"
+          echo "${CHANGED_FILES}"
+
+          if echo "${CHANGED_FILES}" | grep -Eq '^(infra/|plugins/|knowledge-seed/|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|\.github/workflows/ci\.yml$)'; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=docker_related_paths_changed" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no_docker_related_paths_changed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.docker-filter.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Dry-run build infra/Dockerfile.9router
+        if: steps.docker-filter.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.9router
+          push: false
+          cache-from: type=gha,scope=9router
+          cache-to: type=gha,mode=max,scope=9router
+
+      - name: Dry-run build infra/Dockerfile.openclaw
+        if: steps.docker-filter.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.openclaw
+          push: false
+          cache-from: type=gha,scope=openclaw
+          cache-to: type=gha,mode=max,scope=openclaw
+
+      - name: Report skipped Docker build when PR has no container-impacting changes
+        if: steps.docker-filter.outputs.should_build != 'true'
+        shell: bash
+        run: echo "Skipping Docker dry-run builds (${{ steps.docker-filter.outputs.reason }})."
