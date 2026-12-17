@@ -23,7 +23,7 @@
     "openclaw": "2026.9.4",
     "tsx": "4.23.13",
     "typebox": "1.1.38",
-    "typescript": "5.9.2"
+    "typescript": "7.0.2"
   },
   "openclaw": {
     "extensions": [
