@@ -20,7 +20,7 @@
   "devDependencies": {
     "@types/node": "22.18.6",
     "esbuild": "0.28.2",
-    "openclaw": "2026.9.4",
+    "openclaw": "2026.12.10",
     "tsx": "4.23.13",
     "typebox": "1.1.38",
     "typescript": "5.9.2"
