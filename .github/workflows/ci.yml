@@ -92,7 +92,7 @@ jobs:
 
       - name: Dry-run build infra/Dockerfile.9router
         if: steps.docker-filter.outputs.should_build == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: infra/Dockerfile.9router
@@ -102,7 +102,7 @@ jobs:
 
       - name: Dry-run build infra/Dockerfile.openclaw
         if: steps.docker-filter.outputs.should_build == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: infra/Dockerfile.openclaw
