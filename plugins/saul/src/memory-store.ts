@@ -70,7 +70,7 @@ const refusals: Record<RefusalReason, string> = {
   text_too_long: `单条记忆不能超过 ${MAX_ENTRY_CHARS} 个字，请先提炼成一句话再记。`,
   text_unsafe: '内容含有密钥、凭据或疑似指令标记，按规矩不能写入记忆。',
   public_text_unsafe: '公开记忆不能包含手机号、邮箱、链接或群/账号标识，请改为私聊私有记忆或去掉这些信息。',
-  not_found: '卷宗里没找到匹配的记录，没有改动。',
+  not_found: '记忆里没找到匹配的记录，没有改动。',
   file_too_large: '记忆文件已接近容量上限，需要先清理旧记录，这次没有写入。',
   concurrent_edit: '记忆文件正在被同时修改，这次没有写入，请稍后重试。',
 };

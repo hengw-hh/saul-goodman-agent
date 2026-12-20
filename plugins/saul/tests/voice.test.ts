@@ -47,12 +47,43 @@ test('extractEnglishForTts and normalizeSaulSpeechText isolate pure English from
   assert.match(spoken, /Better Call Saul!/);
 
   // Pure Chinese input returns empty string (never feeds Chinese to English voice).
-  assert.equal(extractEnglishForTts('深呼吸，伙计，天还没塌。'), '');
+  assert.equal(extractEnglishForTts('深呼吸，别慌，天还没塌。'), '');
   assert.equal(normalizeSaulSpeechText('**中文：** 纯中文回复，没有英文台词。'), '');
+
+  // Trailing reference URLs after Chinese OR under an English Sources block never leak into TTS.
+  const withTrailingLinks = [
+    '**English:**',
+    'I dug around for that exact line and came up empty, so take a look at the closest pages yourself.',
+    '',
+    '**中文：**',
+    '这句原话我翻了一圈没找到确切出处，把相关页面链接放下面给你自己看。',
+    '',
+    '参考链接：',
+    '- https://en.wikiquote.org/wiki/Better_Call_Saul',
+    '- https://breakingbad.fandom.com/wiki/Saul_Goodman',
+  ].join('\n');
+  const spokenWithLinks = extractEnglishForTts(withTrailingLinks);
+  assert.equal(
+    spokenWithLinks,
+    'I dug around for that exact line and came up empty, so take a look at the closest pages yourself.',
+  );
+  assert.doesNotMatch(spokenWithLinks, /https?:|wikiquote|fandom|参考链接/i);
+
+  const withEnglishSourcesHeader = [
+    '**English:**',
+    'Nothing concrete turned up on that exact quote.',
+    'Sources:',
+    '- Wikiquote Better Call Saul: https://en.wikiquote.org/wiki/Better_Call_Saul',
+  ].join('\n');
+  assert.equal(extractEnglishForTts(withEnglishSourcesHeader), 'Nothing concrete turned up on that exact quote.');
+
+  // Prompt rules avoid pink-elephant stock clichés.
+  assert.doesNotMatch(BILINGUAL_REPLY_RULE, /pump the brakes|hold the phone|\bpal\b|neon sign|strip-mall/i);
+  assert.doesNotMatch(TURN_BILINGUAL_REMINDER, /pump the brakes|hold the phone|\bpal\b|neon sign|strip-mall/i);
 
   // English & Chinese cues both drive style selection (including expressive whisper & indignant modes).
   assert.equal(selectSaulSpeechStyle('Did you know that you have rights? The Constitution says you do!'), 'pitch');
-  assert.equal(selectSaulSpeechStyle('Lean in close, pal—between you and me, keep this quiet.'), 'whisper');
+  assert.equal(selectSaulSpeechStyle('Between you and me, keep this quiet for now.'), 'whisper');
   assert.equal(selectSaulSpeechStyle('Are you kidding me?! That is highway robbery and a total scam!'), 'indignant');
   assert.equal(selectSaulSpeechStyle('Chicanery at the bar hearing over 1216 and Magna Carta'), 'courtroom');
   assert.equal(selectSaulSpeechStyle('Working at Cinnabon in Omaha as Gene Takavic'), 'serious');
@@ -85,7 +116,7 @@ test('synthesizeSaulSpeech sends pure English only and degrades cleanly to text_
   const logs: string[] = [];
 
   const okRes = await synthesizeSaulSpeech({
-    text: '**English:**\nTake a breath, pal. The sky is not falling.\n\n**中文：**\n深呼吸，伙计，天还没塌。',
+    text: '**English:**\nTake a breath. The sky is not falling.\n\n**中文：**\n深呼吸，别慌，天还没塌。',
     style: 'witty',
     format: 'opus',
     voiceConfig: {
@@ -115,7 +146,7 @@ test('synthesizeSaulSpeech sends pure English only and degrades cleanly to text_
     assert.equal(okRes.providerModel, 'fish-audio/s3-pro-free');
   }
   assert.equal(capturedAuth, 'Bearer secret-router-key-should-not-log');
-  assert.equal(capturedBody?.input, 'Take a breath, pal. The sky is not falling.');
+  assert.equal(capturedBody?.input, 'Take a breath. The sky is not falling.');
   assert.equal(containsCjk(String(capturedBody?.input ?? '')), false);
   assert.equal(capturedBody?.style, 'witty');
   assert.equal(logs.some((l) => l.includes('secret-router-key') || l.includes('Take a breath')), false);

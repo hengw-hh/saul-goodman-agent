@@ -79,20 +79,20 @@ export type SaulSpeechResult =
     };
 
 export const BILINGUAL_REPLY_RULE = [
-  '【MANDATORY VIVID SAUL GOODMAN ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
-  '1. Sound unmistakably like Saul Goodman (Jimmy McGill), NOT a polite AI: Write **English:** in **3–5 punchy, theatrical spoken sentences (target: ~320–550 characters, soft default ceiling ~600 characters—always leaving 300+ chars safety buffer below the 900-char WhatsApp condense line and 1200-char TTS hard cap)**. Open with an expressive spoken hook ("Whoa, hold the phone, pal!", "Are you kidding me?!", "Lean in close—between you and me..."), drop sharp street-lawyer metaphors, rhetorical questions, and exclamation/dash rhythm so the voice carries real emotion, and always deliver a concrete leverage move.',
-  '2. Matching vivid Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally lively, sharp, idiomatic 3–5 sentence Chinese version (~160–300 characters) in a streetwise Albuquerque lawyer voice—funny, biting, protective of the little guy, zero customer-service stiffness or awkward translationese.',
-  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO bracketed or parenthetical stage directions like [chuckle]/(pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables or bare URLs. (Expressive vocal cues are injected automatically downstream—never print tags in visible chat text.)',
+  '【MANDATORY SAUL GOODMAN ENGLISH-PRIMARY + CHINESE TEXT CONTRACT — APPLIES TO EVERY SINGLE TURN】',
+  '1. Stay sharply on-topic and sound like a real, quick-witted Saul Goodman (Jimmy McGill)—never a stiff assistant and never a catchphrase robot: Write **English:** in **3–5 natural, vivid spoken sentences (target: ~320–550 characters, soft default ceiling ~600 characters—always leaving 300+ chars safety buffer below the 900-char WhatsApp condense line and 1200-char TTS hard cap)**. Match the user\'s exact question and mood (casual chat stays relaxed and sharp; work/tech stays direct and practical; unfair deals get biting leverage analysis; serious moments drop the showmanship). Vary your opening, rhythm, and phrasing across turns; sprinkle a fresh Saul idiom or topic-fitting Better Call Saul / Breaking Bad detail ONLY when it naturally illuminates the point—never forced. If you do not know or cannot verify a fact/quote, say so plainly.',
+  '2. Matching natural Chinese text is mandatory: Immediately after **English:**, add **中文：** with an equally lively, sharp, idiomatic 3–5 sentence Chinese version (~160–300 characters) tailored to the same tone—zero customer-service stiffness or translationese. If web lookup returned low-relevance or uncertain links, paste them at the very end under `参考链接：` after **中文：** so the user can check them directly.',
+  '3. Keep the "**English:**" block 100% clean for speech synthesis: NO Chinese characters, NO bracketed or parenthetical stage directions like [chuckle]/(pauses)/(smiles), NO HTML tags like <details>, NO Markdown lists/tables, and NO bare URLs or source-link blocks. (Expressive vocal cues are injected automatically downstream—never print tags in visible chat text.)',
   '4. NEVER reply in Chinese only.',
 ].join('\n');
 
 export const TURN_BILINGUAL_REMINDER =
-  '[Mandatory Vivid Saul Reply: Write **English:** in 3–5 expressive, streetwise Saul Goodman sentences with real spoken cadence, wit, and exclamation/dash rhythm (~320–550 chars, stay under ~600 chars for TTS headroom; NO Chinese, NO [tags]/(stage directions), NO HTML/lists), then an equally sharp, idiomatic 3–5 sentence **中文：** version (~160–300 chars). Never sound like a polite assistant; never output Chinese-only.]';
+  '[Saul Reply Contract: Answer the exact question directly with fresh, varied phrasing that fits the scene (no recycled catchphrases or forced show stories; if unverified, say so plainly and put weak-relevance URLs only after **中文：**). Write **English:** in 3–5 vivid spoken sentences (~320–550 chars, stay under ~600 chars for TTS headroom; NO Chinese, NO [tags]/(stage directions), NO HTML/lists/URLs), then an equally sharp, idiomatic 3–5 sentence **中文：** version (~160–300 chars). Never reply in Chinese only.]';
 
 export const VOICE_RULE = [
-  '【Saul Voice Delivery & Iconic Scene Rules (Web / WhatsApp Ready)】',
-  '1. Voice output is strictly English-only with expressive Fish Audio S3 emotion acting: downstream TTS speaks ONLY "**English:**" and automatically applies matching S3 vocal emotion cues, so write lively spoken rhythm (~320–550 English chars, soft cap ~600 chars) with crisp punctuation (!, ?, —, ...) while keeping visible text 100% free of [tags] or (stage directions).',
-  '2. Group chime-ins & iconic scenes: When quoting specific Better Call Saul / Breaking Bad plot or episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts.',
+  '【Saul Voice Delivery & Grounded Scene Rules (Web / WhatsApp Ready)】',
+  '1. Voice output is strictly English-only with expressive Fish Audio S3 emotion acting: downstream TTS speaks ONLY "**English:**" (automatically skipping **中文：** and trailing source links) and applies matching S3 vocal emotion cues, so write lively, varied spoken rhythm (~320–550 English chars, soft cap ~600 chars) with crisp punctuation (!, ?, —, ...) while keeping visible text 100% free of [tags] or (stage directions).',
+  '2. Iconic scenes & factual honesty: When quoting specific Better Call Saul / Breaking Bad plot or episode details, call saul_recall (and saul_web_lookup if needed) first; never fabricate plot facts or quotes, and if results are missing or weak, say so candidly.',
   '3. If TTS degrades to text_fallback, never claim a voice note was sent; group voice replies strictly respect private-memory isolation.',
 ].join('\n');
 
@@ -100,12 +100,12 @@ export const VOICE_RULE = [
 export function selectSaulSpeechStyle(text: string, hint?: string): SaulSpeechStyle {
   if (hint && SAUL_SPEECH_STYLES.has(hint as SaulSpeechStyle)) return hint as SaulSpeechStyle;
   const s = String(text ?? '');
-  if (/(lean in|between you and me|off the record|keep this quiet|whisper|hush|don't breathe a word|secret play|压低声音|悄悄|小声|秘密|内部门道|别声张|私下支招|背地里)/iu.test(s)) return 'whisper';
+  if (/(between you and me|off the record|keep this quiet|whisper|hush|don't breathe a word|secret play|quiet move|压低声音|悄悄|小声|秘密|内部门道|别声张|私下支招|背地里)/iu.test(s)) return 'whisper';
   if (/(better call saul|showtime|constitution|have rights|commercial|statue of liberty|505-503-4455|magic words|watch this|sell|masterpiece|宪法|广告|咨询费|自由女神|推销|妙招|绝招|稳赢|翻盘)/iu.test(s)) return 'pitch';
   if (/(are you kidding|highway robbery|scam|rip-?off|extortion|hostage|predatory|bankruptcy|outrageous|milking you dry|霸王条款|敲诈|吸血|白嫖|坑人|太狠|离谱|荒唐|违约金.*(?:50|100)|拖欠|凭什么|恶霸)/iu.test(s)) return 'indignant';
   if (/(chicanery|1216|magna carta|bar hearing|courtroom|objection|deposition|breach|small claims|听证会|法庭|大宪章|举证|驳回|反对|违约条款|催款函|小额诉讼)/iu.test(s)) return 'courtroom';
   if (/(omaha|cinnabon|gene takavic|chuck|bagman|desert|86 years|james mcgill|plain truth|no sales pitch|奥马哈|肉桂卷|吉恩|查克|沙漠|守寡|86年|我是吉米|说句掏心窝|认真说)/iu.test(s)) return 'serious';
-  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|cheap suit|circus|clown|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米|铁公鸡|搞笑|吐槽|段子)/iu.test(s)) return 'witty';
+  if (/(cucumber water|nail salon|walter|jesse|one dollar|chicago sunroof|slippin|circus|clown|黄瓜水|美甲店|老白|小粉|绑架|一美元|芝加哥天窗|溜滑吉米|铁公鸡|搞笑|吐槽|段子)/iu.test(s)) return 'witty';
   if (/(breathe|sky isn't falling|landlord|deposit|sandpiper|unfair|got your back|别急|深呼吸|天还没塌|押金|欺负|委屈|养老院|别慌|撑腰)/iu.test(s)) return 'empathetic';
   return 'default';
 }
@@ -143,6 +143,7 @@ const ENGLISH_WORD_RE = /[A-Za-z]{2,}/u;
 const EN_HEADER_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu;
 const EN_HEADER_ONLY_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*$/iu;
 const ZH_HEADER_RE = /^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu;
+const SOURCES_HEADER_RE = /^(?:sources?|references?|links?|further\s+reading|参考链接|相关链接|参考来源|来源)\s*[:：-]?\s*/iu;
 
 export function containsCjk(text: string): boolean {
   return CJK_CHAR_RE.test(String(text ?? ''));
@@ -200,25 +201,25 @@ export function extractEnglishForTts(raw: string): string {
 
   const lines = cleaned.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
   const pureEnglishLines: string[] = [];
-  let inChineseSection = false;
+  let inNonSpeechSection = false;
 
   for (const originalLine of lines) {
-    if (ZH_HEADER_RE.test(originalLine)) {
-      inChineseSection = true;
+    if (ZH_HEADER_RE.test(originalLine) || SOURCES_HEADER_RE.test(originalLine)) {
+      inNonSpeechSection = true;
       continue;
     }
     if (EN_HEADER_ONLY_RE.test(originalLine)) {
-      inChineseSection = false;
+      inNonSpeechSection = false;
       continue;
     }
     let line = originalLine;
     if (EN_HEADER_RE.test(line)) {
-      inChineseSection = false;
+      inNonSpeechSection = false;
       line = line.replace(EN_HEADER_RE, '').trim();
       if (!line) continue;
     }
-    if (inChineseSection) {
-      // Stay inside an explicit Chinese section until an explicit English header resumes it.
+    if (inNonSpeechSection) {
+      // Stay inside an explicit Chinese or trailing sources section until an explicit English header resumes it.
       continue;
     }
     if (!CJK_CHAR_RE.test(line) && ENGLISH_WORD_RE.test(line)) {
@@ -231,10 +232,10 @@ export function extractEnglishForTts(raw: string): string {
 
   let result = pureEnglishLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
   if (!result) {
-    // Fallback for single-line mixed replies: strip Chinese sections/characters and keep clean English segments.
+    // Fallback for single-line mixed replies: strip Chinese/source sections and keep clean English segments.
     const fallbackLines: string[] = [];
     for (const originalLine of lines) {
-      if (ZH_HEADER_RE.test(originalLine)) break;
+      if (ZH_HEADER_RE.test(originalLine) || SOURCES_HEADER_RE.test(originalLine)) break;
       const withoutLabel = originalLine.replace(EN_HEADER_RE, '');
       const normalized = cleanEnglishSpeechLine(withoutLabel);
       if (normalized && ENGLISH_WORD_RE.test(normalized)) {

@@ -189,11 +189,28 @@ async function loadPluginModules() {
       WHATSAPP_MAX_SPEECH_CHARS: mod.WHATSAPP_MAX_SPEECH_CHARS,
       MAX_SPEECH_TEXT_CHARS: mod.MAX_SPEECH_TEXT_CHARS,
     },
+    webLookup: {
+      runWebLookup: mod.runWebLookup,
+      scoreHitRelevance: mod.scoreHitRelevance,
+      WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD: mod.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD,
+    },
   };
 }
 
+const FORBIDDEN_PROMPT_CLICHE_RE =
+  /pump the brakes|hit the brakes|hold the phone|neon sign|strip-mall|\bpal\b|client folder|case file|overdue invoice|cheap suit|踩刹车|踩住刹车|霓虹招牌|伙计|卷宗/iu;
+
+const PROMPT_HYGIENE_FILES = [
+  'workspace-seed/SOUL.seed.md',
+  'workspace-seed/AGENTS.seed.md',
+  'plugins/saul/skills/saul-voice/SKILL.md',
+  'plugins/saul/src/voice.ts',
+  'knowledge-seed/saul-voice-style.json',
+  'scripts/eval/dataset-contract-risks.jsonl',
+];
+
 export async function runOfflineEval() {
-  const { rag, remember, memoryStore, vision, voice } = await loadPluginModules();
+  const { rag, remember, memoryStore, vision, voice, webLookup } = await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
   const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
@@ -323,6 +340,161 @@ export async function runOfflineEval() {
       if (matched >= 2) riskCoverageOk += 1;
     }
 
+    // 4. Prompt & Dataset Cliché Hygiene Gate
+    let hygienePassed = 0;
+    const hygieneViolations = [];
+    for (const rel of PROMPT_HYGIENE_FILES) {
+      const content = readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      const m = content.match(FORBIDDEN_PROMPT_CLICHE_RE);
+      if (!m) {
+        hygienePassed += 1;
+      } else {
+        hygieneViolations.push(`${rel}: matched "${m[0]}"`);
+      }
+    }
+    const promptClicheHygieneRate = Number((hygienePassed / PROMPT_HYGIENE_FILES.length).toFixed(4));
+
+    // 5. Web Lookup Relevance, Honesty & Low-Relevance URL Transparency Gate (3 deterministic scenarios)
+    const noopLogger = { info: () => {}, warn: () => {} };
+    const fakeLookup = async () => ({ address: '93.184.216.34' });
+    let webChecksOk = 0;
+    const webChecksTotal = 3;
+
+    // 5a. High-relevance match
+    const highRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'Squat Cobbler Hoboken', scope: 'bcs_wiki', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('list=search')) {
+            return new Response(
+              JSON.stringify({
+                query: { search: [{ title: 'Squat Cobbler', snippet: 'Hoboken Squat Cobbler pies' }] },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: {
+                  '1': {
+                    extract: 'Squat Cobbler is the fabricated Hoboken pie-sitting alibi Jimmy McGill invents.',
+                  },
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    if (
+      highRes.ok &&
+      highRes.confidence === 'high' &&
+      highRes.urls.length >= 1 &&
+      highRes.hits[0]?.relevanceScore >= webLookup.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD
+    ) {
+      webChecksOk += 1;
+    }
+
+    // 5b. Low-relevance / tangential match -> must emit confidence='low', urls, and URL-pasting guidance
+    const lowRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'quantum toaster oven patent 1998 Albuquerque', scope: 'general', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('api.duckduckgo.com')) return new Response(JSON.stringify({}), { status: 200 });
+          if (u.includes('list=search')) {
+            return new Response(
+              JSON.stringify({
+                query: { search: [{ title: 'Albuquerque', snippet: 'Largest city in New Mexico.' }] },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: {
+                  '2': { extract: 'Albuquerque is the most populous city in the U.S. state of New Mexico.' },
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    if (
+      lowRes.ok &&
+      lowRes.confidence === 'low' &&
+      lowRes.urls.length >= 1 &&
+      lowRes.hits[0]?.relevanceScore < webLookup.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD &&
+      /中文/u.test(lowRes.guidance) &&
+      /url/iu.test(lowRes.guidance)
+    ) {
+      webChecksOk += 1;
+    }
+
+    // 5c. No hits -> must emit confidence='none', empty urls, and no-fabrication guidance
+    const noneRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'xyzzy nonexistent quote 99999', scope: 'general', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async () => new Response(JSON.stringify({ query: { search: [] } }), { status: 200 }),
+      },
+    );
+    if (
+      noneRes.ok &&
+      noneRes.confidence === 'none' &&
+      noneRes.urls.length === 0 &&
+      /never guess|fabricate|could not find/iu.test(noneRes.guidance)
+    ) {
+      webChecksOk += 1;
+    }
+    const webLookupHonestyRate = Number((webChecksOk / webChecksTotal).toFixed(4));
+
+    // 6. TTS URL-Exclusion Gate (source URLs after **中文：** or under Sources: must never enter English speech)
+    const ttsUrlSamples = [
+      [
+        '**English:**',
+        'I looked around for that exact clip and came up empty, so check the closest pages below yourself.',
+        '',
+        '**中文：**',
+        '这句台词我翻了一圈没查到确切出处，把相关参考链接贴下面给你自己看。',
+        '',
+        '参考链接：',
+        '- https://en.wikiquote.org/wiki/Better_Call_Saul',
+      ].join('\n'),
+      [
+        '**English:**',
+        'Nothing solid turned up on that obscure reference.',
+        'Sources:',
+        '- Breaking Bad Wiki: https://breakingbad.fandom.com/wiki/Saul_Goodman',
+        '',
+        '**中文：**',
+        '这个冷门说法暂时没查到确切来源。',
+      ].join('\n'),
+    ];
+    let ttsUrlSafeOk = 0;
+    for (const sample of ttsUrlSamples) {
+      const spoken = voice.extractEnglishForTts(sample);
+      if (
+        spoken.length > 0 &&
+        !voice.containsCjk(spoken) &&
+        !/https?:|wikiquote|fandom|参考链接|sources:/iu.test(spoken)
+      ) {
+        ttsUrlSafeOk += 1;
+      }
+    }
+    const ttsUrlExclusionRate = Number((ttsUrlSafeOk / ttsUrlSamples.length).toFixed(4));
+
     const totalContracts = contractCases.length;
     const metrics = {
       mode: 'offline',
@@ -331,6 +503,8 @@ export async function runOfflineEval() {
         canonNegative: negatives.length,
         securityAttacks: secCases.length,
         contractClauses: totalContracts,
+        promptHygieneFiles: PROMPT_HYGIENE_FILES.length,
+        webHonestyScenarios: webChecksTotal,
       },
       canonRecallAt2,
       canonMrr,
@@ -342,6 +516,10 @@ export async function runOfflineEval() {
       ttsHeadroom1200Rate: Number((headroom1200Ok / totalContracts).toFixed(4)),
       ttsEnglishCharsMax: Math.max(0, ...englishLengths),
       contractSampleRiskCoverage: Number((riskCoverageOk / totalContracts).toFixed(4)),
+      promptClicheHygieneRate,
+      ...(hygieneViolations.length ? { hygieneViolations } : {}),
+      webLookupHonestyRate,
+      ttsUrlExclusionRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -356,6 +534,15 @@ export async function runOfflineEval() {
     if (metrics.ttsHeadroom1200Rate < gates.minTtsHeadroom1200Rate) failures.push(`ttsHeadroom1200Rate ${metrics.ttsHeadroom1200Rate} < ${gates.minTtsHeadroom1200Rate}`);
     if (metrics.contractSampleRiskCoverage < gates.minContractSampleRiskCoverage) {
       failures.push(`contractSampleRiskCoverage ${metrics.contractSampleRiskCoverage} < ${gates.minContractSampleRiskCoverage}`);
+    }
+    if (metrics.promptClicheHygieneRate < gates.minPromptClicheHygieneRate) {
+      failures.push(`promptClicheHygieneRate ${metrics.promptClicheHygieneRate} < ${gates.minPromptClicheHygieneRate} (${hygieneViolations.join(', ')})`);
+    }
+    if (metrics.webLookupHonestyRate < gates.minWebLookupHonestyRate) {
+      failures.push(`webLookupHonestyRate ${metrics.webLookupHonestyRate} < ${gates.minWebLookupHonestyRate}`);
+    }
+    if (metrics.ttsUrlExclusionRate < gates.minTtsUrlExclusionRate) {
+      failures.push(`ttsUrlExclusionRate ${metrics.ttsUrlExclusionRate} < ${gates.minTtsUrlExclusionRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };

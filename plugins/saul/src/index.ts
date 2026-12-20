@@ -102,3 +102,8 @@ export {
   MAX_SPEECH_TEXT_CHARS,
   WHATSAPP_MAX_SPEECH_CHARS,
 } from './voice.js';
+export {
+  runWebLookup,
+  scoreHitRelevance,
+  WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD,
+} from './web-lookup.js';

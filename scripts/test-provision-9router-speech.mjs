@@ -87,8 +87,8 @@ test('provisionSpeech registers Google AI Studio chat, ASR/TTS bridges, Fish Aud
   assert.equal(first.providers.length, 5);
   assert.equal(first.providers.every((p) => p.action === 'created'), true);
   assert.equal(first.combos[0].action, 'updated');
-  assert.deepEqual(combos[0].models, ['gemini/gemini-3.5-flash-lite', 'gemini/gemini-3.5-flash']);
-  assert.equal(aliases['saul-chat'], 'gemini/gemini-3.5-flash-lite');
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash']);
+  assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
   assert.equal(aliases['saul-asr'], 'selfhosted-stt/qwen-audio-3.0-asr-flash');
   assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts/saul-v1');
   assert.equal(aliases['saul-vision'], 'openai-compatible-chat-node-1/qwen3-vl-plus');
@@ -114,4 +114,58 @@ test('provisionSpeech registers Google AI Studio chat, ASR/TTS bridges, Fish Aud
     assert.equal(line.includes('asr-bridge-secret'), false);
     assert.equal(line.includes('dashscope-secret-key-xyz'), false);
   }
+});
+
+test('provisionSpeech honors an explicit SAUL_CHAT_FALLBACK_MODEL env override cleanly', async () => {
+  const combos = [{ id: 'combo-chat-1', name: 'saul-chat', models: ['gemini/gemini-3.8-flash'] }];
+  const providers = [];
+  const aliases = {};
+  const mockFetch = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/auth/login') {
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'set-cookie': 'nine_session=abc; Path=/; HttpOnly' },
+      });
+    }
+    if (path === '/api/settings' && init.method === 'PATCH') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (path === '/api/combos' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ combos }), { status: 200 });
+    }
+    if (path === '/api/combos/combo-chat-1' && init.method === 'PUT') {
+      combos[0] = { ...combos[0], ...JSON.parse(init.body) };
+      return new Response(JSON.stringify(combos[0]), { status: 200 });
+    }
+    if (path === '/api/providers' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ connections: providers }), { status: 200 });
+    }
+    if (path === '/api/providers' && init.method === 'POST') {
+      const rec = { id: `id-${providers.length + 1}`, ...JSON.parse(init.body) };
+      providers.push(rec);
+      return new Response(JSON.stringify(rec), { status: 201 });
+    }
+    if (path === '/api/models/alias' && init.method === 'PUT') {
+      const body = JSON.parse(init.body);
+      aliases[body.alias] = body.model;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const fakeGoogleKey = ['AQ', 'test-google-studio-key-override-0123'].join('.');
+  const res = await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides: {
+      NINE_ROUTER_INITIAL_PASSWORD: 'admin-password-secret',
+      SAUL_GOOGLE_API_KEY: fakeGoogleKey,
+      SAUL_CHAT_FALLBACK_MODEL: 'gemini-2.5-flash',
+    },
+    fetchImpl: mockFetch,
+    log: () => {},
+  });
+  assert.equal(res.combos[0].action, 'updated');
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash', 'gemini/gemini-2.5-flash']);
+  assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
 });

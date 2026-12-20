@@ -170,8 +170,8 @@ export async function provisionSpeech({
   // 0. Primary Chat provider (`saul-chat` -> Google AI Studio native `gemini` using x-goog-api-key header, never ?key=).
   const googleKey = usable(env.SAUL_GOOGLE_API_KEY);
   const chatProvider = usable(env.SAUL_CHAT_PROVIDER) || 'gemini';
-  const chatModel = usable(env.SAUL_CHAT_MODEL) || 'gemini-3.5-flash-lite';
-  const chatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL) || 'gemini-3.5-flash';
+  const chatModel = usable(env.SAUL_CHAT_MODEL) || 'gemini-3.8-flash';
+  const chatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL) || '';
   if (googleKey && chatProvider === 'gemini') {
     summary.providers.push(
       await ensureProvider(
