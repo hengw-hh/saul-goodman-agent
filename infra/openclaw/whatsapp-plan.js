@@ -5,7 +5,18 @@ function createWhatsAppReplyPlan(params) {
   if (!boundary || boundary.version !== 1) throw new Error('saul_delivery_boundary_unavailable');
   const sessionKey = params.route.sessionKey;
   const messageId = params.inbound?.event?.id ?? params.inbound?.messageId;
-  const inboundVoice = params.inbound?.media?.some((media) => media.kind === 'audio' || String(media.contentType ?? '').startsWith('audio/')) === true;
+  const inboundVoice =
+    params.inbound?.media?.some(
+      (media) =>
+        media.kind === 'audio' ||
+        media.kind === 'voice' ||
+        /^(?:audio\/|application\/ogg)/iu.test(String(media.contentType ?? media.mimeType ?? '')) ||
+        /\.(?:ogg|opus|m4a|mp3|wav)$/iu.test(String(media.fileName ?? '')),
+    ) === true ||
+    params.inbound?.isVoice === true ||
+    params.inbound?.ptt === true ||
+    /^audio\//iu.test(String(params.context?.MediaType ?? '')) ||
+    (typeof params.context?.Transcript === 'string' && params.context.Transcript.trim().length > 0);
   const inboundText = params.inbound?.event?.text ?? params.inbound?.body ?? params.context?.Body ?? '';
   const sessionKeyValue = String(sessionKey ?? '');
   let typingStop;
@@ -46,7 +57,7 @@ function createWhatsAppReplyPlan(params) {
   const finalize = (dispatchResult) => {
     const delivered = Boolean(plan.finalize(dispatchResult));
     if (delivered) return true;
-    void sendText('**English:**\nSorry pal, that reply did not make it through. Please try me again.\n\n**中文：**\n不好意思伙计，刚才的回复没有成功送达，请再发一次。').catch(() => undefined);
+    void sendText('**中文：**\n不好意思，刚才的回复没有成功送达，麻烦再发一次。\n\n**English:**\nSorry, that reply did not make it through. Please send it one more time.').catch(() => undefined);
     return true;
   };
   return { ...plan, dispatcherOptions, replyOptions, finalize };

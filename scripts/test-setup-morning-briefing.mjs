@@ -32,8 +32,9 @@ test('buildBriefingPrompt enforces saul_daily_briefing call, bilingual text-only
   assert.match(prompt, /saul_daily_briefing/);
   assert.match(prompt, /"上海"/);
   assert.match(prompt, /TEXT ONLY/);
-  assert.match(prompt, /\*\*English:\*\*/);
   assert.match(prompt, /\*\*中文：\*\*/);
+  assert.match(prompt, /\*\*English:\*\*/);
+  assert.ok(prompt.indexOf('**中文：**') < prompt.indexOf('**English:**'));
   assert.match(prompt, /Do NOT call saul_remember/);
 });
 

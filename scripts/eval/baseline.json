@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Offline deterministic evaluation regression gates for Saul Goodman Agent (CI enforced).",
   "gates": {
     "minCanonRecallAt2": 0.85,
@@ -12,6 +12,7 @@
     "minContractSampleRiskCoverage": 0.9,
     "minPromptClicheHygieneRate": 1.0,
     "minWebLookupHonestyRate": 1.0,
-    "minTtsUrlExclusionRate": 1.0
+    "minTtsUrlExclusionRate": 1.0,
+    "minAdaptiveVoicePolicyRate": 1.0
   }
 }

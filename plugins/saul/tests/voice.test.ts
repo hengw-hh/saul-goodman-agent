@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   BILINGUAL_REPLY_RULE,
@@ -50,26 +51,56 @@ test('extractEnglishForTts and normalizeSaulSpeechText isolate pure English from
   assert.equal(extractEnglishForTts('深呼吸，别慌，天还没塌。'), '');
   assert.equal(normalizeSaulSpeechText('**中文：** 纯中文回复，没有英文台词。'), '');
 
-  // Trailing reference URLs after Chinese OR under an English Sources block never leak into TTS.
-  const withTrailingLinks = [
-    '**English:**',
-    'I dug around for that exact line and came up empty, so take a look at the closest pages yourself.',
-    '',
+  // Chinese-first bilingual replies (**中文：** on top, **English:** below) with trailing 参考链接： extract pure English cleanly.
+  const zhFirstWithTrailingLinks = [
     '**中文：**',
-    '这句原话我翻了一圈没找到确切出处，把相关页面链接放下面给你自己看。',
+    '这句原话我翻了一圈没找到确切出处，把相关页面链接放最下面给你自己看。',
+    '> "Quoted English inside Chinese block must still stay out."',
+    '',
+    '**English:**',
+    'I dug around for that exact line and came up empty, so take a look at the closest pages below yourself.',
     '',
     '参考链接：',
     '- https://en.wikiquote.org/wiki/Better_Call_Saul',
     '- https://breakingbad.fandom.com/wiki/Saul_Goodman',
   ].join('\n');
-  const spokenWithLinks = extractEnglishForTts(withTrailingLinks);
+  const spokenZhFirst = extractEnglishForTts(zhFirstWithTrailingLinks);
   assert.equal(
-    spokenWithLinks,
-    'I dug around for that exact line and came up empty, so take a look at the closest pages yourself.',
+    spokenZhFirst,
+    'I dug around for that exact line and came up empty, so take a look at the closest pages below yourself.',
   );
-  assert.doesNotMatch(spokenWithLinks, /https?:|wikiquote|fandom|参考链接/i);
+  assert.equal(containsCjk(spokenZhFirst), false);
+  assert.doesNotMatch(spokenZhFirst, /https?:|wikiquote|fandom|参考链接|Quoted English/i);
+
+  // Links placed between **中文：** and **English:** are also excluded from English TTS.
+  const linksBetweenSections = [
+    '**中文：**',
+    '相关性偏弱，先看原链接。',
+    '参考链接：',
+    '- https://en.wikipedia.org/wiki/Albuquerque',
+    '',
+    '**English:**',
+    'The hits are tangential—check the link directly instead of letting me guess.',
+  ].join('\n');
+  assert.equal(
+    extractEnglishForTts(linksBetweenSections),
+    'The hits are tangential—check the link directly instead of letting me guess.',
+  );
+
+  // Short 1-2 sentence Chinese-first fast reply extracts cleanly, including fallback when English line has stray CJK.
+  assert.equal(
+    extractEnglishForTts('**中文：** 忙了一天别自己做饭了，去嗦碗辣牛肉面。\n\n**English:** Skip the stove tonight and grab spicy beef noodles.'),
+    'Skip the stove tonight and grab spicy beef noodles.',
+  );
+  assert.equal(
+    extractEnglishForTts('**中文：** 晚安。\n\n**English:** Get some sleep（早点睡）and call me tomorrow.'),
+    'Get some sleep and call me tomorrow.',
+  );
 
   const withEnglishSourcesHeader = [
+    '**中文：**',
+    '这个冷门说法没查到确切来源。',
+    '',
     '**English:**',
     'Nothing concrete turned up on that exact quote.',
     'Sources:',
@@ -77,7 +108,10 @@ test('extractEnglishForTts and normalizeSaulSpeechText isolate pure English from
   ].join('\n');
   assert.equal(extractEnglishForTts(withEnglishSourcesHeader), 'Nothing concrete turned up on that exact quote.');
 
-  // Prompt rules avoid pink-elephant stock clichés.
+  // Prompt rules enforce Chinese-first order, dynamic concise/rich length, and zero stock clichés.
+  assert.match(BILINGUAL_REPLY_RULE, /\*\*中文：\*\* FIRST[\s\S]*\*\*English:\*\* SECOND/i);
+  assert.match(BILINGUAL_REPLY_RULE, /1–2 sentences/i);
+  assert.match(TURN_BILINGUAL_REMINDER, /\*\*中文：\*\* FIRST[\s\S]*\*\*English:\*\* SECOND/i);
   assert.doesNotMatch(BILINGUAL_REPLY_RULE, /pump the brakes|hold the phone|\bpal\b|neon sign|strip-mall/i);
   assert.doesNotMatch(TURN_BILINGUAL_REMINDER, /pump the brakes|hold the phone|\bpal\b|neon sign|strip-mall/i);
 
@@ -258,4 +292,16 @@ test('registerSaulVoice unconditionally injects English-primary bilingual contra
   assert.equal(group?.prependContext, TURN_BILINGUAL_REMINDER);
 
   assert.equal(hook!({}, { sessionKey: 'agent:main:cron:daily' }), undefined);
+
+  // Verify openclaw.plugin.json schema enum matches supported whatsappVoicePolicy values (prevents container startup drift).
+  const manifest = JSON.parse(readFileSync(new URL('../openclaw.plugin.json', import.meta.url), 'utf8')) as {
+    configSchema?: { properties?: { whatsappVoicePolicy?: { enum?: string[] } } };
+  };
+  assert.deepEqual(manifest.configSchema?.properties?.whatsappVoicePolicy?.enum, [
+    'adaptive',
+    'always',
+    'on_demand',
+    'voice_only',
+    'off',
+  ]);
 });

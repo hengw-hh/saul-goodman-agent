@@ -3,7 +3,9 @@ import test from 'node:test';
 import { computeWaveformBins, opusWaveform, WHATSAPP_WAVEFORM_BINS } from '../src/delivery-waveform.js';
 import {
   createSaulWhatsAppDeliveryBoundary,
+  decideWhatsAppVoice,
   DELIVERY_BOUNDARY_GLOBAL,
+  hasInboundVoiceSignal,
   registerSaulWhatsAppDelivery,
   resolveWhatsAppVoicePolicy,
   shouldAttachWhatsAppVoice,
@@ -37,26 +39,124 @@ test('computeWaveformBins normalizes 16-bit PCM into 64 WhatsApp amplitude bins'
   assert.equal(await opusWaveform(Buffer.from('too-short')), undefined);
 });
 
-test('shouldAttachWhatsAppVoice defaults to always and supports on_demand/voice_only/off overrides', () => {
-  // Default policy is 'always': text DMs, voice DMs, and @-mentioned group replies all attach voice.
-  assert.equal(resolveWhatsAppVoicePolicy(undefined), 'always');
-  assert.equal(resolveWhatsAppVoicePolicy('invalid-policy'), 'always');
+test('decideWhatsAppVoice defaults to adaptive and enforces strict deterministic priority rules', () => {
+  const longExpressiveReply =
+    '**中文：**\n先别急，房东扣押金得看合同里写的正常损耗标准。\n\n**English:**\nTake a breath, because your landlord cannot turn a routine security deposit into his personal slush fund. Walk through the lease clause by clause, compare move-in and move-out photos side by side, and put every deduction dispute in writing with a firm deadline before you even think about escalating.';
+  const longNeutralReply =
+    '**中文：**\n这里是一段比较长但语气平淡的常规说明，不包含情绪戏剧点，也不包含链接或代码。\n\n**English:**\nHere is a fairly routine note about scheduling a quick check-in next Tuesday afternoon around three o clock. Bring the regular folder, confirm the room reservation with the front desk ahead of time, and send a brief summary afterward so everyone keeps the same calendar entry on their side.';
+  const longWithLinks = `${longExpressiveReply}\n\n参考链接：\n- https://example.com/lease-guide`;
+  const longWithList = `${longExpressiveReply}\n\n- item one\n- item two\n- item three`;
+  const longWithCode = `${longExpressiveReply}\n\n\`\`\`js\nconsole.log(1);\n\`\`\``;
+  const shortReply = '**中文：**\n先看租约。\n\n**English:**\nCheck your lease first.';
+
+  // Default policy is 'adaptive'
+  assert.equal(resolveWhatsAppVoicePolicy(undefined), 'adaptive');
+  assert.equal(resolveWhatsAppVoicePolicy('invalid-policy'), 'adaptive');
+  assert.equal(resolveWhatsAppVoicePolicy('adaptive'), 'adaptive');
+  assert.equal(resolveWhatsAppVoicePolicy('always'), 'always');
   assert.equal(resolveWhatsAppVoicePolicy('on_demand'), 'on_demand');
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '' }), true);
+  assert.equal(resolveWhatsAppVoicePolicy('voice_only'), 'voice_only');
+  assert.equal(resolveWhatsAppVoicePolicy('off'), 'off');
 
-  // Explicit on_demand override preserves smart on-demand behavior
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', policy: 'on_demand' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来', policy: 'on_demand' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '复刻一下电视广告名场面', policy: 'on_demand' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: 'Read it aloud in Saul voice', policy: 'on_demand' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？', policy: 'on_demand' }), false);
+  // Inbound voice signal helper (boolean + OpenClaw audio markers)
+  assert.equal(hasInboundVoiceSignal(true, ''), true);
+  assert.equal(hasInboundVoiceSignal(false, '[Audio] hello'), true);
+  assert.equal(hasInboundVoiceSignal(false, 'context\n[Audio 1/2] hello'), true);
+  assert.equal(hasInboundVoiceSignal(false, '[media attached: /tmp/note.ogg (audio/ogg)]'), true);
+  assert.equal(hasInboundVoiceSignal(false, '[media attached: /tmp/clip.opus]'), true);
+  assert.equal(hasInboundVoiceSignal(false, '[media attached: /tmp/photo.jpg (image/jpeg)]'), false);
 
-  // Explicit voice_only and off overrides
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来', policy: 'voice_only' }), false);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', policy: 'voice_only' }), true);
-  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: true, userPrompt: '语音', policy: 'off' }), false);
+  // off / always / inbound_voice / voice_only
+  assert.deepEqual(decideWhatsAppVoice({ inboundVoice: true, userPrompt: '语音', policy: 'off' }), {
+    attach: false,
+    reason: 'policy_off',
+    mandatory: false,
+  });
+  assert.deepEqual(decideWhatsAppVoice({ inboundVoice: false, userPrompt: 'hi', policy: 'always' }), {
+    attach: true,
+    reason: 'policy_always',
+    mandatory: true,
+  });
+  assert.deepEqual(decideWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', replyText: shortReply }), {
+    attach: true,
+    reason: 'inbound_voice',
+    mandatory: true,
+  });
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '[Audio 1/1] 帮我看下合同', replyText: shortReply }),
+    { attach: true, reason: 'inbound_voice', mandatory: true },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我用语音念出来', policy: 'voice_only' }),
+    { attach: false, reason: 'policy_voice_only', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: true, userPrompt: 'hi', policy: 'voice_only' }),
+    { attach: true, reason: 'inbound_voice', mandatory: true },
+  );
+
+  // Explicit text-only guard beats explicit voice words
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '不要发语音，文字回复就行', replyText: longExpressiveReply }),
+    { attach: false, reason: 'explicit_text_only', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: 'Please send text only, no audio', replyText: longExpressiveReply }),
+    { attach: false, reason: 'explicit_text_only', mandatory: false },
+  );
+
+  // Explicit voice request is MANDATORY even on short 1-sentence replies
+  for (const prompt of ['发条语音', '来段语音', '发语音', '语音说', '帮我用语音念出来', 'Read it aloud in Saul voice']) {
+    assert.deepEqual(
+      decideWhatsAppVoice({ inboundVoice: false, userPrompt: prompt, replyText: shortReply }),
+      { attach: true, reason: 'explicit_request', mandatory: true },
+      `expected explicit_request for: ${prompt}`,
+    );
+  }
+
+  // on_demand override
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '复刻一下电视广告名场面', policy: 'on_demand' }),
+    { attach: true, reason: 'on_demand_iconic_scene', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '房东突然涨租违约怎么办？', policy: 'on_demand' }),
+    { attach: false, reason: 'on_demand_text_skip', mandatory: false },
+  );
+
+  // adaptive scene-aware decisions
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '演一段 chicanery 名场面', replyText: shortReply }),
+    { attach: true, reason: 'adaptive_iconic_scene', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我分析押金', replyText: longWithLinks }),
+    { attach: false, reason: 'adaptive_skip_links', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我分析押金', replyText: longWithList }),
+    { attach: false, reason: 'adaptive_skip_structured', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我分析押金', replyText: longWithCode }),
+    { attach: false, reason: 'adaptive_skip_structured', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '房东涨租怎么办？', replyText: shortReply }),
+    { attach: false, reason: 'adaptive_skip_short_reply', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '下周开会怎么安排？', replyText: longNeutralReply }),
+    { attach: false, reason: 'adaptive_skip_neutral_tone', mandatory: false },
+  );
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: '房东扣押金怎么办？', replyText: longExpressiveReply }),
+    { attach: true, reason: 'adaptive_expressive_scene', mandatory: false },
+  );
+
+  // shouldAttachWhatsAppVoice mirrors decideWhatsAppVoice().attach
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东扣押金怎么办？', replyText: shortReply }), false);
+  assert.equal(shouldAttachWhatsAppVoice({ inboundVoice: false, userPrompt: '房东扣押金怎么办？', replyText: longExpressiveReply }), true);
 });
 
 test('WhatsApp delivery sends English PTT voice note with waveform first, then paired bilingual text synchronously', async () => {
@@ -135,19 +235,21 @@ test('WhatsApp delivery sends English PTT voice note with waveform first, then p
   assert.equal(sentTexts.length, 1);
   assert.equal(sentVoices.length, 1);
 
-  // Never logs raw reply text or phone numbers
+  // Never logs raw reply text or phone numbers, and logs voiceReason + voiceMandatory
   assert.equal(logs.some((l) => l.includes('Did you know') || l.includes('5055034455')), false);
+  assert.ok(logs.some((l) => l.includes('voiceReason=inbound_voice') && l.includes('voiceMandatory=true')));
 });
 
-test('WhatsApp delivery defaults to always attaching English PTT voice on text DM & group replies, and supports on_demand + text_fallback', async () => {
+test('WhatsApp delivery defaults to adaptive (skips short neutral text, sends expressive/mandatory) and supports always/on_demand + text_fallback', async () => {
   let ttsCalls = 0;
   const order: string[] = [];
   const sentTexts: string[] = [];
+  const logs: string[] = [];
   const fakeWaveform = Uint8Array.from({ length: 64 }, (_, i) => i);
 
-  // 1. Default ('always') boundary sends English PTT voice note first even on ordinary text DM & @-mentioned group reply
+  // 1. Default ('adaptive') boundary skips short text reply, sends voice on expressive substantive reply
   const defaultBoundary = createSaulWhatsAppDeliveryBoundary(
-    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) } },
     { voiceEnabled: true },
     {
       synthesizeFn: async () => {
@@ -165,30 +267,44 @@ test('WhatsApp delivery defaults to always attaching English PTT voice on text D
       waveformFn: async () => fakeWaveform,
     },
   );
-  const groupTextPort: WhatsAppDeliveryPort = {
+  const shortGroupPort: WhatsAppDeliveryPort = {
     sessionKey: 'agent:main:whatsapp:group:120363000000000000@g.us',
     accountId: 'default',
     conversationId: '120363000000000000@g.us',
-    messageId: 'msg-group-text-always',
+    messageId: 'msg-group-short-adaptive',
     inboundVoice: false,
     inboundText: '@Saul 房东突然涨租怎么办？',
     sendText: async (t) => {
       order.push('text');
       sentTexts.push(t);
-      return { messageId: 'ok-group-text' };
+      return { messageId: 'ok-group-text-short' };
     },
     sendVoice: async () => {
       order.push('voice');
-      return { messageId: 'ok-group-voice' };
+      return { messageId: 'ok-group-voice-short' };
     },
     start: () => {},
     stop: () => {},
   };
-  const pDefault = defaultBoundary.createWhatsAppPlan(groupTextPort);
-  await pDefault.delivery.deliver({ text: '**English:**\nCheck your lease first.\n\n**中文：**\n先看租约。' }, { kind: 'final' });
-  assert.equal(ttsCalls, 1);
-  assert.deepEqual(order, ['voice', 'text']);
+  const pShort = defaultBoundary.createWhatsAppPlan(shortGroupPort);
+  await pShort.delivery.deliver({ text: '**中文：**\n先看租约。\n\n**English:**\nCheck your lease first.' }, { kind: 'final' });
+  assert.equal(ttsCalls, 0);
+  assert.deepEqual(order, ['text']);
   assert.equal(sentTexts.length, 1);
+  assert.ok(logs.some((l) => l.includes('voiceReason=adaptive_skip_short_reply') && l.includes('voiceMandatory=false')));
+
+  const expressiveGroupPort: WhatsAppDeliveryPort = {
+    ...shortGroupPort,
+    messageId: 'msg-group-expressive-adaptive',
+  };
+  const expressiveReply =
+    '**中文：**\n别急，房东想凭空扣押金，得拿出合同依据和交接照片。\n\n**English:**\nTake a breath, because your landlord cannot turn a routine security deposit into his personal slush fund. Walk through the lease clause by clause, compare move-in and move-out photos side by side, and put every deduction dispute in writing with a firm deadline before you even think about escalating.';
+  const pExpressive = defaultBoundary.createWhatsAppPlan(expressiveGroupPort);
+  await pExpressive.delivery.deliver({ text: expressiveReply }, { kind: 'final' });
+  assert.equal(ttsCalls, 1);
+  assert.deepEqual(order, ['text', 'voice', 'text']);
+  assert.equal(sentTexts.length, 2);
+  assert.ok(logs.some((l) => l.includes('voiceReason=adaptive_expressive_scene') && l.includes('voiceMandatory=false')));
 
   // 2. Explicit env SAUL_WHATSAPP_VOICE_POLICY=on_demand skips TTS on ordinary text turns and degrades to text_fallback on TTS failure
   let onDemandTtsCalls = 0;
@@ -222,9 +338,9 @@ test('WhatsApp delivery defaults to always attaching English PTT voice on text D
     stop: () => {},
   };
   const p1 = onDemandBoundary.createWhatsAppPlan(textPort);
-  await p1.delivery.deliver({ text: '**English:**\nCheck your lease.\n\n**中文：**\n先看租约。' }, { kind: 'final' });
+  await p1.delivery.deliver({ text: '**中文：**\n先看租约。\n\n**English:**\nCheck your lease.' }, { kind: 'final' });
   assert.equal(onDemandTtsCalls, 0);
-  assert.equal(sentTexts.length, 2);
+  assert.equal(sentTexts.length, 3);
 
   // 3. Inbound voice turn when TTS fails -> gracefully falls back to bilingual text
   const voiceFailPort: WhatsAppDeliveryPort = {
@@ -233,10 +349,10 @@ test('WhatsApp delivery defaults to always attaching English PTT voice on text D
     inboundVoice: true,
   };
   const p2 = onDemandBoundary.createWhatsAppPlan(voiceFailPort);
-  const res2 = await p2.delivery.deliver({ text: '**English:**\nStill got your back.\n\n**中文：**\n照样罩着你。' }, { kind: 'final' });
+  const res2 = await p2.delivery.deliver({ text: '**中文：**\n照样罩着你。\n\n**English:**\nStill got your back.' }, { kind: 'final' });
   assert.equal(onDemandTtsCalls, 1);
   assert.equal(res2.visibleReplySent, true);
-  assert.equal(sentTexts.length, 3);
+  assert.equal(sentTexts.length, 4);
 });
 
 test('registerSaulWhatsAppDelivery binds global boundary and captures prompt hints via before_prompt_build', async () => {
@@ -343,7 +459,7 @@ test('WhatsApp delivery keeps voice and text synchronized (never sends text befo
 
   const boundary = createSaulWhatsAppDeliveryBoundary(
     { logger: { info: () => {}, warn: () => {}, error: () => {} } },
-    { voiceEnabled: true },
+    { voiceEnabled: true, whatsappVoicePolicy: 'always' },
     {
       synthesizeFn: async () => {
         events.push('tts_start');

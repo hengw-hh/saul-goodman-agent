@@ -41,7 +41,7 @@ const saulPluginConfigSchema = {
       ttsBaseUrl: { type: 'string', minLength: 1 },
       ttsModel: { type: 'string', minLength: 1 },
       ttsVoice: { type: 'string', minLength: 1 },
-      whatsappVoicePolicy: { type: 'string', enum: ['always', 'on_demand', 'voice_only', 'off'] },
+      whatsappVoicePolicy: { type: 'string', enum: ['adaptive', 'always', 'on_demand', 'voice_only', 'off'] },
       telemetryDbPath: { type: 'string', minLength: 1 },
       otlpEndpoint: { type: 'string', minLength: 1 },
     },
@@ -107,3 +107,8 @@ export {
   scoreHitRelevance,
   WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD,
 } from './web-lookup.js';
+export {
+  decideWhatsAppVoice,
+  resolveWhatsAppVoicePolicy,
+  shouldAttachWhatsAppVoice,
+} from './whatsapp-delivery.js';

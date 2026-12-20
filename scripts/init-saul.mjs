@@ -35,7 +35,7 @@ export function makeOpenClawConfig(
     whatsappEnabled = false,
     whatsappAllowFrom = [],
     whatsappGroupPolicy = 'open',
-    whatsappVoicePolicy = 'always',
+    whatsappVoicePolicy = 'adaptive',
   } = {},
 ) {
   const allowFrom = Array.isArray(whatsappAllowFrom)
@@ -45,9 +45,9 @@ export function makeOpenClawConfig(
   const groupPolicy = ['open', 'allowlist', 'disabled'].includes(whatsappGroupPolicy)
     ? whatsappGroupPolicy
     : 'open';
-  const voicePolicy = ['always', 'on_demand', 'voice_only', 'off'].includes(whatsappVoicePolicy)
+  const voicePolicy = ['adaptive', 'always', 'on_demand', 'voice_only', 'off'].includes(whatsappVoicePolicy)
     ? whatsappVoicePolicy
-    : 'always';
+    : 'adaptive';
   return {
     gateway: {
       mode: 'local',
@@ -278,7 +278,7 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_TTS_FISH_VOICE_ID: '',
       SAUL_WHATSAPP_ENABLED: '0',
       SAUL_WHATSAPP_ALLOW_FROM: '',
-      SAUL_WHATSAPP_VOICE_POLICY: 'always',
+      SAUL_WHATSAPP_VOICE_POLICY: 'adaptive',
       SAUL_WHATSAPP_BLOCKED_SENDERS: '',
     };
     await writeNew(

@@ -12,7 +12,7 @@ test('E.164 values are validated strictly', () => {
   }
 });
 
-test('WhatsApp config enables strict @mention group gating, always voice default, and preserves unrelated settings', async () => {
+test('WhatsApp config enables strict @mention group gating, adaptive voice default, and preserves unrelated settings', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'saul-setup-wa-'));
   const file = join(dir, 'openclaw.json');
   const phone = '+8613812345678';
@@ -36,7 +36,7 @@ test('WhatsApp config enables strict @mention group gating, always voice default
     assert.equal(config.channels.whatsapp.mediaMaxMb, 12);
     assert.equal(config.channels.whatsapp.sendReadReceipts, true);
     assert.deepEqual(config.plugins.allow, ['other', 'whatsapp']);
-    assert.equal(config.plugins.entries.saul.config.whatsappVoicePolicy, 'always');
+    assert.equal(config.plugins.entries.saul.config.whatsappVoicePolicy, 'adaptive');
     assert.equal(config.channels.whatsapp.custom, 'kept');
 
     const initial = await readFile(file, 'utf8');

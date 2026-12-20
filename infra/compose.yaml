@@ -73,7 +73,7 @@ services:
       SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
       SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
-      SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-always}
+      SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-adaptive}
       # Temporarily disabled alongside patch-whatsapp-anti-loop.mjs; uncomment when re-enabling multi-agent anti-loop:
       # SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
       NODE_ENV: production

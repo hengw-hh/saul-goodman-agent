@@ -27,6 +27,84 @@ test('voice lease refreshes and times out, while ingress runs serially per sessi
 test('lease actually refreshes at three seconds and presence errors clean up',async()=>{let pulses=0;const lease=startSaulVoiceReplyLease({sessionKey:'lease-3s',messageId:'m2',chatJid:'chat-3s',sendComposing:()=>{pulses++;},timeoutMs:10_000});await new Promise(r=>setTimeout(r,3_050));assert.ok(pulses>=2);clearSaulVoiceReplyLeases();assert.equal((await lease.settled).reason,'disconnect');const broken=startSaulVoiceReplyLease({sessionKey:'lease-broken',messageId:'m3',chatJid:'chat-broken',sendComposing:()=>Promise.reject(Error('presence'))});await new Promise(r=>setTimeout(r,20));assert.equal((await broken.settled).reason,'presence-error');});
 test('delivery plan replaces a single function with lexical brace awareness',async()=>{const template=await readFile(new URL('./whatsapp-plan.js',import.meta.url),'utf8');const original=['// function createWhatsAppReplyPlan(params) { in comment','function createWhatsAppReplyPlan(params) {',' const obj={nested:{text:"}"}};',' const templ=`brace } ${JSON.stringify({x:"{"})}`;',' const re=/\\{/g; /* } ignored */ return obj;','}','function after(){return "preserved";}'].join('\n');const out=patchDeliveryPlanSource(original,template);assert.ok(out.includes(PLAN_MARKER)&&out.includes('function after(){return "preserved";}'));assert.equal(patchDeliveryPlanSource(out,template),out);assert.throws(()=>patchDeliveryPlanSource(original+'\n'+original.split('\n').slice(1,6).join('\n'),template),/declaration_count/);assert.throws(()=>patchDeliveryPlanSource('function unrelated(){}',template),/declaration_count/);});
 
+test('whatsapp-plan detects inbound voice signals and uses Chinese-first fallback copy', async () => {
+  const src = await readFile(new URL('./whatsapp-plan.js', import.meta.url), 'utf8');
+  assert.ok(src.includes('**中文：**\\n不好意思，刚才的回复没有成功送达，麻烦再发一次。'));
+  assert.ok(!src.includes('Sorry pal'));
+  assert.ok(!src.includes('伙计'));
+
+  const seenInboundVoice = [];
+  const sentTexts = [];
+  const prevBoundary = globalThis.__saulDeliveryBoundaryV1;
+  globalThis.__saulDeliveryBoundaryV1 = {
+    version: 1,
+    createWhatsAppPlan(port) {
+      seenInboundVoice.push(port.inboundVoice);
+      return {
+        dispatcherOptions: {},
+        delivery: {},
+        replyOptions: {},
+        finalize: () => false,
+      };
+    },
+  };
+  try {
+    const factory = new Function(
+      'buildQuotedMessageOptions',
+      'listWhatsAppSendResultMessageIds',
+      'markdownToWhatsAppChunks',
+      'resolveTextChunkLimit',
+      'resolveMarkdownTableMode$1',
+      'resolveChunkMode',
+      'prepareWhatsAppOutboundMedia',
+      'startSaulVoiceReplyLease',
+      'startSaulWhatsAppTypingIndicator',
+      'closeSaulVoiceReplyLeaseForTurn',
+      `${src}\nreturn createWhatsAppReplyPlan;`,
+    );
+    const createPlan = factory(
+      () => ({}),
+      () => ['id-1'],
+      (text) => [text],
+      () => 4000,
+      () => 'bullets',
+      () => 'length',
+      async (m) => ({ buffer: m.buffer, mimetype: m.contentType }),
+      () => ({}),
+      () => () => {},
+      () => {},
+    );
+    const base = {
+      route: { sessionKey: 'agent:main:whatsapp:direct:+15055034455', accountId: 'default' },
+      transport: {
+        chatJid: '15055034455@s.whatsapp.net',
+        senderJid: '15055034455@s.whatsapp.net',
+        reply: async (chunk) => {
+          sentTexts.push(chunk);
+          return { providerAccepted: true };
+        },
+        sendMedia: async () => ({ providerAccepted: true }),
+      },
+      replyPipeline: {},
+    };
+    createPlan({ ...base, inbound: { media: [{ kind: 'voice' }] } });
+    createPlan({ ...base, inbound: { media: [{ mimeType: 'application/ogg' }] } });
+    createPlan({ ...base, inbound: { media: [{ fileName: 'clip.opus' }] } });
+    createPlan({ ...base, inbound: { ptt: true } });
+    createPlan({ ...base, inbound: { isVoice: true } });
+    createPlan({ ...base, inbound: {}, context: { MediaType: 'audio/mp4' } });
+    createPlan({ ...base, inbound: {}, context: { Transcript: 'hello saul' } });
+    const plan = createPlan({ ...base, inbound: { media: [{ kind: 'image', contentType: 'image/jpeg' }] } });
+    assert.deepEqual(seenInboundVoice, [true, true, true, true, true, true, true, false]);
+    plan.finalize({});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sentTexts.length, 1);
+    assert.ok(sentTexts[0].indexOf('**中文：**') < sentTexts[0].indexOf('**English:**'));
+  } finally {
+    globalThis.__saulDeliveryBoundaryV1 = prevBoundary;
+  }
+});
+
 test('anti-loop patch is idempotent and fails closed on anchor drift', () => {
   const sample = [
     'async function applyGroupGating(params) {',

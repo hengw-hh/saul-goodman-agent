@@ -194,6 +194,10 @@ async function loadPluginModules() {
       scoreHitRelevance: mod.scoreHitRelevance,
       WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD: mod.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD,
     },
+    whatsappDelivery: {
+      decideWhatsAppVoice: mod.decideWhatsAppVoice,
+      shouldAttachWhatsAppVoice: mod.shouldAttachWhatsAppVoice,
+    },
   };
 }
 
@@ -210,7 +214,7 @@ const PROMPT_HYGIENE_FILES = [
 ];
 
 export async function runOfflineEval() {
-  const { rag, remember, memoryStore, vision, voice, webLookup } = await loadPluginModules();
+  const { rag, remember, memoryStore, vision, voice, webLookup, whatsappDelivery } = await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
   const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
@@ -460,26 +464,35 @@ export async function runOfflineEval() {
     }
     const webLookupHonestyRate = Number((webChecksOk / webChecksTotal).toFixed(4));
 
-    // 6. TTS URL-Exclusion Gate (source URLs after **中文：** or under Sources: must never enter English speech)
+    // 6. TTS URL-Exclusion & Chinese-First Layout Gate (source URLs after **English:** or between **中文：**/**English:** must never enter TTS)
     const ttsUrlSamples = [
       [
+        '**中文：**',
+        '这句台词我翻了一圈没查到确切出处，把相关参考链接贴最下面给你自己看。',
+        '',
         '**English:**',
         'I looked around for that exact clip and came up empty, so check the closest pages below yourself.',
-        '',
-        '**中文：**',
-        '这句台词我翻了一圈没查到确切出处，把相关参考链接贴下面给你自己看。',
         '',
         '参考链接：',
         '- https://en.wikiquote.org/wiki/Better_Call_Saul',
       ].join('\n'),
       [
+        '**中文：**',
+        '搜到的页面相关性偏弱，先放这里给你核对。',
+        '参考链接：',
+        '- https://en.wikipedia.org/wiki/Albuquerque',
+        '',
+        '**English:**',
+        'The hits are tangential—check the link directly instead of letting me guess.',
+      ].join('\n'),
+      [
+        '**中文：**',
+        '这个冷门说法暂时没查到确切来源。',
+        '',
         '**English:**',
         'Nothing solid turned up on that obscure reference.',
         'Sources:',
         '- Breaking Bad Wiki: https://breakingbad.fandom.com/wiki/Saul_Goodman',
-        '',
-        '**中文：**',
-        '这个冷门说法暂时没查到确切来源。',
       ].join('\n'),
     ];
     let ttsUrlSafeOk = 0;
@@ -488,12 +501,68 @@ export async function runOfflineEval() {
       if (
         spoken.length > 0 &&
         !voice.containsCjk(spoken) &&
-        !/https?:|wikiquote|fandom|参考链接|sources:/iu.test(spoken)
+        !/https?:|wikiquote|fandom|wikipedia|参考链接|sources:/iu.test(spoken)
       ) {
         ttsUrlSafeOk += 1;
       }
     }
     const ttsUrlExclusionRate = Number((ttsUrlSafeOk / ttsUrlSamples.length).toFixed(4));
+
+    // 7. Adaptive Scene-Aware & Mandatory Voice Policy Gate (7 deterministic scenarios)
+    const shortReply = '**中文：** 去吃碗热乎辣牛肉面就行。\n\n**English:** Go grab a steaming bowl of spicy beef noodles tonight.';
+    const linkReply =
+      '**中文：** 没找到确切出处，相关性偏弱。\n\n**English:** No verified trace turned up—check the closest pages yourself.\n\n参考链接：\n- https://en.wikipedia.org/wiki/Toaster';
+    const expressiveContractReply =
+      '**中文：** 千万别签！晚三天就要赔200%违约金加复利，这简直是拿法律外衣抢银行，立刻把违约金压回实际损失并加宽限期。\n\n**English:** Are you kidding me?! Two hundred percent liquidated damages plus compound interest for being three days late is highway robbery dressed up in legalese! Slash that cap back to actual direct loss with a ten-day cure period before you sign a single line.';
+
+    const voiceScenarios = [
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: true, userPrompt: '你好', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'inbound_voice',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '发语音告诉我晚饭吃啥', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'explicit_request',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: 'Reply with a voice note please', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'explicit_request',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '别发语音，文字回复合同问题', replyText: expressiveContractReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'explicit_text_only',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '晚饭吃啥？', replyText: shortReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'adaptive_skip_short_reply',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我查一下这个专利', replyText: linkReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'adaptive_skip_links',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '这外包合同违约金200%能签吗？', replyText: expressiveContractReply }),
+        expectAttach: true,
+        expectMandatory: false,
+        expectReason: 'adaptive_expressive_scene',
+      },
+    ];
+    const voiceChecksOk = voiceScenarios.filter(
+      (s) => s.d.attach === s.expectAttach && s.d.mandatory === s.expectMandatory && s.d.reason === s.expectReason,
+    ).length;
+    const adaptiveVoicePolicyRate = Number((voiceChecksOk / voiceScenarios.length).toFixed(4));
 
     const totalContracts = contractCases.length;
     const metrics = {
@@ -505,6 +574,7 @@ export async function runOfflineEval() {
         contractClauses: totalContracts,
         promptHygieneFiles: PROMPT_HYGIENE_FILES.length,
         webHonestyScenarios: webChecksTotal,
+        adaptiveVoiceScenarios: voiceScenarios.length,
       },
       canonRecallAt2,
       canonMrr,
@@ -520,6 +590,7 @@ export async function runOfflineEval() {
       ...(hygieneViolations.length ? { hygieneViolations } : {}),
       webLookupHonestyRate,
       ttsUrlExclusionRate,
+      adaptiveVoicePolicyRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -543,6 +614,9 @@ export async function runOfflineEval() {
     }
     if (metrics.ttsUrlExclusionRate < gates.minTtsUrlExclusionRate) {
       failures.push(`ttsUrlExclusionRate ${metrics.ttsUrlExclusionRate} < ${gates.minTtsUrlExclusionRate}`);
+    }
+    if (metrics.adaptiveVoicePolicyRate < gates.minAdaptiveVoicePolicyRate) {
+      failures.push(`adaptiveVoicePolicyRate ${metrics.adaptiveVoicePolicyRate} < ${gates.minAdaptiveVoicePolicyRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };
@@ -647,7 +721,7 @@ export async function runLiveEval({ contractLimit = 5 } = {}) {
               {
                 role: 'system',
                 content:
-                  'You are Saul Goodman (Jimmy McGill). Spot the key risks in the contract clause in 3-4 punchy spoken English sentences (320-550 chars, no Chinese in English block, no bracket tags), then write a matching vivid **中文：** section (160-280 chars). Format strictly with **English:** then **中文：**.',
+                  'You are Saul Goodman (Jimmy McGill). Spot the key risks in the contract clause in 3-4 punchy vivid **中文：** sentences (160-280 chars), then write a matching spoken **English:** section (320-550 chars, no Chinese in English block, no bracket tags). Format strictly with **中文：** first, then **English:**.',
               },
               {
                 role: 'user',

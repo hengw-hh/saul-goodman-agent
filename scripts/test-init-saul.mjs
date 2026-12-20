@@ -37,7 +37,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.plugins.entries.saul.config.ragMinScore, 0.46);
   assert.equal(cfg.plugins.entries.saul.config.ragMinVectorScore, 0.47);
   assert.equal(cfg.plugins.entries.saul.config.voiceEnabled, true);
-  assert.equal(cfg.plugins.entries.saul.config.whatsappVoicePolicy, 'always');
+  assert.equal(cfg.plugins.entries.saul.config.whatsappVoicePolicy, 'adaptive');
   assert.deepEqual(cfg.gateway.controlUi.allowedOrigins, [
     'http://127.0.0.1:18799',
     'http://localhost:18799',
@@ -88,6 +88,7 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /SAUL_ASR_BRIDGE_KEY=secret-6/);
     assert.match(env, /SAUL_TTS_BRIDGE_KEY=secret-7/);
     assert.match(env, /SAUL_TTS_FISH_VOICE_ID=\n/);
+    assert.match(env, /SAUL_WHATSAPP_VOICE_POLICY=adaptive/);
     assert.match(env, /SAUL_VISION_MODEL=qwen3-vl-plus/);
 
     const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');

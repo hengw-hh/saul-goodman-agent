@@ -354,10 +354,10 @@ test('scoreHitRelevance scores CJK queries, strips untrusted wrappers, and handl
   assert.ok(fallbackScore >= WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD);
 });
 
-test('WEB_LOOKUP_RULE encodes honesty, no-padding, and low-relevance URL placement after 中文', () => {
+test('WEB_LOOKUP_RULE encodes honesty, no-padding, and low-relevance URL placement outside English', () => {
   assert.match(WEB_LOOKUP_RULE, /confidence: "none"/);
   assert.match(WEB_LOOKUP_RULE, /NEVER fabricate/);
   assert.match(WEB_LOOKUP_RULE, /confidence: "low"/);
-  assert.match(WEB_LOOKUP_RULE, /\*\*中文：\*\*/);
-  assert.match(WEB_LOOKUP_RULE, /NEVER put URLs inside `\*\*English:\*\*`/);
+  assert.match(WEB_LOOKUP_RULE, /参考链接：/);
+  assert.match(WEB_LOOKUP_RULE, /NEVER inside `\*\*English:\*\*`/);
 });

@@ -186,6 +186,20 @@ test('POST /api/voice/tts extracts English-only speech from bilingual text and p
     const extracted = extractEnglishForTts('**English:**\nDid you know that you have rights? (smiles)\n\n**中文：**\n你知道自己拥有权利吗？\n> "Better Call Saul!"\n<details><summary>拆局</summary></details>');
     assert.equal(extracted, 'Did you know that you have rights?');
     assert.equal(extractEnglishForTts('纯中文没有英文'), '');
+
+    // Chinese-first layout with long 600+ char Chinese section + trailing 参考链接： / Sources: blocks
+    const longChinese = '这是一段详细的中文分析说明，帮你先把情况理清楚。'.repeat(30);
+    assert.ok(longChinese.length > 600);
+    const zhFirstWithLinks = `**中文：**\n${longChinese}\n\n**English:**\nTake a breath and check the written lease before paying a dime. You still have real leverage here.\n\n参考链接：\n- Lease Guide https://example.com/lease-guide\n- Housing Portal https://example.com/portal`;
+    const zhFirstExtracted = extractEnglishForTts(zhFirstWithLinks);
+    assert.equal(zhFirstExtracted, 'Take a breath and check the written lease before paying a dime. You still have real leverage here.');
+    assert.equal(/[\u3400-\u9FFF]/u.test(zhFirstExtracted), false);
+    assert.equal(/https?:\/\//i.test(zhFirstExtracted), false);
+    assert.equal(/Lease Guide|Housing Portal/i.test(zhFirstExtracted), false);
+
+    // Very long Chinese section (>1200 chars) must NOT truncate the English section below it
+    const veryLongZhFirst = `**中文：**\n${'中文分析内容。'.repeat(220)}\n\n**English:**\nClean English survives intact.\n\nSources:\n- Official Ref https://example.com/ref`;
+    assert.equal(extractEnglishForTts(veryLongZhFirst), 'Clean English survives intact.');
   } finally {
     await app.stop();
   }
