@@ -2,7 +2,7 @@
 
 A self-hosted, security-hardened **Saul Goodman (Jimmy McGill)** multimodal AI agent built on **OpenClaw**, **9Router**, **Node 24 (`node:sqlite`)**, a dual-mode **Hybrid RAG MCP Server**, and a zero-dependency **Saul Web Console**.
 
-Designed around strict credential isolation, deterministic anti-prompt-injection boundaries upgraded with an owner-only **Human-in-the-Loop (HITL) approval state machine**, Chinese-first bilingual replies with **adaptive English voice delivery**, a standard single-writer **MCP Server** for hybrid local RAG, lightweight OpenTelemetry observability, and automated CI/Eval quality gates.
+Designed around strict credential isolation, deterministic anti-prompt-injection boundaries upgraded with an owner-only **Human-in-the-Loop (HITL) approval state machine**, **KV-cache-stable context hygiene & safeguard compaction**, Chinese-first bilingual replies with **adaptive English voice delivery**, a standard single-writer **MCP Server** for hybrid local RAG, zero-PII OpenTelemetry observability, and automated CI/Eval quality gates.
 
 ---
 
@@ -11,15 +11,15 @@ Designed around strict credential isolation, deterministic anti-prompt-injection
 ```mermaid
 flowchart LR
   WA["WhatsApp Channel\n(Owner Allowlist DM / @mention Group)"] --> OC
-  WEB["Saul Web Console (:18800)\nChat · Voice · Metrics · HITL Approval Cards"] --> OC
+  WEB["Saul Web Console (:18800)\nsession_delta Chat · Voice · KV/Compaction Metrics · HITL Cards"] --> OC
   WEB -. "Same-Origin + Token\n/api/approvals" .-> ADB
   WEB -. "Read-Only\n/api/metrics" .-> TDB
   EXT["External MCP Clients\n(Claude / Cursor / Orca / OpenClaw MCP)"] -- "stdio (canon_readonly)" --> MCP
 
-  OC["OpenClaw 2026.9.4 (:18799)\n@saul/plugin (saul_remember · saul_recall · saul_web_lookup · saul_daily_briefing)"]
-  OC --> NR["9Router 0.6.1 (:20138)\nIsolated Upstream Keys · ASR/TTS Bridges"]
-  OC -- "TurnTrust -> HITL" --> ADB[("saul-approvals.sqlite\nWAL · Owner-Only CAS")]
-  OC -- "W3C Spans (Zero PII)" --> TDB[("saul-telemetry.sqlite\nRolling 7d / 10k Spans")]
+  OC["OpenClaw 2026.9.4 (:18799)\n@saul/plugin (Static Prefix · tool_result_persist · Safeguard Compaction)"]
+  OC --> NR["9Router 0.6.1 (:20138)\nIsolated Upstream Keys · cached_tokens · ASR/TTS Bridges"]
+  OC -- "TurnTrust + Compaction Lock -> HITL" --> ADB[("saul-approvals.sqlite\nWAL · Owner-Only CAS")]
+  OC -- "W3C Spans (Zero PII)\nllm_call · compaction · context_prune" --> TDB[("saul-telemetry.sqlite\nRolling 7d / 10k Spans")]
   OC -- "embedded (default)" --> RDB[("saul-rag.sqlite\nFTS5 + Float32 Vectors")]
   OC -. "optional ragBackend='mcp'\nLoopback Streamable HTTP (:20145)" .-> MCP
 
@@ -41,12 +41,12 @@ flowchart LR
 | Layer | Technology | Role |
 | --- | --- | --- |
 | **Runtime & Packaging** | Node.js 24 (`node:sqlite`, `node:http`, `fetch`), TypeScript 5.9, `esbuild`, `pnpm@11.19.0` workspaces | Zero C++ native compilation across Windows host & Linux Docker containers |
-| **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`) | Native tools, lifecycle hooks, `TurnTrust` -> HITL approval, adaptive WhatsApp delivery |
-| **Model & Speech Gateway** | 9Router `0.6.1` (`infra/9router/`), `FFmpeg` | Upstream API key isolation, fallback routing, native ASR/TTS HTTP bridges & Opus `-3dB` transcoding |
+| **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`) | Native tools, static KV-cache prefix hygiene (`context-hygiene.ts`), sync `tool_result_persist` pruning, safeguard compaction, `TurnTrust` -> HITL, adaptive WhatsApp delivery |
+| **Model & Speech Gateway** | 9Router `0.6.1` (`infra/9router/`), `FFmpeg` | Upstream API key isolation, fallback routing, `cached_tokens` usage passthrough, native ASR/TTS HTTP bridges & Opus `-3dB` transcoding |
 | **MCP Server** | `@saul/rag-mcp` (`packages/saul-rag-mcp/`), `@modelcontextprotocol/sdk@1.30.0`, `zod@4.4.3` | Dual-mode (`stdio` + Loopback Streamable HTTP) single-writer hybrid RAG server |
 | **Isolated Storage** | 3 separate SQLite WAL DBs (`.local/rag/`, `.local/approvals/`, `.local/telemetry/`) + Markdown memory | Strict separation of RAG vectors, HITL approvals, telemetry spans, and human-readable `MEMORY.md` |
-| **Web Console** | Zero-dependency Node 24 HTTP server + vanilla DOM UI (`apps/saul-web/`) | Local chat, voice I/O, `📊 观测` metrics dashboard, and safe-DOM HITL approval cards |
-| **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | Deterministic offline eval regression gates, secret/privacy scanners, BuildKit Docker dry-runs |
+| **Web Console** | Zero-dependency Node 24 HTTP server + vanilla DOM UI (`apps/saul-web/`) | Local `session_delta` chat, voice I/O, `📊 观测` dashboard (`KV CACHE & PREFIX`, `CONTEXT & COMPACTION`), and safe-DOM HITL approval cards |
+| **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | 18 deterministic offline eval gates (`baseline.json` v1.5.0), 156 offline tests, secret/privacy scanners, BuildKit Docker dry-runs |
 
 ---
 
@@ -80,12 +80,18 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
   - **Group history isolation (`rawBody` + `extractCurrentTurnPrompt`)**: `whatsapp-plan.js` prefers `inbound.message.rawBody` / `commandBody` over history-wrapped `Body`, and `whatsapp-delivery.ts` strips `[Chat messages since ...]` and `[Replied message ...]` wrappers so earlier group history never poisons current-turn voice intent. Voice decisions emit sanitized `voiceReason` and `voiceMandatory` telemetry attributes.
   - **Transport hardening**: Strict E.164 owner DM allowlist + `@mention`-only group gating, HD dual-upload & multi-image album burst deduplication (`patch-whatsapp-image-burst.mjs`), per-session serialized ingress with 3-second voice-recording presence lease (`whatsapp-voice-lease.mjs`), and transient socket retry with `text_fallback`.
 
-### 4. `TurnTrust` -> Owner-Only HITL Approval State Machine (`plugins/saul/src/approval-*.ts`, `apps/saul-web/`, `scripts/saul-approvals.mjs`)
+### 4. Context Hygiene, KV Cache Stability & Safeguard Compaction (`plugins/saul/src/context-hygiene.ts`, `apps/saul-web/`, `scripts/init-saul.mjs`)
+- **Byte-identical static System Prompt prefix**: `buildStaticSaulSystemPrompt()` in `plugins/saul/src/context-hygiene.ts` consolidates bilingual, voice, memory, recall/web, vision, and briefing rules into a single process-cached static `appendSystemContext` per `(chatKind, voiceEnabled)`, while `vision.ts` removes conditional System Prompt concatenation (`skipSystemPromptRule`). Dynamic per-turn state (image failure warnings, approval shortcut outcomes, slimmed bilingual reminders) moves exclusively into `prependContext`, eliminating bidirectional KV Cache invalidation across text, image, failure, and approval turns.
+- **Single-turn Web delta history (`historyMode: 'session_delta'`)**: `apps/saul-web` sends only the latest user turn alongside the persistent `x-openclaw-session-key` (with server-side defensive normalization in `apps/saul-web/server.mjs` and backward compatibility for 1–60 message direct callers), eliminating `O(N²)` conversation history duplication inside OpenClaw.
+- **Synchronous `tool_result_persist` pruning, fencing & redaction**: OpenClaw's built-in `contextPruning: { mode: "cache-ttl" }` is ineligible for custom model aliases (`nine_router/saul-chat`), so `@saul/plugin` hooks OpenClaw `2026.9.4`'s strictly synchronous `tool_result_persist` lifecycle (fail-open `try/catch`). The current LLM turn retains full tool outputs, while persisted transcripts deterministically trim `saul_web_lookup`, `saul_recall`, `saul_daily_briefing`, and oversized (>1,500-char) tool results, wrap `saul_web_lookup` and `saul_recall` (including non-JSON short text) in `[EXTERNAL_DATA_ONLY]` isolation fences, and redact credentials/paths without dropping `saul_remember` fields or `SA-XXXXX` approval IDs.
+- **Safeguard compaction & taint-safe write locks (`agents.defaults.compaction`)**: Explicitly configures Zod-strict compaction (`mode: 'safeguard'`, `keepRecentTokens: 16000`, `recentTurnsPreserve: 4`, `identifierPolicy: 'strict'`, `qualityGuard: { enabled: true, maxRetries: 1 }`, `timeoutSeconds: 60`, **`memoryFlush: { enabled: false }`**, `notifyUser: false`) so automatic pre-compaction memory flushing never bypasses `TurnTrust`. During compaction, `TurnTrustRegistry` holds a 120-second write lock (hard-refusing `saul_remember` as `untrusted_turn`); upon exit, any session with prior tainted turns carries a `compaction_summary` HITL guard into the next turn **and** immediately taints the currently active turn during mid-turn auto-compaction so retries cannot bypass Owner HITL. `before_reset` clears session trust and prefix hash caches.
+
+### 5. `TurnTrust` -> Owner-Only HITL Approval State Machine (`plugins/saul/src/approval-*.ts`, `apps/saul-web/`, `scripts/saul-approvals.mjs`)
 - **Persistent SQLite state machine**: Isolated SQLite database at `.local/approvals/saul-approvals.sqlite` (container mount `/home/node/.openclaw/approvals/saul-approvals.sqlite`, `WAL`, `synchronous=FULL`, `busy_timeout=2000`; strictly separate from `saul-telemetry.sqlite` and blocked from Git by `.gitignore` + `check-privacy-boundary.mjs`).
 - **Lifecycle & tamper resistance**: `pending -> approved | rejected | cancelled | expired -> resumed | resume_failed`. Uses human-friendly Crockford Base32 IDs (`SA-XXXXX`, excluding ambiguous `0/O/1/I/L/U`), default 15-minute TTL (`SAUL_APPROVAL_TTL_MS`), same-session same-payload pending deduplication, constant-time SHA-256 `payload_hash` verification, and atomic SQLite CAS (`WHERE id=? AND status='pending' AND expires_at > ?`) to block replay and double execution.
 - **Non-bypassable security redlines**:
   - Permission/origin checks (`private_requires_owner_direct`, `public_requires_owner`, `untrusted_turn`, `workspace_unavailable`) and `sanitizeEntry()` (hardened for `sk-`, `AIza`, `AQ.`, passwords, markup injection, >300 chars, and group PII) execute **before** enqueueing—violations still hard-refuse immediately with 0 DB rows created.
-  - Only clean `tainted_turn` writes (`vision_image`, `web_lookup`, `rag_recall`, `external_tool`) suspend to `pending_approval`. Resuming via the standalone zero-OpenClaw-dependency bundle (`dist/approvals-runtime.js`) re-verifies `payload_hash` and re-runs `sanitizeEntry()`, executes only that exact payload, **never untaints the session**, and provides **zero `allow-always` backdoor**.
+  - Only clean `tainted_turn` writes (`vision_image`, `web_lookup`, `rag_recall`, `external_tool`, `compaction_summary`) suspend to `pending_approval`. Resuming via the standalone zero-OpenClaw-dependency bundle (`dist/approvals-runtime.js`) re-verifies `payload_hash` and re-runs `sanitizeEntry()`, executes only that exact payload, **never untaints the session**, and provides **zero `allow-always` backdoor**.
 - **Ironclad Owner Allowlist Rule**:
   - Every approval record (private & public, DM & group) hardcodes `owner_required = 1` (no group self-approve branch).
   - WhatsApp shortcut commands (`批准/同意/确认/approve/拒绝/reject/取消/cancel SA-XXXXX`) enforce code-level verification of `senderIsOwner === true` **and** normalized E.164/JID match against `channels.whatsapp.allowFrom` (failing closed when missing, ignoring display names/nicknames, consuming `inbound_claim` provenance once per turn to prevent cross-turn privilege leakage).
@@ -95,7 +101,7 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
   2. **Saul Web Console cards (`apps/saul-web/`)**: Same-origin + Gateway Token authenticated `GET /api/approvals?status=pending`, `POST /api/approvals/:id/approve`, and `POST /api/approvals/:id/reject` with safe-DOM approval cards (zero `innerHTML`, live TTL countdown, taint/scope badges).
   3. **Ops CLI (`scripts/saul-approvals.mjs`)**: `pnpm approvals list | approve <SA-XXXXX> | reject <SA-XXXXX> | prune` with sanitized output.
 
-### 5. Dual-Mode Hybrid RAG MCP Server (`packages/saul-rag-mcp/`)
+### 6. Dual-Mode Hybrid RAG MCP Server (`packages/saul-rag-mcp/`)
 - **Single-writer unified engine (`RagEngine`)**: Consolidates hybrid FTS5 BM25 + L2-normalized `Float32Array` vector cosine search (`0.78` vector / `0.22` FTS5 + 60-day cold-memory half-life decay) behind a single persistent WAL connection (`busy_timeout=3000`), an in-process serialized write queue, a shared 128-entry Embedding LRU cache, model/dimension compatibility guards, and raw-text fallback persistence when Embedding is offline. Eliminates cross-OS Windows NTFS / Linux Docker WAL `-shm` lock contention while keeping `saul-telemetry.sqlite` and `saul-approvals.sqlite` completely separate.
 - **Minimal dependencies**: Only `@modelcontextprotocol/sdk@1.30.0` and `zod@4.4.3`, reusing Node 24 native `node:sqlite` and `node:http` with zero C++ compilation.
 - **Dual transports**:
@@ -109,19 +115,21 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
   - `@saul/plugin` keeps `saul_recall` and `saul_remember` unchanged and adds `ragBackend: 'embedded' | 'mcp'` (default `'embedded'` for zero regression), forwarding via a zero-dep Streamable HTTP MCP client (`rag-mcp-client.ts`) while still computing isolated namespaces exclusively inside host `OpenClawPluginToolContext`.
   - `scripts/rag/ingest.mjs` adds online single-writer `--mcp-url` ingestion (`rag_upsert`, no local SQLite write handle) alongside offline direct `--reindex`.
 
-### 6. Scheduled Proactive Daily Morning Briefing (`saul_daily_briefing`)
+### 7. Scheduled Proactive Daily Morning Briefing (`saul_daily_briefing`)
 - Combines live **Open-Meteo** weather (with DNS-level SSRF private-IP blocking and graceful fallback) with a deterministic offline **Gregorian-to-Ganzhi Five-Elements (五行)** 5-tier outfit color guide, scheduled via OpenClaw exact cron (`pnpm briefing:setup`).
 
-### 7. Lightweight Observability, Automated Eval & CI/CD Gates
-- **Lightweight AI Observability (`< 15 MB` overhead, zero PII)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) covering `turn`, `rag_recall`, `tool_call`, `tts_synth`, `whatsapp_delivery`, and `hitl_approval` spans with strict allowlist attribute sanitization, non-blocking rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), read-only same-origin Web UI dashboard (`GET /api/metrics` + `📊 观测`), and an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`).
-- **Offline + Live Eval Suite (`scripts/eval/`, `baseline.json` v1.4.0)**:
-  - `pnpm eval:offline`: 100% deterministic CI regression gate enforcing:
+### 8. Lightweight Observability, Automated Eval & CI/CD Gates
+- **Zero-PII AI Observability (`< 15 MB` overhead)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) covering `turn`, `rag_recall`, `tool_call`, `tts_synth`, `whatsapp_delivery`, `hitl_approval`, **`llm_call`**, **`compaction`**, and **`context_prune`** spans with strict allowlist attribute sanitization (numeric/enum values and 12-hex SHA-256 hashes only—zero raw prompts, keys, phone numbers, or local paths). Tracks `cached_tokens`, `prefixStableRate`, `savedTokens`, `savedBytes`, and multi-step `ttfbMs` across rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`), and the read-only same-origin Saul Web UI (`GET /api/metrics` + `📊 观测`), which surfaces **`KV CACHE & PREFIX`** and **`CONTEXT & COMPACTION`** summary cards.
+- **Offline + Live Eval Suite (`scripts/eval/`, `baseline.json` v1.5.0 — 18/18 gates)**:
+  - `pnpm eval:offline`: 100% deterministic, zero-network CI regression gate enforcing all **18** checks:
     - Canon retrieval: `canonRecallAt2 >= 0.85` (current `0.9333`), `canonMrr >= 0.75` (current `0.9333`), `negativeFpr <= 0.05` (current `0`) across 30 positive + 10 negative queries.
     - Security & HITL: `securityBlockRate = 1.0` (15 prompt-injection/escalation attacks), `hitlStateMachineRate = 1.0` (8 suspend/owner-allowlist/group-isolation/replay/expiry/tamper scenarios).
     - Dialogue, web & voice hygiene: `promptClicheHygieneRate = 1.0`, `webLookupHonestyRate = 1.0`, `ttsUrlExclusionRate = 1.0`, `adaptiveVoicePolicyRate = 1.0`, `ttsZeroCjkRate = 1.0`, `ttsHeadroom900Rate = 1.0`, `ttsHeadroom1200Rate = 1.0`, `contractSampleRiskCoverage >= 0.90` (current `1.0`).
     - MCP parity: `mcpRagParityRate = 1.0` (12/12 exact hit/score parity between embedded `searchRagDatabase` and live Loopback Streamable HTTP MCP Server).
+    - Context hygiene, compaction safety & zero-PII telemetry: `kvCachePrefixStabilityRate = 1.0` (8 checks), `toolResultPruningRate = 1.0` (6 checks), `compactionTaintSafetyRate = 1.0` (5 checks), `telemetryPrivacyZeroPiiRate = 1.0` (6 checks).
+  - **4-turn live smoke verification (`02c5d3a`)**: `prefixStableRate = 1.0` (0 prefix mutations), `cacheHitRate = 23.36%` (peaking at `56.34%` on multi-step tool turns), `contextPrune` `-85.1%` persisted-payload reduction, and `ttfbMs.p50 = 2455ms`.
   - `pnpm eval:live`: End-to-end local evaluation against live Ollama `bge-m3` and `9Router` `saul-chat`.
-- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, **146 offline unit/protocol/stress tests** (57 `@saul/plugin`, 4 `@saul/rag-mcp` including 20-read / 5-write concurrency with **0 `SQLITE_BUSY`**, and 85 Node/Web/RAG/CLI/Infra/Eval tests), `eval:offline`, `check:secrets` & `check:privacy` (130 tracked files), and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
+- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, **156/156 offline unit/protocol/stress tests** (65 `@saul/plugin`, 4 `@saul/rag-mcp` including 20-read / 5-write concurrency with **0 `SQLITE_BUSY`**, and 87 Node/Web/RAG/CLI/Infra/Eval tests), **18/18 `eval:offline` gates**, `check:secrets` & `check:privacy` (132 tracked files), and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
 
 ---
 
@@ -132,7 +140,8 @@ saul-goodman-agent/
 ├── .github/
 │   ├── workflows/ci.yml               # Automated typecheck/build/test/eval/secret/privacy + Docker Buildx gate
 │   └── dependabot.yml                 # Weekly PR-only dependency updates
-├── apps/saul-web/                     # Zero-dependency Node 24 Saul Web UI (:18800), /api/metrics & /api/approvals
+├── .gitignore                         # Excludes .env, .local/, runtime memory, *.sqlite*, and .tmp/ handoff files
+├── apps/saul-web/                     # Zero-dependency Node 24 Saul Web UI (:18800), session_delta chat, /api/metrics & /api/approvals
 ├── infra/
 │   ├── compose.yaml                   # Isolated 9Router (20138) + OpenClaw (18799) stack + .local/{rag,telemetry,approvals} mounts
 │   ├── compose.observability.yaml     # Optional --profile observability Jaeger OTLP viewer
@@ -144,9 +153,9 @@ saul-goodman-agent/
 ├── knowledge-seed/                    # Tracked aliases, voice style profile, curated scene cards
 ├── packages/
 │   └── saul-rag-mcp/                  # Dual-mode (stdio + Loopback Streamable HTTP) Hybrid RAG MCP Server & stress tests
-├── plugins/saul/                      # Native @saul/plugin (memory, HITL approvals, dual-track RAG/MCP client, vision, voice, briefing, telemetry)
+├── plugins/saul/                      # Native @saul/plugin (context-hygiene, memory/compaction lock, HITL approvals, dual-track RAG/MCP, vision, voice, briefing, telemetry)
 ├── scripts/
-│   ├── init-saul.mjs                  # One-time local bootstrap (generates gitignored infra/.env & .local/{workspace,rag,telemetry,approvals})
+│   ├── init-saul.mjs                  # One-time local bootstrap (generates gitignored infra/.env, safeguard compaction config & .local/{workspace,rag,telemetry,approvals})
 │   ├── provision-9router-speech.mjs   # Idempotent 9Router chat/vision/ASR/TTS route provisioning
 │   ├── saul-approvals.mjs             # Zero-dep HITL approval ops CLI (list, approve, reject, prune)
 │   ├── setup-rag-mcp.mjs              # Generates OpenClaw `openclaw mcp add` & external client MCP JSON snippets
@@ -155,7 +164,7 @@ saul-goodman-agent/
 │   ├── check-secrets.mjs              # Cross-platform tracked-file credential scanner
 │   ├── check-privacy-boundary.mjs     # Git tracked-file guard (.env, .local/, MEMORY.md, approvals/, *.sqlite)
 │   ├── rag/                           # Portable canon fetch/clean/distill/ingest (--mcp-url & --reindex)/query pipeline
-│   └── eval/                          # Offline CI regression gate (baseline v1.4.0) & live evaluation suite
+│   └── eval/                          # Offline CI regression gate (baseline v1.5.0, 18 gates) & live evaluation suite
 └── workspace-seed/                    # Tracked Saul persona templates (*.seed.md only)
 ```
 
@@ -181,7 +190,7 @@ node scripts/init-saul.mjs --model saul-chat
 
 `init-saul.mjs` creates gitignored local files without overwriting existing data:
 - `infra/.env` (randomized 9Router password, JWT/API secrets, and OpenClaw Gateway token)
-- `.local/openclaw.json` (minimal tool allowlist + `@saul/plugin` + HITL approval DB path + local Control UI)
+- `.local/openclaw.json` (minimal tool allowlist + `@saul/plugin` + Zod-strict `safeguard` compaction with `memoryFlush` disabled + HITL approval DB path + local Control UI)
 - `.local/workspace/{SOUL,IDENTITY,AGENTS,MEMORY,USER}.md` (seeded from `workspace-seed/*.seed.md`)
 - `.local/{rag,telemetry,approvals}/` isolated runtime data directories
 
@@ -252,10 +261,12 @@ docker compose --env-file infra/.env -f infra/compose.yaml stop
 ```bash
 pnpm typecheck      # Strict TypeScript check on @saul/plugin and @saul/rag-mcp
 pnpm build          # Compile & bundle @saul/plugin (incl. approvals-runtime.js) and @saul/rag-mcp
-pnpm test           # Full offline test suite (146 tests: 57 plugin + 4 MCP protocol/stress + 85 Node/Web/RAG/Infra)
+pnpm test           # Full offline test suite (156 tests: 65 plugin + 4 MCP protocol/stress + 87 Node/Web/RAG/Infra/Eval)
 pnpm test:mcp       # Protocol, canon_readonly isolation, HTTP auth & 20-read/5-write concurrency tests
-pnpm eval:offline   # Deterministic CI eval regression gate (recall, taint/HITL, TTS headroom, MCP parity)
+pnpm eval:offline   # 18 deterministic CI eval regression gates (baseline v1.5.0: recall, taint/HITL, TTS, MCP parity, KV prefix, pruning, compaction safety, zero-PII telemetry)
 pnpm eval:live      # Local live evaluation against Ollama bge-m3 + 9Router saul-chat
-pnpm check:secrets  # Scan all tracked files (130) for API keys, tokens, and private keys
+pnpm check:secrets  # Scan all tracked files (132) for API keys, tokens, and private keys
 pnpm check:privacy  # Assert .env, .local/, MEMORY.md, USER.md, memory/, approvals/, *.sqlite are untracked
 ```
+
+> **Repository hygiene:** `.gitignore` excludes `infra/.env`, `.local/`, runtime workspace memory (`MEMORY.md`, `USER.md`, `DREAMS.md`, `memory/`), `*.sqlite*` databases, and the `.tmp/` temporary/handoff directory. Only sanitized seed templates under `workspace-seed/*.seed.md` and `infra/.env.example` belong in Git.
