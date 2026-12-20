@@ -41,10 +41,14 @@ export function registerSaulVision(
     registry.taint(sessionKey, 'vision_image');
     const failed = hasImageUnderstandingFailure(event.prompt);
     saulTelemetry.annotateTurn(sessionKey, { hasImage: true, imageFailed: failed, tainted: true, taintSource: 'vision_image' });
-    return {
-      appendSystemContext: failed
-        ? `${SAUL_VISION_RULE}\n（本轮系统检测到图片附件但未能成功提取识图描述，请按第 3 条如实礼貌说明并请对方重发清晰图片。）`
-        : SAUL_VISION_RULE,
-    };
+    // Never mutate appendSystemContext per turn (SAUL_VISION_RULE lives in the static prefix to preserve KV Cache).
+    // Only inject a short turn-local prependContext when image understanding failed.
+    if (failed) {
+      return {
+        prependContext:
+          '（本轮系统检测到图片附件但未能成功提取识图描述，请按视觉规则第 3 条如实礼貌说明并请对方重发清晰图片。）',
+      };
+    }
+    return;
   });
 }

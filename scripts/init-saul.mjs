@@ -71,6 +71,22 @@ export function makeOpenClawConfig(
         workspace: '/home/node/.openclaw/workspace',
         model: { primary: `nine_router/${model}` },
         userTimezone: 'Asia/Shanghai',
+        compaction: {
+          enabled: true,
+          mode: 'safeguard',
+          keepRecentTokens: 16000,
+          recentTurnsPreserve: 4,
+          identifierPolicy: 'strict',
+          qualityGuard: {
+            enabled: true,
+            maxRetries: 1,
+          },
+          timeoutSeconds: 60,
+          memoryFlush: {
+            enabled: false,
+          },
+          notifyUser: false,
+        },
       },
     },
     models: {

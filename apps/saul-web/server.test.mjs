@@ -478,3 +478,164 @@ test('GET /api/metrics returns empty summary when DB missing, aggregates spans s
     await app.stop();
   }
 });
+
+test('POST /api/chat supports historyMode=session_delta without breaking full-history callers', async () => {
+  upstream.mode = 'ok';
+  upstream.requests = [];
+  const app = await startApp({ token: TOKEN });
+  try {
+    const multi = [
+      { role: 'system', content: 'sys-hint' },
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: 'reply 1' },
+      { role: 'user', content: 'turn 2' },
+    ];
+    const deltaRes = await chat(app.base, {
+      sessionKey: 'agent:main:web:direct:case-delta',
+      messages: multi,
+      historyMode: 'session_delta',
+    });
+    assert.equal(deltaRes.status, 200);
+    await deltaRes.text();
+    assert.deepEqual(upstream.requests.at(-1).body.messages, [
+      { role: 'system', content: 'sys-hint' },
+      { role: 'user', content: 'turn 2' },
+    ]);
+
+    const fullRes = await chat(app.base, {
+      sessionKey: 'agent:main:web:direct:case-full',
+      messages: multi,
+    });
+    assert.equal(fullRes.status, 200);
+    await fullRes.text();
+    assert.deepEqual(upstream.requests.at(-1).body.messages, multi);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans accurately', async () => {
+  const telDb = join(tmp, 'metrics-kv-test.sqlite');
+  const db = new DatabaseSync(telDb);
+  const now = Date.now();
+  try {
+    db.exec(`
+      CREATE TABLE telemetry_spans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT NOT NULL,
+        span_id TEXT NOT NULL,
+        parent_span_id TEXT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        start_time_ms INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        session_hash TEXT,
+        attributes_json TEXT NOT NULL
+      );
+    `);
+    const ins = db.prepare(
+      `INSERT INTO telemetry_spans (trace_id, span_id, parent_span_id, kind, name, status, start_time_ms, duration_ms, session_hash, attributes_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    ins.run(
+      'b'.repeat(32),
+      '1'.repeat(16),
+      null,
+      'llm_call',
+      'saul.llm_call',
+      'ok',
+      now - 4000,
+      500,
+      'sesshash1234',
+      JSON.stringify({
+        promptTokens: 4000,
+        cachedTokens: 2000,
+        cacheWriteTokens: 200,
+        prefixChanged: false,
+        systemPromptChars: 4200,
+        contextUtilization: 0.0313,
+        ttfbMs: 180,
+      }),
+    );
+    ins.run(
+      'b'.repeat(32),
+      '2'.repeat(16),
+      null,
+      'llm_call',
+      'saul.llm_call',
+      'ok',
+      now - 3000,
+      350,
+      'sesshash1234',
+      JSON.stringify({
+        promptTokens: 6000,
+        cachedTokens: 4000,
+        cacheWriteTokens: 0,
+        prefixChanged: true,
+        systemPromptChars: 4400,
+        contextUtilization: 0.0469,
+        ttfbMs: 120,
+      }),
+    );
+    ins.run(
+      'b'.repeat(32),
+      '3'.repeat(16),
+      null,
+      'compaction',
+      'saul.compaction',
+      'ok',
+      now - 2000,
+      900,
+      'sesshash1234',
+      JSON.stringify({
+        compactedCount: 24,
+        savedTokens: 18500,
+        taintCarried: true,
+      }),
+    );
+    ins.run(
+      'b'.repeat(32),
+      '4'.repeat(16),
+      null,
+      'context_prune',
+      'saul.context_prune',
+      'ok',
+      now - 1000,
+      0,
+      'sesshash1234',
+      JSON.stringify({
+        toolName: 'saul_web_lookup',
+        savedBytes: 3120,
+        pruneReason: 'web_lookup_digest',
+      }),
+    );
+  } finally {
+    db.close();
+  }
+
+  const app = await startApp({ token: TOKEN, telemetryDbPath: telDb });
+  try {
+    const res = await fetch(`${app.base}/api/metrics?hours=24`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.kvCache.llmCalls, 2);
+    assert.equal(json.kvCache.totalInputTokens, 10000);
+    assert.equal(json.kvCache.cachedTokens, 6000);
+    assert.equal(json.kvCache.cacheWriteTokens, 200);
+    assert.equal(json.kvCache.cacheHitRate, 0.6);
+    assert.equal(json.kvCache.prefixStableRate, 0.5);
+    assert.equal(json.kvCache.prefixMutations, 1);
+    assert.equal(json.kvCache.avgSystemPromptChars, 4300);
+    assert.equal(json.kvCache.maxContextUtilization, 0.0469);
+    assert.equal(json.kvCache.ttfbMs.sampleCount, 2);
+    assert.equal(json.compaction.count, 1);
+    assert.equal(json.compaction.totalCompactedMessages, 24);
+    assert.equal(json.compaction.totalSavedTokens, 18500);
+    assert.equal(json.compaction.taintCarriedCount, 1);
+    assert.equal(json.contextPrune.count, 1);
+    assert.equal(json.contextPrune.totalSavedBytes, 3120);
+  } finally {
+    await app.stop();
+  }
+});

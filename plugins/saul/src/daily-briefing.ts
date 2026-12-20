@@ -72,11 +72,13 @@ export async function runDailyBriefing(
 
 export function registerSaulDailyBriefing(
   api: OpenClawPluginApi,
-  opts: { timezoneOffsetHours?: number; weatherDeps?: WeatherFetchDeps } = {},
+  opts: { timezoneOffsetHours?: number; weatherDeps?: WeatherFetchDeps; skipSystemPromptRule?: boolean } = {},
 ): void {
-  api.on('before_prompt_build', () => ({
-    appendSystemContext: DAILY_BRIEFING_RULE,
-  }));
+  if (!opts.skipSystemPromptRule) {
+    api.on('before_prompt_build', () => ({
+      appendSystemContext: DAILY_BRIEFING_RULE,
+    }));
+  }
 
   api.registerTool({
     name: DAILY_BRIEFING_TOOL_NAME,
