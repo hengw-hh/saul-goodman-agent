@@ -10,7 +10,8 @@ export type TelemetrySpanKind =
   | 'rag_recall'
   | 'tool_call'
   | 'tts_synth'
-  | 'whatsapp_delivery';
+  | 'whatsapp_delivery'
+  | 'hitl_approval';
 
 export type TelemetrySpanStatus = 'ok' | 'error' | 'fallback' | 'refused';
 
@@ -55,12 +56,16 @@ const TURN_MAX = 256;
  */
 const ALLOWED_ATTR_KEYS = new Set<string>([
   'action',
+  'approvalIdPrefix',
+  'approvalStatus',
   'attachedVoice',
   'audioBytes',
   'audioMs',
   'cacheHit',
   'chatKind',
   'circuitOpen',
+  'decisionChannel',
+  'deduplicated',
   'englishChars',
   'fallbackReason',
   'format',
@@ -72,6 +77,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'marginTo1200',
   'marginTo900',
   'namespaceCount',
+  'ownerOnly',
   'policy',
   'providerModel',
   'reason',
@@ -79,6 +85,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'source',
   'style',
   'taintBlocked',
+  'taintSource',
   'tainted',
   'toolName',
   'top1Score',

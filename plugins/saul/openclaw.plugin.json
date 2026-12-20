@@ -65,6 +65,23 @@
           "voice_only",
           "off"
         ]
+      },
+      "telemetryDbPath": {
+        "type": "string",
+        "minLength": 1
+      },
+      "otlpEndpoint": {
+        "type": "string",
+        "minLength": 1
+      },
+      "approvalDbPath": {
+        "type": "string",
+        "minLength": 1
+      },
+      "approvalTtlMs": {
+        "type": "integer",
+        "minimum": 10000,
+        "maximum": 86400000
       }
     },
     "additionalProperties": false

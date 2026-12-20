@@ -80,7 +80,7 @@ export function refuse(reason: RefusalReason): RememberResult {
 }
 
 const SECRET_PATTERN =
-  /(sk-[A-Za-z0-9]{12,}|api[_-]?key|access[_-]?token|bearer\s+[A-Za-z0-9._-]{12,}|password|passwd|密码|口令|私钥|-----BEGIN)/iu;
+  /(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|AQ\.[A-Za-z0-9._-]{16,}|api[_-]?key|access[_-]?token|bearer\s+[A-Za-z0-9._-]{12,}|password|passwd|密码|口令|私钥|-----BEGIN)/iu;
 const MARKUP_PATTERN = /(<!--|-->|<\/?[a-z][^>]*>|^\s*#{1,6}\s)/iu;
 const PUBLIC_UNSAFE_PATTERN =
   /(\+?\d[\d\s-]{6,}\d|[\w.+-]+@[\w-]+\.[\w.-]+|https?:\/\/|www\.|@g\.us|@s\.whatsapp\.net|whatsapp:|telegram:|kook)/iu;

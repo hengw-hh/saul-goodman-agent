@@ -161,6 +161,8 @@ export function makeOpenClawConfig(
             ttsModel: 'saul-tts',
             ttsVoice: 'saul-v1',
             whatsappVoicePolicy: voicePolicy,
+            approvalDbPath: '/home/node/.openclaw/approvals/saul-approvals.sqlite',
+            approvalTtlMs: 900000,
           },
         },
         ...(enableWhatsApp ? { whatsapp: { enabled: true } } : {}),
@@ -241,6 +243,8 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
   await mkdir(dirname(env), { recursive: true });
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   await mkdir(join(local, 'rag'), { recursive: true, mode: 0o700 });
+  await mkdir(join(local, 'telemetry'), { recursive: true, mode: 0o700 });
+  await mkdir(join(local, 'approvals'), { recursive: true, mode: 0o700 });
 
   const created = [];
   try {
@@ -280,6 +284,7 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_WHATSAPP_ALLOW_FROM: '',
       SAUL_WHATSAPP_VOICE_POLICY: 'adaptive',
       SAUL_WHATSAPP_BLOCKED_SENDERS: '',
+      SAUL_APPROVAL_TTL_MS: '900000',
     };
     await writeNew(
       env,

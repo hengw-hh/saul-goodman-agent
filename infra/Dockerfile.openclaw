@@ -11,7 +11,7 @@ USER root
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /usr/libexec/saul /home/node/.openclaw/workspace /home/node/.openclaw/rag /home/node/.openclaw/telemetry \
+    && mkdir -p /usr/libexec/saul /home/node/.openclaw/workspace /home/node/.openclaw/rag /home/node/.openclaw/telemetry /home/node/.openclaw/approvals \
     && mv /usr/bin/ffmpeg /usr/libexec/saul/ffmpeg.real \
     && mv /usr/bin/ffprobe /usr/libexec/saul/ffprobe.real
 RUN mkdir -p /opt/saul-wa-stage \
@@ -25,6 +25,8 @@ RUN mkdir -p /opt/saul-wa-stage \
     && rm -rf /opt/saul-wa-stage
 COPY --from=builder /src/plugins/saul/dist/index.js /app/dist/extensions/saul/dist/index.js
 COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/saul/dist/index.js.map
+COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js /app/dist/extensions/saul/dist/approvals-runtime.js
+COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js.map /app/dist/extensions/saul/dist/approvals-runtime.js.map
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills

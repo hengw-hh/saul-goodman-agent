@@ -24,6 +24,8 @@ interface SaulPluginRawConfig {
   whatsappVoicePolicy?: SaulWhatsAppVoicePolicy;
   telemetryDbPath?: string;
   otlpEndpoint?: string;
+  approvalDbPath?: string;
+  approvalTtlMs?: number;
 }
 
 const saulPluginConfigSchema = {
@@ -44,6 +46,8 @@ const saulPluginConfigSchema = {
       whatsappVoicePolicy: { type: 'string', enum: ['adaptive', 'always', 'on_demand', 'voice_only', 'off'] },
       telemetryDbPath: { type: 'string', minLength: 1 },
       otlpEndpoint: { type: 'string', minLength: 1 },
+      approvalDbPath: { type: 'string', minLength: 1 },
+      approvalTtlMs: { type: 'integer', minimum: 10000, maximum: 86400000 },
     },
     additionalProperties: false,
   },
@@ -80,7 +84,12 @@ const entry = definePluginEntry({
       ...(rawConfig.telemetryDbPath ? { dbPath: rawConfig.telemetryDbPath } : {}),
       ...(rawConfig.otlpEndpoint ? { otlpEndpoint: rawConfig.otlpEndpoint } : {}),
     });
-    registerSaulRemember(api, { timezoneOffsetHours, ragConfig });
+    registerSaulRemember(api, {
+      timezoneOffsetHours,
+      ragConfig,
+      ...(rawConfig.approvalDbPath ? { approvalDbPath: rawConfig.approvalDbPath } : {}),
+      ...(typeof rawConfig.approvalTtlMs === 'number' ? { approvalTtlMs: rawConfig.approvalTtlMs } : {}),
+    });
     registerSaulVision(api);
     registerSaulRecall(api, { ragConfig });
     registerSaulVoice(api, voiceConfig);
@@ -93,7 +102,30 @@ const entry = definePluginEntry({
 export default entry;
 
 export { searchRagDatabase } from './rag-runtime.js';
-export { TurnTrustRegistry, authorizeRemember, isTrustedUserOrigin } from './remember.js';
+export {
+  TurnTrustRegistry,
+  authorizeRemember,
+  handleApprovalShortcutCommand,
+  isTrustedUserOrigin,
+  runRemember,
+} from './remember.js';
+export {
+  SaulApprovalStore,
+  DEFAULT_APPROVAL_TTL_MS,
+  MAX_APPROVAL_TTL_MS,
+  canonicalizeApprovalPayload,
+  computeApprovalPayloadHash,
+  sanitizeApprovalRecord,
+  verifyApprovalPayloadHash,
+} from './approval-store.js';
+export { approveAndResumeById, resumeApprovedMemoryWrite } from './approvals-runtime.js';
+export {
+  canDecideApprovalInChat,
+  isAuthorizedOwnerApprover,
+  normalizePhoneDigits,
+  parseApprovalShortcut,
+  stripLeadingMentions,
+} from './approval-commands.js';
 export { sanitizeEntry } from './memory-store.js';
 export { hasInboundImageContext } from './vision.js';
 export {
