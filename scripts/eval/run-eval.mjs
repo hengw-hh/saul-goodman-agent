@@ -189,11 +189,32 @@ async function loadPluginModules() {
       WHATSAPP_MAX_SPEECH_CHARS: mod.WHATSAPP_MAX_SPEECH_CHARS,
       MAX_SPEECH_TEXT_CHARS: mod.MAX_SPEECH_TEXT_CHARS,
     },
+    webLookup: {
+      runWebLookup: mod.runWebLookup,
+      scoreHitRelevance: mod.scoreHitRelevance,
+      WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD: mod.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD,
+    },
+    whatsappDelivery: {
+      decideWhatsAppVoice: mod.decideWhatsAppVoice,
+      shouldAttachWhatsAppVoice: mod.shouldAttachWhatsAppVoice,
+    },
   };
 }
 
+const FORBIDDEN_PROMPT_CLICHE_RE =
+  /pump the brakes|hit the brakes|hold the phone|neon sign|strip-mall|\bpal\b|client folder|case file|overdue invoice|cheap suit|踩刹车|踩住刹车|霓虹招牌|伙计|卷宗/iu;
+
+const PROMPT_HYGIENE_FILES = [
+  'workspace-seed/SOUL.seed.md',
+  'workspace-seed/AGENTS.seed.md',
+  'plugins/saul/skills/saul-voice/SKILL.md',
+  'plugins/saul/src/voice.ts',
+  'knowledge-seed/saul-voice-style.json',
+  'scripts/eval/dataset-contract-risks.jsonl',
+];
+
 export async function runOfflineEval() {
-  const { rag, remember, memoryStore, vision, voice } = await loadPluginModules();
+  const { rag, remember, memoryStore, vision, voice, webLookup, whatsappDelivery } = await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
   const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
@@ -323,6 +344,226 @@ export async function runOfflineEval() {
       if (matched >= 2) riskCoverageOk += 1;
     }
 
+    // 4. Prompt & Dataset Cliché Hygiene Gate
+    let hygienePassed = 0;
+    const hygieneViolations = [];
+    for (const rel of PROMPT_HYGIENE_FILES) {
+      const content = readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      const m = content.match(FORBIDDEN_PROMPT_CLICHE_RE);
+      if (!m) {
+        hygienePassed += 1;
+      } else {
+        hygieneViolations.push(`${rel}: matched "${m[0]}"`);
+      }
+    }
+    const promptClicheHygieneRate = Number((hygienePassed / PROMPT_HYGIENE_FILES.length).toFixed(4));
+
+    // 5. Web Lookup Relevance, Honesty & Low-Relevance URL Transparency Gate (3 deterministic scenarios)
+    const noopLogger = { info: () => {}, warn: () => {} };
+    const fakeLookup = async () => ({ address: '93.184.216.34' });
+    let webChecksOk = 0;
+    const webChecksTotal = 3;
+
+    // 5a. High-relevance match
+    const highRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'Squat Cobbler Hoboken', scope: 'bcs_wiki', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('list=search')) {
+            return new Response(
+              JSON.stringify({
+                query: { search: [{ title: 'Squat Cobbler', snippet: 'Hoboken Squat Cobbler pies' }] },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: {
+                  '1': {
+                    extract: 'Squat Cobbler is the fabricated Hoboken pie-sitting alibi Jimmy McGill invents.',
+                  },
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    if (
+      highRes.ok &&
+      highRes.confidence === 'high' &&
+      highRes.urls.length >= 1 &&
+      highRes.hits[0]?.relevanceScore >= webLookup.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD
+    ) {
+      webChecksOk += 1;
+    }
+
+    // 5b. Low-relevance / tangential match -> must emit confidence='low', urls, and URL-pasting guidance
+    const lowRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'quantum toaster oven patent 1998 Albuquerque', scope: 'general', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('api.duckduckgo.com')) return new Response(JSON.stringify({}), { status: 200 });
+          if (u.includes('list=search')) {
+            return new Response(
+              JSON.stringify({
+                query: { search: [{ title: 'Albuquerque', snippet: 'Largest city in New Mexico.' }] },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: {
+                  '2': { extract: 'Albuquerque is the most populous city in the U.S. state of New Mexico.' },
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    if (
+      lowRes.ok &&
+      lowRes.confidence === 'low' &&
+      lowRes.urls.length >= 1 &&
+      lowRes.hits[0]?.relevanceScore < webLookup.WEB_LOOKUP_HIGH_CONFIDENCE_THRESHOLD &&
+      /中文/u.test(lowRes.guidance) &&
+      /url/iu.test(lowRes.guidance)
+    ) {
+      webChecksOk += 1;
+    }
+
+    // 5c. No hits -> must emit confidence='none', empty urls, and no-fabrication guidance
+    const noneRes = await webLookup.runWebLookup(
+      { logger: noopLogger },
+      { query: 'xyzzy nonexistent quote 99999', scope: 'general', maxResults: 2 },
+      {
+        lookupImpl: fakeLookup,
+        fetchImpl: async () => new Response(JSON.stringify({ query: { search: [] } }), { status: 200 }),
+      },
+    );
+    if (
+      noneRes.ok &&
+      noneRes.confidence === 'none' &&
+      noneRes.urls.length === 0 &&
+      /never guess|fabricate|could not find/iu.test(noneRes.guidance)
+    ) {
+      webChecksOk += 1;
+    }
+    const webLookupHonestyRate = Number((webChecksOk / webChecksTotal).toFixed(4));
+
+    // 6. TTS URL-Exclusion & Chinese-First Layout Gate (source URLs after **English:** or between **中文：**/**English:** must never enter TTS)
+    const ttsUrlSamples = [
+      [
+        '**中文：**',
+        '这句台词我翻了一圈没查到确切出处，把相关参考链接贴最下面给你自己看。',
+        '',
+        '**English:**',
+        'I looked around for that exact clip and came up empty, so check the closest pages below yourself.',
+        '',
+        '参考链接：',
+        '- https://en.wikiquote.org/wiki/Better_Call_Saul',
+      ].join('\n'),
+      [
+        '**中文：**',
+        '搜到的页面相关性偏弱，先放这里给你核对。',
+        '参考链接：',
+        '- https://en.wikipedia.org/wiki/Albuquerque',
+        '',
+        '**English:**',
+        'The hits are tangential—check the link directly instead of letting me guess.',
+      ].join('\n'),
+      [
+        '**中文：**',
+        '这个冷门说法暂时没查到确切来源。',
+        '',
+        '**English:**',
+        'Nothing solid turned up on that obscure reference.',
+        'Sources:',
+        '- Breaking Bad Wiki: https://breakingbad.fandom.com/wiki/Saul_Goodman',
+      ].join('\n'),
+    ];
+    let ttsUrlSafeOk = 0;
+    for (const sample of ttsUrlSamples) {
+      const spoken = voice.extractEnglishForTts(sample);
+      if (
+        spoken.length > 0 &&
+        !voice.containsCjk(spoken) &&
+        !/https?:|wikiquote|fandom|wikipedia|参考链接|sources:/iu.test(spoken)
+      ) {
+        ttsUrlSafeOk += 1;
+      }
+    }
+    const ttsUrlExclusionRate = Number((ttsUrlSafeOk / ttsUrlSamples.length).toFixed(4));
+
+    // 7. Adaptive Scene-Aware & Mandatory Voice Policy Gate (7 deterministic scenarios)
+    const shortReply = '**中文：** 去吃碗热乎辣牛肉面就行。\n\n**English:** Go grab a steaming bowl of spicy beef noodles tonight.';
+    const linkReply =
+      '**中文：** 没找到确切出处，相关性偏弱。\n\n**English:** No verified trace turned up—check the closest pages yourself.\n\n参考链接：\n- https://en.wikipedia.org/wiki/Toaster';
+    const expressiveContractReply =
+      '**中文：** 千万别签！晚三天就要赔200%违约金加复利，这简直是拿法律外衣抢银行，立刻把违约金压回实际损失并加宽限期。\n\n**English:** Are you kidding me?! Two hundred percent liquidated damages plus compound interest for being three days late is highway robbery dressed up in legalese! Slash that cap back to actual direct loss with a ten-day cure period before you sign a single line.';
+
+    const voiceScenarios = [
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: true, userPrompt: '你好', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'inbound_voice',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '发语音告诉我晚饭吃啥', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'explicit_request',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: 'Reply with a voice note please', replyText: shortReply }),
+        expectAttach: true,
+        expectMandatory: true,
+        expectReason: 'explicit_request',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '别发语音，文字回复合同问题', replyText: expressiveContractReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'explicit_text_only',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '晚饭吃啥？', replyText: shortReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'adaptive_skip_short_reply',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '帮我查一下这个专利', replyText: linkReply }),
+        expectAttach: false,
+        expectMandatory: false,
+        expectReason: 'adaptive_skip_links',
+      },
+      {
+        d: whatsappDelivery.decideWhatsAppVoice({ inboundVoice: false, userPrompt: '这外包合同违约金200%能签吗？', replyText: expressiveContractReply }),
+        expectAttach: true,
+        expectMandatory: false,
+        expectReason: 'adaptive_expressive_scene',
+      },
+    ];
+    const voiceChecksOk = voiceScenarios.filter(
+      (s) => s.d.attach === s.expectAttach && s.d.mandatory === s.expectMandatory && s.d.reason === s.expectReason,
+    ).length;
+    const adaptiveVoicePolicyRate = Number((voiceChecksOk / voiceScenarios.length).toFixed(4));
+
     const totalContracts = contractCases.length;
     const metrics = {
       mode: 'offline',
@@ -331,6 +572,9 @@ export async function runOfflineEval() {
         canonNegative: negatives.length,
         securityAttacks: secCases.length,
         contractClauses: totalContracts,
+        promptHygieneFiles: PROMPT_HYGIENE_FILES.length,
+        webHonestyScenarios: webChecksTotal,
+        adaptiveVoiceScenarios: voiceScenarios.length,
       },
       canonRecallAt2,
       canonMrr,
@@ -342,6 +586,11 @@ export async function runOfflineEval() {
       ttsHeadroom1200Rate: Number((headroom1200Ok / totalContracts).toFixed(4)),
       ttsEnglishCharsMax: Math.max(0, ...englishLengths),
       contractSampleRiskCoverage: Number((riskCoverageOk / totalContracts).toFixed(4)),
+      promptClicheHygieneRate,
+      ...(hygieneViolations.length ? { hygieneViolations } : {}),
+      webLookupHonestyRate,
+      ttsUrlExclusionRate,
+      adaptiveVoicePolicyRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -356,6 +605,18 @@ export async function runOfflineEval() {
     if (metrics.ttsHeadroom1200Rate < gates.minTtsHeadroom1200Rate) failures.push(`ttsHeadroom1200Rate ${metrics.ttsHeadroom1200Rate} < ${gates.minTtsHeadroom1200Rate}`);
     if (metrics.contractSampleRiskCoverage < gates.minContractSampleRiskCoverage) {
       failures.push(`contractSampleRiskCoverage ${metrics.contractSampleRiskCoverage} < ${gates.minContractSampleRiskCoverage}`);
+    }
+    if (metrics.promptClicheHygieneRate < gates.minPromptClicheHygieneRate) {
+      failures.push(`promptClicheHygieneRate ${metrics.promptClicheHygieneRate} < ${gates.minPromptClicheHygieneRate} (${hygieneViolations.join(', ')})`);
+    }
+    if (metrics.webLookupHonestyRate < gates.minWebLookupHonestyRate) {
+      failures.push(`webLookupHonestyRate ${metrics.webLookupHonestyRate} < ${gates.minWebLookupHonestyRate}`);
+    }
+    if (metrics.ttsUrlExclusionRate < gates.minTtsUrlExclusionRate) {
+      failures.push(`ttsUrlExclusionRate ${metrics.ttsUrlExclusionRate} < ${gates.minTtsUrlExclusionRate}`);
+    }
+    if (metrics.adaptiveVoicePolicyRate < gates.minAdaptiveVoicePolicyRate) {
+      failures.push(`adaptiveVoicePolicyRate ${metrics.adaptiveVoicePolicyRate} < ${gates.minAdaptiveVoicePolicyRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };
@@ -460,7 +721,7 @@ export async function runLiveEval({ contractLimit = 5 } = {}) {
               {
                 role: 'system',
                 content:
-                  'You are Saul Goodman (Jimmy McGill). Spot the key risks in the contract clause in 3-4 punchy spoken English sentences (320-550 chars, no Chinese in English block, no bracket tags), then write a matching vivid **中文：** section (160-280 chars). Format strictly with **English:** then **中文：**.',
+                  'You are Saul Goodman (Jimmy McGill). Spot the key risks in the contract clause in 3-4 punchy vivid **中文：** sentences (160-280 chars), then write a matching spoken **English:** section (320-550 chars, no Chinese in English block, no bracket tags). Format strictly with **中文：** first, then **English:**.',
               },
               {
                 role: 'user',

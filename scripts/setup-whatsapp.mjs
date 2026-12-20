@@ -11,7 +11,7 @@ export const DEFAULT_GROUP_MENTION_PATTERNS = Object.freeze([
 ]);
 const DEFAULT_GROUP_HISTORY_LIMIT = 50;
 const VALID_GROUP_POLICIES = new Set(['open', 'allowlist', 'disabled']);
-const VALID_VOICE_POLICIES = new Set(['always', 'on_demand', 'voice_only', 'off']);
+const VALID_VOICE_POLICIES = new Set(['adaptive', 'always', 'on_demand', 'voice_only', 'off']);
 
 export function normalizeE164(raw) {
   if (typeof raw !== 'string' || !/^\+[1-9]\d{6,14}$/u.test(raw)) throw Error('invalid_e164_number');
@@ -104,7 +104,7 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
     if (opts.voicePolicy !== undefined) {
       config.plugins.entries.saul.config.whatsappVoicePolicy = opts.voicePolicy;
     } else if (!config.plugins.entries.saul.config.whatsappVoicePolicy) {
-      config.plugins.entries.saul.config.whatsappVoicePolicy = 'always';
+      config.plugins.entries.saul.config.whatsappVoicePolicy = 'adaptive';
     }
   }
 
@@ -176,7 +176,7 @@ export async function main(argv = process.argv.slice(2)) {
       o.disable
         ? 'WhatsApp channel disabled.'
         : shouldWrite
-          ? 'WhatsApp configuration updated (strict @mention group gating + default English PTT voice).'
+          ? 'WhatsApp configuration updated (strict @mention group gating + default adaptive English PTT voice).'
           : 'No changes requested.',
     );
   }

@@ -9,7 +9,7 @@ import {
   normalizeVector,
   resolveAllowedNamespaces,
 } from '../src/rag-runtime.js';
-import { runRecall } from '../src/recall.js';
+import { RECALL_RULE, runRecall } from '../src/recall.js';
 import { runRemember, TurnTrustRegistry } from '../src/remember.js';
 
 const noopLogger = {
@@ -268,4 +268,12 @@ test('runRemember automatically archives evicted group bullets to SQLite cold me
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('RECALL_RULE enforces relevance restraint, honesty on empty hits, and isolation', () => {
+  assert.match(RECALL_RULE, /相关性克制/);
+  assert.match(RECALL_RULE, /绝不要把无关的剧集故事硬塞进普通问题/);
+  assert.match(RECALL_RULE, /坦白说没查到/);
+  assert.match(RECALL_RULE, /严禁在回复中提及/);
+  assert.match(RECALL_RULE, /绝不可引用或试探 Owner 私聊记忆/);
 });

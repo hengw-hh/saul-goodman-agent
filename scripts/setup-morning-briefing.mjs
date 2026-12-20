@@ -48,8 +48,8 @@ export function buildBriefingPrompt({ city, timezone = DEFAULT_TZ, textOnly = tr
     `Step 1: Call tool \`${BRIEFING_TOOL_NAME}\` with {"city": ${JSON.stringify(safeCity)}, "timezone": ${JSON.stringify(safeTz)}}. NEVER guess the date, Ganzhi pillar, or temperatures.`,
     `Step 2: ${formatLine}`,
     'Step 3: Output strictly in this scannable two-section layout (about 140-220 words total):',
-    '**English:** 2-3 punchy, upbeat Saul Goodman morning sentences greeting the day with the verified location, real temperature/weather condition, practical gear (umbrella/coat if warranted), and today\'s lucky Wu-Xing outfit color.',
-    '**中文：** 紧接英文输出精炼完整的早安简报，包含：今日公历日期、星期与干支日柱（含五行日主）、实况与今日高低温/天气/降水概率及出行穿衣提醒、以及今日五行穿搭色卡（大吉 / 次吉 / 招财 / 平 / 慎用）。',
+    '**中文：** 先输出精炼完整的早安简报，包含：今日公历日期、星期与干支日柱（含五行日主）、实况与今日高低温/天气/降水概率及出行穿衣提醒、以及今日五行穿搭色卡（大吉 / 次吉 / 招财 / 平 / 慎用）。',
+    '**English:** Immediately follow the Chinese section with 2-3 punchy, upbeat Saul Goodman morning sentences greeting the day with the verified location, real temperature/weather condition, practical gear (umbrella/coat if warranted), and today\'s lucky Wu-Xing outfit color.',
     'Hard rules: If weather.ok is false, state honestly that live weather is temporarily unavailable without fabricating any temperature or forecast, while still giving the verified date and Wu-Xing outfit guide. Do NOT call saul_remember and do NOT mention private MEMORY.md or internal tool names.',
   ].join('\n');
 }

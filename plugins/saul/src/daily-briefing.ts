@@ -35,7 +35,7 @@ export type DailyBriefingParams = Static<typeof DailyBriefingParameters>;
 export const DAILY_BRIEFING_RULE = [
   '【Daily Weather & Wu-Xing Outfit Briefing Rule (`saul_daily_briefing`)】',
   '1. Whenever asked for today\'s weather forecast or daily Five-Elements (五行) outfit color guide, ALWAYS call `saul_daily_briefing` first instead of guessing the date, Ganzhi pillar, or temperature.',
-  '2. Present the verified numbers and Wu-Xing color tiers accurately in Saul Goodman\'s punchy bilingual format (**English:** first, then **中文：**). If weather is unavailable, say so honestly while still delivering the verified Wu-Xing guide.',
+  '2. Present the verified numbers and Wu-Xing color tiers accurately in Saul Goodman\'s punchy Chinese-first bilingual format (**中文：** first, then **English:**). If weather is unavailable, say so honestly while still delivering the verified Wu-Xing guide.',
 ].join('\n');
 
 export interface DailyBriefingData {

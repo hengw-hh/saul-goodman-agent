@@ -15,16 +15,36 @@ import {
 
 export const DELIVERY_BOUNDARY_GLOBAL = '__saulDeliveryBoundaryV1';
 
-export type WhatsAppVoicePolicy = SaulWhatsAppVoicePolicy;
+export type WhatsAppVoicePolicy = 'adaptive' | SaulWhatsAppVoicePolicy;
 
-const VALID_VOICE_POLICIES = new Set<WhatsAppVoicePolicy>(['always', 'on_demand', 'voice_only', 'off']);
+const VALID_VOICE_POLICIES = new Set<WhatsAppVoicePolicy>(['adaptive', 'always', 'on_demand', 'voice_only', 'off']);
 
 export function resolveWhatsAppVoicePolicy(raw?: string): WhatsAppVoicePolicy {
   const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (VALID_VOICE_POLICIES.has(normalized as WhatsAppVoicePolicy)) {
     return normalized as WhatsAppVoicePolicy;
   }
-  return 'always';
+  return 'adaptive';
+}
+
+export interface WhatsAppVoiceDecision {
+  attach: boolean;
+  reason:
+    | 'policy_off'
+    | 'policy_always'
+    | 'inbound_voice'
+    | 'explicit_request'
+    | 'explicit_text_only'
+    | 'policy_voice_only'
+    | 'on_demand_iconic_scene'
+    | 'on_demand_text_skip'
+    | 'adaptive_skip_links'
+    | 'adaptive_skip_structured'
+    | 'adaptive_skip_short_reply'
+    | 'adaptive_skip_neutral_tone'
+    | 'adaptive_iconic_scene'
+    | 'adaptive_expressive_scene';
+  mandatory: boolean;
 }
 
 export interface WhatsAppDeliveryReceipt {
@@ -53,21 +73,111 @@ export interface SaulWhatsAppDeliveryDeps {
   env?: NodeJS.ProcessEnv;
 }
 
+const INBOUND_VOICE_MARKER_RE =
+  /(?:^|\n)\[Audio(?:\s+\d+\/\d+)?\]|\[media attached:\s*[^\]]*(?:audio\/|\.ogg\b|\.opus\b|voice)/iu;
+
+const EXPLICIT_TEXT_ONLY_RE =
+  /(不要发语音|别发语音|不用语音|别用语音|不发语音|只发文字|纯文字|文字回复就行|文字就行|打字回复|no\s+voice|text\s*only|don'?t\s+send\s+(?:a\s+)?voice|without\s+voice|no\s+audio)/iu;
+
 const EXPLICIT_VOICE_REQUEST_RE =
-  /(语音|发语音|用语音|回语音|朗读|念出来|读出来|说出来|听听|听一下|声演|演绎|复刻|名场面|voice\s*note|send\s*(?:me\s*)?(?:a\s*)?voice|speak|read\s*(?:it\s*)?aloud|say\s*it|audio|better call saul|chicanery|lightning bolts)/iu;
+  /(发条?个?语音|来段?个?语音|发语音|语音说|语音回复|语音回答|回我?语音|用语音(?:说|回|讲|念|读|答)|语音播报|说给我听|讲给我听|念给我听|念出来|读出来|说出来|听听你的?声音|听一下声音|开腔|声演|原声演绎|voice\s*note|voice\s*message|voice\s*reply|send\s*(?:me\s*)?(?:a\s*)?(?:voice|audio)|reply\s*(?:with|in)\s*(?:voice|audio)|speak\s*(?:to\s*me|aloud|this|it)|read\s*(?:this|it)?\s*aloud|say\s*(?:this|it)\s*(?:out\s*loud|aloud|in\s*voice)|in\s+saul(?:'s)?\s+voice|audio\s*(?:reply|version|clip))/iu;
+
+const ICONIC_SCENE_REQUEST_RE =
+  /(复刻|演绎|名场面|演一段|台词秀|better call saul\s*(?:commercial|ad)|chicanery|lightning bolts|squat cobbler|cucumber water|bagman)/iu;
+
+const LINKS_BLOCK_RE = /(?:https?:\/\/|参考链接\s*[:：]|^sources?\s*[:：])/imu;
+const LIST_ITEM_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u;
+const EXPRESSIVE_STYLES = new Set(['pitch', 'indignant', 'courtroom', 'empathetic', 'serious', 'whisper']);
+const ADAPTIVE_MIN_ENGLISH_CHARS = 240;
 
 const PROMPT_CACHE_MAX = 512;
 const PROMPT_CACHE_TTL_MS = 15 * 60_000;
 const SETTLED_MAX = 1024;
 const SETTLED_TTL_MS = 30 * 60_000;
 
+export function hasInboundVoiceSignal(inboundVoice: boolean, userPrompt?: string): boolean {
+  if (inboundVoice === true) return true;
+  const prompt = String(userPrompt ?? '');
+  return prompt.length > 0 && INBOUND_VOICE_MARKER_RE.test(prompt);
+}
+
+function isStructuredReply(replyText: string): boolean {
+  if (!replyText) return false;
+  if (replyText.includes('```')) return true;
+  let listLines = 0;
+  for (const line of replyText.split(/\r?\n/u)) {
+    if (LIST_ITEM_LINE_RE.test(line)) {
+      listLines++;
+      if (listLines >= 3) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * WhatsApp outbound voice policy:
- * - Default ('always'): ALWAYS attach Saul's pure-English Opus PTT voice note first, followed by full bilingual text,
- *   for both direct messages and @-mentioned group replies.
- * - 'on_demand': attach voice on inbound voice notes or explicit voice/iconic-scene requests.
- * - 'voice_only': attach voice only when the inbound turn itself was a voice note.
- * - 'off': never attach voice notes (text only).
+ * Deterministic, scene-aware WhatsApp outbound voice policy (zero visible control tags):
+ * - 'off': never attach voice notes.
+ * - 'always': always attach English PTT voice note first, then paired bilingual text.
+ * - Inbound voice note: MANDATORY paired voice + text (unless policy === 'off').
+ * - 'voice_only': attach voice only when inbound turn is a voice note.
+ * - Explicit text-only request: skip voice.
+ * - Explicit voice request: MANDATORY paired voice + text even on short replies.
+ * - 'on_demand': attach voice on iconic scene requests; skip ordinary text.
+ * - Default ('adaptive'): attach voice on iconic scenes or substantive expressive replies (>=240 EN chars);
+ *   skip links/sources, code/structured lists, short replies, and neutral tone.
+ */
+export function decideWhatsAppVoice(params: {
+  inboundVoice: boolean;
+  userPrompt?: string;
+  replyText?: string;
+  policy?: WhatsAppVoicePolicy;
+}): WhatsAppVoiceDecision {
+  const policy = resolveWhatsAppVoicePolicy(params.policy);
+  if (policy === 'off') return { attach: false, reason: 'policy_off', mandatory: false };
+  if (policy === 'always') return { attach: true, reason: 'policy_always', mandatory: true };
+
+  const prompt = String(params.userPrompt ?? '').trim();
+  if (hasInboundVoiceSignal(params.inboundVoice, prompt)) {
+    return { attach: true, reason: 'inbound_voice', mandatory: true };
+  }
+  if (policy === 'voice_only') return { attach: false, reason: 'policy_voice_only', mandatory: false };
+  if (prompt && EXPLICIT_TEXT_ONLY_RE.test(prompt)) {
+    return { attach: false, reason: 'explicit_text_only', mandatory: false };
+  }
+  if (prompt && EXPLICIT_VOICE_REQUEST_RE.test(prompt)) {
+    return { attach: true, reason: 'explicit_request', mandatory: true };
+  }
+  if (policy === 'on_demand') {
+    if (prompt && ICONIC_SCENE_REQUEST_RE.test(prompt)) {
+      return { attach: true, reason: 'on_demand_iconic_scene', mandatory: false };
+    }
+    return { attach: false, reason: 'on_demand_text_skip', mandatory: false };
+  }
+
+  // Adaptive scene-aware policy
+  if (prompt && ICONIC_SCENE_REQUEST_RE.test(prompt)) {
+    return { attach: true, reason: 'adaptive_iconic_scene', mandatory: false };
+  }
+  const replyText = String(params.replyText ?? '').trim();
+  if (replyText && LINKS_BLOCK_RE.test(replyText)) {
+    return { attach: false, reason: 'adaptive_skip_links', mandatory: false };
+  }
+  if (isStructuredReply(replyText)) {
+    return { attach: false, reason: 'adaptive_skip_structured', mandatory: false };
+  }
+  const english = extractEnglishForTts(replyText);
+  if (english.length < ADAPTIVE_MIN_ENGLISH_CHARS) {
+    return { attach: false, reason: 'adaptive_skip_short_reply', mandatory: false };
+  }
+  const style = selectSaulSpeechStyle(replyText);
+  if (EXPRESSIVE_STYLES.has(style)) {
+    return { attach: true, reason: 'adaptive_expressive_scene', mandatory: false };
+  }
+  return { attach: false, reason: 'adaptive_skip_neutral_tone', mandatory: false };
+}
+
+/**
+ * Boolean wrapper over `decideWhatsAppVoice`.
  */
 export function shouldAttachWhatsAppVoice(params: {
   inboundVoice: boolean;
@@ -75,14 +185,7 @@ export function shouldAttachWhatsAppVoice(params: {
   replyText?: string;
   policy?: WhatsAppVoicePolicy;
 }): boolean {
-  const policy = resolveWhatsAppVoicePolicy(params.policy);
-  if (policy === 'off') return false;
-  if (policy === 'always') return true;
-  if (params.inboundVoice) return true;
-  if (policy === 'voice_only') return false;
-  const prompt = String(params.userPrompt ?? '').trim();
-  if (!prompt) return false;
-  return EXPLICIT_VOICE_REQUEST_RE.test(prompt);
+  return decideWhatsAppVoice(params).attach;
 }
 
 function readTextPayload(payload: unknown): string {
@@ -170,14 +273,13 @@ export function createSaulWhatsAppDeliveryBoundary(
         const effectivePolicy = resolveWhatsAppVoicePolicy(
           deps.voicePolicy ?? voiceConfig.whatsappVoicePolicy ?? effectiveEnv.SAUL_WHATSAPP_VOICE_POLICY,
         );
-        const wantVoice =
-          voiceConfig.voiceEnabled !== false &&
-          shouldAttachWhatsAppVoice({
-            inboundVoice: port.inboundVoice,
-            userPrompt: promptHint,
-            replyText,
-            policy: effectivePolicy,
-          });
+        const decision = decideWhatsAppVoice({
+          inboundVoice: port.inboundVoice,
+          userPrompt: promptHint,
+          replyText,
+          policy: effectivePolicy,
+        });
+        const wantVoice = voiceConfig.voiceEnabled !== false && decision.attach;
         const englishOnly = extractEnglishForTts(replyText);
         const englishChars = englishOnly.length;
         const marginTo900 = WHATSAPP_MAX_SPEECH_CHARS - englishChars;
@@ -284,6 +386,8 @@ export function createSaulWhatsAppDeliveryBoundary(
               inboundVoice: port.inboundVoice,
               attachedVoice: voiceState.outcome === 'sent',
               voiceOutcome: voiceState.outcome,
+              voiceReason: decision.reason,
+              voiceMandatory: decision.mandatory,
               englishChars,
               marginTo900,
               marginTo1200,
@@ -306,6 +410,8 @@ export function createSaulWhatsAppDeliveryBoundary(
             inboundVoice: port.inboundVoice,
             attachedVoice: voiceState.outcome === 'sent',
             voiceOutcome: voiceState.outcome,
+            voiceReason: decision.reason,
+            voiceMandatory: decision.mandatory,
             englishChars,
             marginTo900,
             marginTo1200,
@@ -313,7 +419,7 @@ export function createSaulWhatsAppDeliveryBoundary(
           },
         });
         api.logger.info(
-          `saul_whatsapp delivered policy=${effectivePolicy} inboundVoice=${port.inboundVoice} voice=${voiceState.outcome} textSent=true`,
+          `saul_whatsapp delivered policy=${effectivePolicy} inboundVoice=${port.inboundVoice} voice=${voiceState.outcome} voiceReason=${decision.reason} voiceMandatory=${decision.mandatory} textSent=true`,
         );
         return { visibleReplySent: visible };
       };

@@ -27,8 +27,8 @@ services:
       SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
       SAUL_GOOGLE_API_KEY: ${SAUL_GOOGLE_API_KEY:-}
       SAUL_CHAT_PROVIDER: ${SAUL_CHAT_PROVIDER:-gemini}
-      SAUL_CHAT_MODEL: ${SAUL_CHAT_MODEL:-gemini-3.5-flash-lite}
-      SAUL_CHAT_FALLBACK_MODEL: ${SAUL_CHAT_FALLBACK_MODEL:-gemini-3.5-flash}
+      SAUL_CHAT_MODEL: ${SAUL_CHAT_MODEL:-gemini-3.8-flash}
+      SAUL_CHAT_FALLBACK_MODEL: ${SAUL_CHAT_FALLBACK_MODEL:-gemini-3.6-flash,gemini-3.5-flash-lite}
       SAUL_ASR_BRIDGE_ENABLED: ${SAUL_ASR_BRIDGE_ENABLED:-0}
       SAUL_TTS_BRIDGE_ENABLED: ${SAUL_TTS_BRIDGE_ENABLED:-0}
       SAUL_ASR_MODEL: ${SAUL_ASR_MODEL:-qwen-audio-3.0-asr-flash}
@@ -73,7 +73,7 @@ services:
       SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
       SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
-      SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-always}
+      SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-adaptive}
       # Temporarily disabled alongside patch-whatsapp-anti-loop.mjs; uncomment when re-enabling multi-agent anti-loop:
       # SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
       NODE_ENV: production

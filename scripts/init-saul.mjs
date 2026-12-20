@@ -35,7 +35,7 @@ export function makeOpenClawConfig(
     whatsappEnabled = false,
     whatsappAllowFrom = [],
     whatsappGroupPolicy = 'open',
-    whatsappVoicePolicy = 'always',
+    whatsappVoicePolicy = 'adaptive',
   } = {},
 ) {
   const allowFrom = Array.isArray(whatsappAllowFrom)
@@ -45,9 +45,9 @@ export function makeOpenClawConfig(
   const groupPolicy = ['open', 'allowlist', 'disabled'].includes(whatsappGroupPolicy)
     ? whatsappGroupPolicy
     : 'open';
-  const voicePolicy = ['always', 'on_demand', 'voice_only', 'off'].includes(whatsappVoicePolicy)
+  const voicePolicy = ['adaptive', 'always', 'on_demand', 'voice_only', 'off'].includes(whatsappVoicePolicy)
     ? whatsappVoicePolicy
-    : 'always';
+    : 'adaptive';
   return {
     gateway: {
       mode: 'local',
@@ -255,8 +255,8 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_9ROUTER_API_KEY: '',
       SAUL_GOOGLE_API_KEY: '',
       SAUL_CHAT_PROVIDER: 'gemini',
-      SAUL_CHAT_MODEL: 'gemini-3.5-flash-lite',
-      SAUL_CHAT_FALLBACK_MODEL: 'gemini-3.5-flash',
+      SAUL_CHAT_MODEL: 'gemini-3.8-flash',
+      SAUL_CHAT_FALLBACK_MODEL: 'gemini-3.6-flash,gemini-3.5-flash-lite',
       TIMEZONE: 'Asia/Shanghai',
       SAUL_EMBEDDING_BASE_URL: 'http://host.docker.internal:11434/v1',
       SAUL_EMBEDDING_API_KEY: 'ollama',
@@ -278,7 +278,7 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_TTS_FISH_VOICE_ID: '',
       SAUL_WHATSAPP_ENABLED: '0',
       SAUL_WHATSAPP_ALLOW_FROM: '',
-      SAUL_WHATSAPP_VOICE_POLICY: 'always',
+      SAUL_WHATSAPP_VOICE_POLICY: 'adaptive',
       SAUL_WHATSAPP_BLOCKED_SENDERS: '',
     };
     await writeNew(

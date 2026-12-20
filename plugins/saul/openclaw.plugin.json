@@ -59,6 +59,7 @@
       "whatsappVoicePolicy": {
         "type": "string",
         "enum": [
+          "adaptive",
           "always",
           "on_demand",
           "voice_only",

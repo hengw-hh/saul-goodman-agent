@@ -409,10 +409,11 @@ const ENGLISH_WORD_RE = /[A-Za-z]{2,}/u;
 const EN_HEADER_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*/iu;
 const EN_HEADER_ONLY_RE = /^(?:english(?:\s+version|\s+spoken|\s+line)?|en|voice|spoken|saul\s*\(en\)|英文(?:原声|台词|版|口语)?)\s*[:：-]?\s*$/iu;
 const ZH_HEADER_RE = /^(?:中文(?:翻译|对照|版|解析)?|汉语|chinese|zh(?:-cn)?|cn|译文|翻译)\s*[:：-]?\s*/iu;
+const SOURCES_HEADER_RE = /^(?:sources?|references?|links?|further\s+reading|参考链接|相关链接|参考来源|来源)\s*[:：-]?\s*/iu;
 
 /** Strip markdown into plain spoken text. */
-export function stripMarkdownForTts(text) {
-  return String(text ?? '')
+export function stripMarkdownForTts(text, maxChars = VOICE_MAX_TEXT_CHARS) {
+  const out = String(text ?? '')
     .replace(/```[\s\S]*?(```|$)/gu, '\n')
     .replace(/`([^`]*)`/gu, '$1')
     .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
@@ -427,8 +428,8 @@ export function stripMarkdownForTts(text) {
     .replace(/[|#>*_~`]/gu, ' ')
     .replace(/[ \t]+/gu, ' ')
     .replace(/\s*\n\s*/gu, '\n')
-    .trim()
-    .slice(0, VOICE_MAX_TEXT_CHARS);
+    .trim();
+  return Number.isFinite(maxChars) ? out.slice(0, maxChars) : out;
 }
 
 function cleanEnglishSpeechLine(line) {
@@ -454,30 +455,31 @@ function cleanEnglishSpeechLine(line) {
 
 /**
  * Extract pure English spoken speech from bilingual Saul replies.
- * Drops Chinese sections, language headers, stage directions, and any CJK characters.
+ * Supports both Chinese-first and English-first layouts, and drops Chinese sections,
+ * trailing source/reference link blocks, language headers, stage directions, and any CJK characters.
  */
 export function extractEnglishForTts(text) {
-  const cleaned = stripMarkdownForTts(text);
+  const cleaned = stripMarkdownForTts(text, Infinity);
   if (!cleaned) return '';
   const lines = cleaned.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
   const pureEnglishLines = [];
-  let inChineseSection = false;
+  let inNonSpeechSection = false;
   for (const originalLine of lines) {
-    if (ZH_HEADER_RE.test(originalLine)) {
-      inChineseSection = true;
+    if (ZH_HEADER_RE.test(originalLine) || SOURCES_HEADER_RE.test(originalLine)) {
+      inNonSpeechSection = true;
       continue;
     }
     if (EN_HEADER_ONLY_RE.test(originalLine)) {
-      inChineseSection = false;
+      inNonSpeechSection = false;
       continue;
     }
     let line = originalLine;
     if (EN_HEADER_RE.test(line)) {
-      inChineseSection = false;
+      inNonSpeechSection = false;
       line = line.replace(EN_HEADER_RE, '').trim();
       if (!line) continue;
     }
-    if (inChineseSection) {
+    if (inNonSpeechSection) {
       continue;
     }
     if (!CJK_CHAR_RE.test(line) && ENGLISH_WORD_RE.test(line)) {
@@ -488,9 +490,24 @@ export function extractEnglishForTts(text) {
   let result = pureEnglishLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
   if (!result) {
     const fallbackLines = [];
+    let inFallbackNonSpeech = false;
     for (const originalLine of lines) {
-      if (ZH_HEADER_RE.test(originalLine)) break;
-      const normalized = cleanEnglishSpeechLine(originalLine.replace(EN_HEADER_RE, ''));
+      if (ZH_HEADER_RE.test(originalLine) || SOURCES_HEADER_RE.test(originalLine)) {
+        inFallbackNonSpeech = true;
+        continue;
+      }
+      if (EN_HEADER_ONLY_RE.test(originalLine)) {
+        inFallbackNonSpeech = false;
+        continue;
+      }
+      let line = originalLine;
+      if (EN_HEADER_RE.test(line)) {
+        inFallbackNonSpeech = false;
+        line = line.replace(EN_HEADER_RE, '').trim();
+        if (!line) continue;
+      }
+      if (inFallbackNonSpeech) continue;
+      const normalized = cleanEnglishSpeechLine(line);
       if (normalized && ENGLISH_WORD_RE.test(normalized)) fallbackLines.push(normalized);
     }
     result = fallbackLines.join(' ').replace(/\s{2,}/gu, ' ').trim();
