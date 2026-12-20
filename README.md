@@ -18,7 +18,7 @@ All model routes are isolated behind logical 9Router aliases or OpenAI-compatibl
 
 | Capability | Logical Alias / Route | Default Model / Engine | Notes |
 | --- | --- | --- | --- |
-| Primary Chat | `saul-chat` | Google AI Studio `gemini-3.8-flash` (pinned; optional fallback via `SAUL_CHAT_FALLBACK_MODEL`) | Fast bilingual persona dialogue |
+| Primary Chat | `saul-chat` | Google AI Studio `gemini-3.8-flash` (exception fallback `gemini-3.6-flash` -> `gemini-3.5-flash-lite`) | Fast bilingual persona dialogue |
 | Vision (Image / Contract Review) | `saul-vision` | DashScope `qwen3-vl-plus` | Grounded text/clause extraction; turns auto-tainted |
 | Speech-to-Text (ASR) | `saul-asr` | DashScope `qwen-audio-3.0-asr-flash` | Multipart bridge + LRU cache + 8-way concurrency cap |
 | Expressive Voice (TTS) | `saul-tts` (`saul-v1`) | Fish Audio S3 (`s3-pro-free` -> `s3-pro` -> `speech-1.6`) | Pure English audio + ASR-verified S3 acting cues |

@@ -146,6 +146,21 @@ async function ensureAlias(baseUrl, authHeaders, { alias, model }, fetchImpl) {
   return { alias, model };
 }
 
+const DEFAULT_CHAT_MODEL = 'gemini-3.8-flash';
+const DEFAULT_CHAT_FALLBACK_MODELS = 'gemini-3.6-flash,gemini-3.5-flash-lite';
+
+export function parseChatFallbackModels(rawFallback) {
+  const raw = usable(rawFallback);
+  if (raw && /^(?:none|off|false|disabled)$/iu.test(raw)) return [];
+  const source = raw || DEFAULT_CHAT_FALLBACK_MODELS;
+  const models = [];
+  for (const part of source.split(',')) {
+    const clean = usable(part).replace(/^gemini\//iu, '');
+    if (clean && !models.includes(clean)) models.push(clean);
+  }
+  return models;
+}
+
 export async function provisionSpeech({
   envPath = join(ROOT, 'infra', '.env'),
   envOverrides = {},
@@ -170,8 +185,8 @@ export async function provisionSpeech({
   // 0. Primary Chat provider (`saul-chat` -> Google AI Studio native `gemini` using x-goog-api-key header, never ?key=).
   const googleKey = usable(env.SAUL_GOOGLE_API_KEY);
   const chatProvider = usable(env.SAUL_CHAT_PROVIDER) || 'gemini';
-  const chatModel = usable(env.SAUL_CHAT_MODEL) || 'gemini-3.8-flash';
-  const chatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL) || '';
+  const chatModel = usable(env.SAUL_CHAT_MODEL) || DEFAULT_CHAT_MODEL;
+  const chatFallbacks = parseChatFallbackModels(env.SAUL_CHAT_FALLBACK_MODEL);
   if (googleKey && chatProvider === 'gemini') {
     summary.providers.push(
       await ensureProvider(
@@ -185,7 +200,7 @@ export async function provisionSpeech({
         fetchImpl,
       ),
     );
-    const comboModels = [...new Set([`gemini/${chatModel}`, ...(chatFallback ? [`gemini/${chatFallback}`] : [])])];
+    const comboModels = [...new Set([`gemini/${chatModel}`, ...chatFallbacks.map((m) => `gemini/${m}`)])];
     summary.combos.push(
       await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', models: comboModels }, fetchImpl),
     );

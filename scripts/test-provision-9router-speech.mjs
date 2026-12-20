@@ -87,7 +87,11 @@ test('provisionSpeech registers Google AI Studio chat, ASR/TTS bridges, Fish Aud
   assert.equal(first.providers.length, 5);
   assert.equal(first.providers.every((p) => p.action === 'created'), true);
   assert.equal(first.combos[0].action, 'updated');
-  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash']);
+  assert.deepEqual(combos[0].models, [
+    'gemini/gemini-3.8-flash',
+    'gemini/gemini-3.6-flash',
+    'gemini/gemini-3.5-flash-lite',
+  ]);
   assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
   assert.equal(aliases['saul-asr'], 'selfhosted-stt/qwen-audio-3.0-asr-flash');
   assert.equal(aliases['saul-tts'], 'selfhosted-tts/saul-tts/saul-v1');
@@ -167,5 +171,20 @@ test('provisionSpeech honors an explicit SAUL_CHAT_FALLBACK_MODEL env override c
   });
   assert.equal(res.combos[0].action, 'updated');
   assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash', 'gemini/gemini-2.5-flash']);
+  assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
+
+  // Explicit "none" disables fallback cleanly for strict single-model pinning.
+  const pinned = await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides: {
+      NINE_ROUTER_INITIAL_PASSWORD: 'admin-password-secret',
+      SAUL_GOOGLE_API_KEY: fakeGoogleKey,
+      SAUL_CHAT_FALLBACK_MODEL: 'none',
+    },
+    fetchImpl: mockFetch,
+    log: () => {},
+  });
+  assert.equal(pinned.combos[0].action, 'updated');
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash']);
   assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
 });
