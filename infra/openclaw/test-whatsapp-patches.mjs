@@ -34,12 +34,14 @@ test('whatsapp-plan detects inbound voice signals and uses Chinese-first fallbac
   assert.ok(!src.includes('伙计'));
 
   const seenInboundVoice = [];
+  const seenInboundText = [];
   const sentTexts = [];
   const prevBoundary = globalThis.__saulDeliveryBoundaryV1;
   globalThis.__saulDeliveryBoundaryV1 = {
     version: 1,
     createWhatsAppPlan(port) {
       seenInboundVoice.push(port.inboundVoice);
+      seenInboundText.push(port.inboundText);
       return {
         dispatcherOptions: {},
         delivery: {},
@@ -94,8 +96,17 @@ test('whatsapp-plan detects inbound voice signals and uses Chinese-first fallbac
     createPlan({ ...base, inbound: { isVoice: true } });
     createPlan({ ...base, inbound: {}, context: { MediaType: 'audio/mp4' } });
     createPlan({ ...base, inbound: {}, context: { Transcript: 'hello saul' } });
-    const plan = createPlan({ ...base, inbound: { media: [{ kind: 'image', contentType: 'image/jpeg' }] } });
-    assert.deepEqual(seenInboundVoice, [true, true, true, true, true, true, true, false]);
+    createPlan({ ...base, inbound: { context: { transcript: 'voice transcript on inbound' } } });
+    const plan = createPlan({
+      ...base,
+      inbound: {
+        media: [{ kind: 'image', contentType: 'image/jpeg' }],
+        message: { rawBody: '@Saul 发语音说说', body: '[Chat messages since your last reply]\nAlice: 别发语音\n@Saul 发语音说说' },
+      },
+      context: { Body: '[Chat messages since your last reply]\nAlice: 别发语音\n@Saul 发语音说说' },
+    });
+    assert.deepEqual(seenInboundVoice, [true, true, true, true, true, true, true, true, false]);
+    assert.equal(seenInboundText.at(-1), '@Saul 发语音说说');
     plan.finalize({});
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(sentTexts.length, 1);

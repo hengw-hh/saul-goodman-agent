@@ -16,8 +16,17 @@ function createWhatsAppReplyPlan(params) {
     params.inbound?.isVoice === true ||
     params.inbound?.ptt === true ||
     /^audio\//iu.test(String(params.context?.MediaType ?? '')) ||
-    (typeof params.context?.Transcript === 'string' && params.context.Transcript.trim().length > 0);
-  const inboundText = params.inbound?.event?.text ?? params.inbound?.body ?? params.context?.Body ?? '';
+    (typeof params.context?.Transcript === 'string' && params.context.Transcript.trim().length > 0) ||
+    (typeof params.inbound?.context?.transcript === 'string' && params.inbound.context.transcript.trim().length > 0);
+  const inboundText =
+    params.inbound?.message?.rawBody ??
+    params.inbound?.message?.commandBody ??
+    params.context?.RawBody ??
+    params.context?.CommandBody ??
+    params.inbound?.event?.text ??
+    params.inbound?.body ??
+    params.context?.Body ??
+    '';
   const sessionKeyValue = String(sessionKey ?? '');
   let typingStop;
   let voiceLease;
