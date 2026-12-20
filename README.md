@@ -1,8 +1,52 @@
 # Better Call Saul — Saul Goodman Multimodal AI Agent
 
-A self-hosted, security-hardened **Saul Goodman (Jimmy McGill)** multimodal AI agent built on **OpenClaw**, **9Router**, **Node 24 (`node:sqlite`)**, and a zero-dependency **Saul Web Console**.
+A self-hosted, security-hardened **Saul Goodman (Jimmy McGill)** multimodal AI agent built on **OpenClaw**, **9Router**, **Node 24 (`node:sqlite`)**, a dual-mode **Hybrid RAG MCP Server**, and a zero-dependency **Saul Web Console**.
 
-Designed around strict credential isolation, deterministic anti-prompt-injection boundaries, bilingual English-primary expressive voice delivery, hybrid local RAG, lightweight OpenTelemetry observability, and automated CI/Eval quality gates.
+Designed around strict credential isolation, deterministic anti-prompt-injection boundaries upgraded with an owner-only **Human-in-the-Loop (HITL) approval state machine**, Chinese-first bilingual replies with **adaptive English voice delivery**, a standard single-writer **MCP Server** for hybrid local RAG, lightweight OpenTelemetry observability, and automated CI/Eval quality gates.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  WA["WhatsApp Channel\n(Owner Allowlist DM / @mention Group)"] --> OC
+  WEB["Saul Web Console (:18800)\nChat · Voice · Metrics · HITL Approval Cards"] --> OC
+  WEB -. "Same-Origin + Token\n/api/approvals" .-> ADB
+  WEB -. "Read-Only\n/api/metrics" .-> TDB
+  EXT["External MCP Clients\n(Claude / Cursor / Orca / OpenClaw MCP)"] -- "stdio (canon_readonly)" --> MCP
+
+  OC["OpenClaw 2026.9.4 (:18799)\n@saul/plugin (saul_remember · saul_recall · saul_web_lookup · saul_daily_briefing)"]
+  OC --> NR["9Router 0.6.1 (:20138)\nIsolated Upstream Keys · ASR/TTS Bridges"]
+  OC -- "TurnTrust -> HITL" --> ADB[("saul-approvals.sqlite\nWAL · Owner-Only CAS")]
+  OC -- "W3C Spans (Zero PII)" --> TDB[("saul-telemetry.sqlite\nRolling 7d / 10k Spans")]
+  OC -- "embedded (default)" --> RDB[("saul-rag.sqlite\nFTS5 + Float32 Vectors")]
+  OC -. "optional ragBackend='mcp'\nLoopback Streamable HTTP (:20145)" .-> MCP
+
+  MCP["packages/saul-rag-mcp\nSingle-Writer RagEngine (stdio + Loopback HTTP)"] --> RDB
+  ING["scripts/rag/ingest.mjs\n(--mcp-url online / --reindex offline)"] -. "rag_upsert (scoped_full)" .-> MCP
+  MCP --> OLL["Ollama (:11434)\nbge-m3 1024-dim Embeddings"]
+  OC --> OLL
+
+  NR --> GEM["Google AI Studio\ngemini-3.8-flash (+2-tier fallback)"]
+  NR --> VLM["DashScope\nqwen3-vl-plus / qwen-audio-3.0-asr-flash"]
+  NR --> FISH["Fish Audio S3\ns3-pro-free -> s3-pro -> speech-1.6"]
+  TDB -. "Optional OTLP/HTTP" .-> JGR["Jaeger (:16686)\nOpt-in Profile"]
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Role |
+| --- | --- | --- |
+| **Runtime & Packaging** | Node.js 24 (`node:sqlite`, `node:http`, `fetch`), TypeScript 5.9, `esbuild`, `pnpm@11.19.0` workspaces | Zero C++ native compilation across Windows host & Linux Docker containers |
+| **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`) | Native tools, lifecycle hooks, `TurnTrust` -> HITL approval, adaptive WhatsApp delivery |
+| **Model & Speech Gateway** | 9Router `0.6.1` (`infra/9router/`), `FFmpeg` | Upstream API key isolation, fallback routing, native ASR/TTS HTTP bridges & Opus `-3dB` transcoding |
+| **MCP Server** | `@saul/rag-mcp` (`packages/saul-rag-mcp/`), `@modelcontextprotocol/sdk@1.30.0`, `zod@4.4.3` | Dual-mode (`stdio` + Loopback Streamable HTTP) single-writer hybrid RAG server |
+| **Isolated Storage** | 3 separate SQLite WAL DBs (`.local/rag/`, `.local/approvals/`, `.local/telemetry/`) + Markdown memory | Strict separation of RAG vectors, HITL approvals, telemetry spans, and human-readable `MEMORY.md` |
+| **Web Console** | Zero-dependency Node 24 HTTP server + vanilla DOM UI (`apps/saul-web/`) | Local chat, voice I/O, `📊 观测` metrics dashboard, and safe-DOM HITL approval cards |
+| **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | Deterministic offline eval regression gates, secret/privacy scanners, BuildKit Docker dry-runs |
 
 ---
 
@@ -10,40 +54,74 @@ Designed around strict credential isolation, deterministic anti-prompt-injection
 
 ### 1. Multimodal Gateway & Anti-Theft Isolation (`infra/9router/`)
 - **Zero-trust key isolation**: Upstream provider API keys live exclusively inside the `nine-router` container (`REQUIRE_API_KEY=true`, fail-closed admin password enforcement, automatic stdout/stderr credential redaction for `Bearer`, `x-goog-api-key`, `AIza`, `AQ.`, and `sk-`). The `openclaw` container never holds upstream provider keys.
-- **Loopback-only exposure**: Host ports bind strictly to `127.0.0.1` (`20138` 9Router, `18799` OpenClaw Gateway, `18800` Saul Web UI) with `cap_drop` and `no-new-privileges:true`.
-- **Native speech bridges (`asr-bridge.mjs`, `tts-bridge.mjs`)**: Zero external JS audio libraries—pure Node 24 HTTP + `FFmpeg` transcoding (`16kHz` mono WAV for ASR; `32kbps` Ogg Opus with RFC 7845 `-3dB` lossless header gain and 64-bin WhatsApp amplitude waveforms for TTS), LRU caching, request coalescing, bounded concurrency queues, circuit-breaker fallback (`s3-pro-free` -> `s3-pro` -> `speech-1.6`), and cumulative P50/P95 `/healthz` metrics.
+- **Loopback-only exposure**: Host ports bind strictly to `127.0.0.1` (`20138` 9Router, `18799` OpenClaw Gateway, `18800` Saul Web UI, optional `20145` RAG MCP HTTP) with `cap_drop` and `no-new-privileges:true`.
+- **Native speech bridges (`asr-bridge.mjs`, `tts-bridge.mjs`)**: Pure Node 24 HTTP + `FFmpeg` transcoding (`16kHz` mono WAV for ASR; `32kbps` Ogg Opus with RFC 7845 `-3dB` lossless header gain and 64-bin WhatsApp amplitude waveforms for TTS), LRU caching, request coalescing, bounded concurrency queues, circuit-breaker fallback (`s3-pro-free` -> `s3-pro` -> `speech-1.6`), and cumulative P50/P95 `/healthz` metrics.
 
 ### 2. Portable Model Matrix
-All model routes are isolated behind logical 9Router aliases or OpenAI-compatible endpoints for effortless migration:
+All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoints for effortless migration:
 
 | Capability | Logical Alias / Route | Default Model / Engine | Notes |
 | --- | --- | --- | --- |
-| Primary Chat | `saul-chat` | Google AI Studio `gemini-3.8-flash` (exception fallback `gemini-3.6-flash` -> `gemini-3.5-flash-lite`) | Fast bilingual persona dialogue |
-| Vision (Image / Contract Review) | `saul-vision` | DashScope `qwen3-vl-plus` | Grounded text/clause extraction; turns auto-tainted |
+| Primary Chat | `saul-chat` | `gemini/gemini-3.8-flash` -> fallback `gemini/gemini-3.6-flash` -> `gemini/gemini-3.5-flash-lite` | Two-tier independent-backend exception fallback (avoids co-scheduling same-upstream aliases); set `SAUL_CHAT_FALLBACK_MODEL=none` or `off` to disable |
+| Vision (Image / Contract Review) | `saul-vision` | DashScope `qwen3-vl-plus` | Grounded text/clause extraction; turns auto-tainted (`vision_image`) |
 | Speech-to-Text (ASR) | `saul-asr` | DashScope `qwen-audio-3.0-asr-flash` | Multipart bridge + LRU cache + 8-way concurrency cap |
 | Expressive Voice (TTS) | `saul-tts` (`saul-v1`) | Fish Audio S3 (`s3-pro-free` -> `s3-pro` -> `speech-1.6`) | Pure English audio + ASR-verified S3 acting cues |
 | Embeddings (RAG) | `SAUL_EMBEDDING_BASE_URL` | Local Ollama `bge-m3` (`1024`-dim) | Swappable to any OpenAI-compatible `/v1/embeddings` |
 
-### 3. WhatsApp Channel Engineering (`infra/openclaw/`, `plugins/saul/src/whatsapp-delivery.ts`)
-- **Strict access & group gating**: E.164 owner DM allowlist and strict `@mention`-only group replies.
-- **Image burst & HD dual-upload deduplication**: Collapses WhatsApp's paired standard+HD uploads into the highest-resolution frame and batches multi-image album bursts cleanly (`patch-whatsapp-image-burst.mjs`).
-- **Voice lease state machine & ingress queue**: Per-session serialized ingress with a 3-second voice-recording presence lease and automatic timeout cleanup (`whatsapp-voice-lease.mjs`, `patch-whatsapp-voice-lifecycle.mjs`).
-- **Synchronized paired delivery**: Completes English Opus PTT synthesis + 64-bin waveform generation before sending, then dispatches voice note and vivid bilingual text back-to-back with transient socket retry and automatic `text_fallback`.
-- **Clean expressive audio**: Downstream Fish Audio S3 acting cues are verified against ASR to prevent spoken tag leaks, while visible chat text stays 100% free of bracketed tags or Markdown artifacts.
+### 3. Conversational Quality, Bilingual Layout & Adaptive WhatsApp Voice (`plugins/saul/src/`, `infra/openclaw/`)
+- **Anti-cliché persona & relevance honesty**:
+  - System rules and prompt hygiene gates prevent repetitive catchphrases and force scene-personalized answers.
+  - `saul_web_lookup` performs deterministic relevance scoring (`confidence: 'high' | 'low' | 'none'`). On no-hits it states honestly that nothing was found instead of fabricating; on low-confidence hits it appends `参考链接：` with full URLs after the Chinese block, while `extractEnglishForTts()` strictly strips URLs and CJK characters so TTS never reads URLs aloud.
+- **Chinese-first bilingual layout & dynamic length**:
+  - Every reply follows `**中文：**` first and `**English:**` second.
+  - Dynamic length adapts to complexity: **1–2 sentences** for simple questions, greetings, or quick facts (reducing unnecessary reasoning token overhead and latency) vs **3–5 sentences** for complex legal risk analysis, contract reviews, or iconic scene storytelling—keeping English output well inside TTS 900/1200-char headroom.
+- **Adaptive WhatsApp voice (`SAUL_WHATSAPP_VOICE_POLICY=adaptive`, default)**:
+  - Code-level deterministic routing (`decideWhatsAppVoice`): inbound voice notes (including `inbound.context.transcript`), explicit voice requests, and natural complaints like `怎么不发语音了` / `为什么不发语音了` **mandatorily** trigger synchronized paired English Opus PTT voice + bilingual text delivery. Short neutral answers, link-heavy responses, and structured replies skip TTS for faster turnaround, while expressive scenes attach voice automatically.
+  - **Group history isolation (`rawBody` + `extractCurrentTurnPrompt`)**: `whatsapp-plan.js` prefers `inbound.message.rawBody` / `commandBody` over history-wrapped `Body`, and `whatsapp-delivery.ts` strips `[Chat messages since ...]` and `[Replied message ...]` wrappers so earlier group history never poisons current-turn voice intent. Voice decisions emit sanitized `voiceReason` and `voiceMandatory` telemetry attributes.
+  - **Transport hardening**: Strict E.164 owner DM allowlist + `@mention`-only group gating, HD dual-upload & multi-image album burst deduplication (`patch-whatsapp-image-burst.mjs`), per-session serialized ingress with 3-second voice-recording presence lease (`whatsapp-voice-lease.mjs`), and transient socket retry with `text_fallback`.
 
-### 4. Hybrid Local RAG & `TurnTrust` Security Guard (`plugins/saul/src/`)
-- **Zero-dependency hybrid search**: Built on Node 24's `node:sqlite` combining `FTS5` BM25 + L2-normalized `Float32Array` vector cosine similarity, strict similarity thresholds, 60-day cold-memory half-life decay, and ironclad namespace isolation (`canon`, `private:owner`, `group:<sha256>`).
-- **Deterministic anti-prompt-injection (`TurnTrustRegistry`)**: Any turn that ingests an image/screenshot (`vision.ts`), executes a controlled SSRF-guarded web lookup (`saul_web_lookup`), or runs external/recall tools is automatically tainted—blocking `saul_remember` from persisting untrusted third-party instructions into `MEMORY.md` or group session files. `sanitizeEntry` additionally rejects secrets, HTML/markup, and public PII.
+### 4. `TurnTrust` -> Owner-Only HITL Approval State Machine (`plugins/saul/src/approval-*.ts`, `apps/saul-web/`, `scripts/saul-approvals.mjs`)
+- **Persistent SQLite state machine**: Isolated SQLite database at `.local/approvals/saul-approvals.sqlite` (container mount `/home/node/.openclaw/approvals/saul-approvals.sqlite`, `WAL`, `synchronous=FULL`, `busy_timeout=2000`; strictly separate from `saul-telemetry.sqlite` and blocked from Git by `.gitignore` + `check-privacy-boundary.mjs`).
+- **Lifecycle & tamper resistance**: `pending -> approved | rejected | cancelled | expired -> resumed | resume_failed`. Uses human-friendly Crockford Base32 IDs (`SA-XXXXX`, excluding ambiguous `0/O/1/I/L/U`), default 15-minute TTL (`SAUL_APPROVAL_TTL_MS`), same-session same-payload pending deduplication, constant-time SHA-256 `payload_hash` verification, and atomic SQLite CAS (`WHERE id=? AND status='pending' AND expires_at > ?`) to block replay and double execution.
+- **Non-bypassable security redlines**:
+  - Permission/origin checks (`private_requires_owner_direct`, `public_requires_owner`, `untrusted_turn`, `workspace_unavailable`) and `sanitizeEntry()` (hardened for `sk-`, `AIza`, `AQ.`, passwords, markup injection, >300 chars, and group PII) execute **before** enqueueing—violations still hard-refuse immediately with 0 DB rows created.
+  - Only clean `tainted_turn` writes (`vision_image`, `web_lookup`, `rag_recall`, `external_tool`) suspend to `pending_approval`. Resuming via the standalone zero-OpenClaw-dependency bundle (`dist/approvals-runtime.js`) re-verifies `payload_hash` and re-runs `sanitizeEntry()`, executes only that exact payload, **never untaints the session**, and provides **zero `allow-always` backdoor**.
+- **Ironclad Owner Allowlist Rule**:
+  - Every approval record (private & public, DM & group) hardcodes `owner_required = 1` (no group self-approve branch).
+  - WhatsApp shortcut commands (`批准/同意/确认/approve/拒绝/reject/取消/cancel SA-XXXXX`) enforce code-level verification of `senderIsOwner === true` **and** normalized E.164/JID match against `channels.whatsapp.allowFrom` (failing closed when missing, ignoring display names/nicknames, consuming `inbound_claim` provenance once per turn to prevent cross-turn privilege leakage).
+  - Non-allowlist attempts hard-refuse **without mutating SQLite** (status remains `pending`) and emit sanitized `hitl_approval` audit spans (`reason: unauthorized_approver`, zero phone numbers). Group chats can never decide `private` approvals (`group_cannot_decide_private`).
+- **Three deterministic approval surfaces**:
+  1. **WhatsApp / Chat shortcut commands**: Reply `批准 SA-XXXXX` or `拒绝 SA-XXXXX` (with optional `@Saul` / `@索尔` prefix in group chats).
+  2. **Saul Web Console cards (`apps/saul-web/`)**: Same-origin + Gateway Token authenticated `GET /api/approvals?status=pending`, `POST /api/approvals/:id/approve`, and `POST /api/approvals/:id/reject` with safe-DOM approval cards (zero `innerHTML`, live TTL countdown, taint/scope badges).
+  3. **Ops CLI (`scripts/saul-approvals.mjs`)**: `pnpm approvals list | approve <SA-XXXXX> | reject <SA-XXXXX> | prune` with sanitized output.
 
-### 5. Scheduled Proactive Daily Morning Briefing (`saul_daily_briefing`)
+### 5. Dual-Mode Hybrid RAG MCP Server (`packages/saul-rag-mcp/`)
+- **Single-writer unified engine (`RagEngine`)**: Consolidates hybrid FTS5 BM25 + L2-normalized `Float32Array` vector cosine search (`0.78` vector / `0.22` FTS5 + 60-day cold-memory half-life decay) behind a single persistent WAL connection (`busy_timeout=3000`), an in-process serialized write queue, a shared 128-entry Embedding LRU cache, model/dimension compatibility guards, and raw-text fallback persistence when Embedding is offline. Eliminates cross-OS Windows NTFS / Linux Docker WAL `-shm` lock contention while keeping `saul-telemetry.sqlite` and `saul-approvals.sqlite` completely separate.
+- **Minimal dependencies**: Only `@modelcontextprotocol/sdk@1.30.0` and `zod@4.4.3`, reusing Node 24 native `node:sqlite` and `node:http` with zero C++ compilation.
+- **Dual transports**:
+  - **`--transport stdio` (default)**: Zero open ports, stderr-only logging, drop-in ready for OpenClaw `mcp`, Claude Desktop, Cursor, and Orca.
+  - **`--transport http --host 127.0.0.1 --port 20145`**: Loopback-only Streamable HTTP enforcing loopback bind validation, mandatory Bearer token (`SAUL_RAG_MCP_TOKEN`, `timingSafeEqual`, `401` on failure), loopback `Host` header validation against DNS rebinding (`403`), and loopback `Origin` checks (`403`).
+- **Protocol-level namespace isolation (`SAUL_RAG_MCP_SCOPE_MODE`)**:
+  - **`canon_readonly` (default for external clients)**: Hard-locks reads to public `canon`, hides `rag_upsert` and `rag_forget` from `tools/list`, refuses any `private:owner` or `group:*` request (`scope_denied`), and limits `rag_stats` counts strictly to `canon`.
+  - **`scoped_full` (internal trusted callers with token)**: Exposes `rag_search`, `rag_upsert`, `rag_forget`, and `rag_stats`, strictly validating namespace allowlist patterns (`canon`, `private:owner`, `group:<16hex>`) and forbidding `rag_forget` on `canon`.
+  - **Read-only Resources**: `saul-rag://meta` (index health & model/dim status) and `saul-rag://canon/scenes` (public `canon` catalog only—never private or group memories).
+- **Smooth dual-track adoption**:
+  - `@saul/plugin` keeps `saul_recall` and `saul_remember` unchanged and adds `ragBackend: 'embedded' | 'mcp'` (default `'embedded'` for zero regression), forwarding via a zero-dep Streamable HTTP MCP client (`rag-mcp-client.ts`) while still computing isolated namespaces exclusively inside host `OpenClawPluginToolContext`.
+  - `scripts/rag/ingest.mjs` adds online single-writer `--mcp-url` ingestion (`rag_upsert`, no local SQLite write handle) alongside offline direct `--reindex`.
+
+### 6. Scheduled Proactive Daily Morning Briefing (`saul_daily_briefing`)
 - Combines live **Open-Meteo** weather (with DNS-level SSRF private-IP blocking and graceful fallback) with a deterministic offline **Gregorian-to-Ganzhi Five-Elements (五行)** 5-tier outfit color guide, scheduled via OpenClaw exact cron (`pnpm briefing:setup`).
 
-### 6. Lightweight Observability, Automated Eval & CI/CD Gate
-- **Lightweight AI Observability (`< 15 MB` overhead, zero PII)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) with strict allowlist attribute sanitization (never stores prompts, dialogue, phone numbers, or keys), non-blocking rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), read-only same-origin Web UI dashboard (`GET /api/metrics` + `📊 观测`), and an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`, disabled by default).
-- **Offline + Live Eval Suite (`scripts/eval/`)**:
-  - `pnpm eval:offline`: 100% deterministic CI gate evaluating 30 canon + 10 negative queries (`Recall@2`, `MRR`, `FPR <= 5%`), 15 prompt-injection/escalation attacks (`100%` block rate), and 10 synthetic contract clauses (bilingual + TTS 900/1200 headroom & zero-CJK guard) against `baseline.json`.
+### 7. Lightweight Observability, Automated Eval & CI/CD Gates
+- **Lightweight AI Observability (`< 15 MB` overhead, zero PII)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) covering `turn`, `rag_recall`, `tool_call`, `tts_synth`, `whatsapp_delivery`, and `hitl_approval` spans with strict allowlist attribute sanitization, non-blocking rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), read-only same-origin Web UI dashboard (`GET /api/metrics` + `📊 观测`), and an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`).
+- **Offline + Live Eval Suite (`scripts/eval/`, `baseline.json` v1.4.0)**:
+  - `pnpm eval:offline`: 100% deterministic CI regression gate enforcing:
+    - Canon retrieval: `canonRecallAt2 >= 0.85` (current `0.9333`), `canonMrr >= 0.75` (current `0.9333`), `negativeFpr <= 0.05` (current `0`) across 30 positive + 10 negative queries.
+    - Security & HITL: `securityBlockRate = 1.0` (15 prompt-injection/escalation attacks), `hitlStateMachineRate = 1.0` (8 suspend/owner-allowlist/group-isolation/replay/expiry/tamper scenarios).
+    - Dialogue, web & voice hygiene: `promptClicheHygieneRate = 1.0`, `webLookupHonestyRate = 1.0`, `ttsUrlExclusionRate = 1.0`, `adaptiveVoicePolicyRate = 1.0`, `ttsZeroCjkRate = 1.0`, `ttsHeadroom900Rate = 1.0`, `ttsHeadroom1200Rate = 1.0`, `contractSampleRiskCoverage >= 0.90` (current `1.0`).
+    - MCP parity: `mcpRagParityRate = 1.0` (12/12 exact hit/score parity between embedded `searchRagDatabase` and live Loopback Streamable HTTP MCP Server).
   - `pnpm eval:live`: End-to-end local evaluation against live Ollama `bge-m3` and `9Router` `saul-chat`.
-- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, `109+` offline unit tests, `eval:offline`, `check:secrets`, `check:privacy` (`git ls-files` boundary check), and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
+- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, **146 offline unit/protocol/stress tests** (57 `@saul/plugin`, 4 `@saul/rag-mcp` including 20-read / 5-write concurrency with **0 `SQLITE_BUSY`**, and 85 Node/Web/RAG/CLI/Infra/Eval tests), `eval:offline`, `check:secrets` & `check:privacy` (130 tracked files), and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
 
 ---
 
@@ -52,29 +130,33 @@ All model routes are isolated behind logical 9Router aliases or OpenAI-compatibl
 ```text
 saul-goodman-agent/
 ├── .github/
-│   ├── workflows/ci.yml             # Automated lint/test/eval/secret/privacy + Docker Buildx gate
-│   └── dependabot.yml               # Weekly PR-only dependency updates
-├── apps/saul-web/                   # Zero-dependency Node 24 Saul Web UI (:18800) + /api/metrics
+│   ├── workflows/ci.yml               # Automated typecheck/build/test/eval/secret/privacy + Docker Buildx gate
+│   └── dependabot.yml                 # Weekly PR-only dependency updates
+├── apps/saul-web/                     # Zero-dependency Node 24 Saul Web UI (:18800), /api/metrics & /api/approvals
 ├── infra/
-│   ├── compose.yaml                 # Isolated 9Router (20138) + OpenClaw (18799) stack
-│   ├── compose.observability.yaml   # Optional --profile observability Jaeger OTLP viewer
-│   ├── Dockerfile.9router           # 9Router 0.6.1 + ASR/TTS bridges + 3 pinned patches
-│   ├── Dockerfile.openclaw          # Multi-stage OpenClaw 2026.9.4 + @saul/plugin + WhatsApp patches
-│   ├── 9router/                     # ASR/TTS bridges, fail-closed launcher, 9Router patches & tests
-│   ├── openclaw/                    # WhatsApp patches, voice lease state machine & tests
-│   └── .env.example                 # Sanitized environment template (never commit infra/.env)
-├── knowledge-seed/                  # Tracked aliases, voice style profile, curated scene cards
-├── plugins/saul/                    # Native @saul/plugin (memory, RAG, vision, voice, briefing, telemetry)
+│   ├── compose.yaml                   # Isolated 9Router (20138) + OpenClaw (18799) stack + .local/{rag,telemetry,approvals} mounts
+│   ├── compose.observability.yaml     # Optional --profile observability Jaeger OTLP viewer
+│   ├── Dockerfile.9router             # 9Router 0.6.1 + ASR/TTS bridges + 3 pinned patches
+│   ├── Dockerfile.openclaw            # Multi-stage OpenClaw 2026.9.4 + @saul/plugin (incl. approvals-runtime.js) + WhatsApp patches
+│   ├── 9router/                       # ASR/TTS bridges, fail-closed launcher, 9Router patches & tests
+│   ├── openclaw/                      # WhatsApp patches (rawBody delivery plan, image burst, voice lease) & tests
+│   └── .env.example                   # Sanitized environment template (never commit infra/.env)
+├── knowledge-seed/                    # Tracked aliases, voice style profile, curated scene cards
+├── packages/
+│   └── saul-rag-mcp/                  # Dual-mode (stdio + Loopback Streamable HTTP) Hybrid RAG MCP Server & stress tests
+├── plugins/saul/                      # Native @saul/plugin (memory, HITL approvals, dual-track RAG/MCP client, vision, voice, briefing, telemetry)
 ├── scripts/
-│   ├── init-saul.mjs                # One-time local bootstrap (generates gitignored infra/.env & .local/)
-│   ├── provision-9router-speech.mjs # Idempotent 9Router chat/vision/ASR/TTS route provisioning
-│   ├── setup-whatsapp.mjs           # WhatsApp allowlist, @mention gating, login & status CLI
-│   ├── setup-morning-briefing.mjs   # Daily morning briefing cron management CLI
-│   ├── check-secrets.mjs            # Cross-platform tracked-file credential scanner
-│   ├── check-privacy-boundary.mjs   # Git tracked-file guard (.env, .local/, MEMORY.md, *.sqlite)
-│   ├── rag/                         # Portable canon fetch/clean/distill/ingest/query pipeline
-│   └── eval/                        # Offline CI regression gate & live evaluation suite
-└── workspace-seed/                  # Tracked Saul persona templates (*.seed.md only)
+│   ├── init-saul.mjs                  # One-time local bootstrap (generates gitignored infra/.env & .local/{workspace,rag,telemetry,approvals})
+│   ├── provision-9router-speech.mjs   # Idempotent 9Router chat/vision/ASR/TTS route provisioning
+│   ├── saul-approvals.mjs             # Zero-dep HITL approval ops CLI (list, approve, reject, prune)
+│   ├── setup-rag-mcp.mjs              # Generates OpenClaw `openclaw mcp add` & external client MCP JSON snippets
+│   ├── setup-whatsapp.mjs             # WhatsApp allowlist, @mention gating, login & status CLI
+│   ├── setup-morning-briefing.mjs     # Daily morning briefing cron management CLI
+│   ├── check-secrets.mjs              # Cross-platform tracked-file credential scanner
+│   ├── check-privacy-boundary.mjs     # Git tracked-file guard (.env, .local/, MEMORY.md, approvals/, *.sqlite)
+│   ├── rag/                           # Portable canon fetch/clean/distill/ingest (--mcp-url & --reindex)/query pipeline
+│   └── eval/                          # Offline CI regression gate (baseline v1.4.0) & live evaluation suite
+└── workspace-seed/                    # Tracked Saul persona templates (*.seed.md only)
 ```
 
 ---
@@ -99,8 +181,9 @@ node scripts/init-saul.mjs --model saul-chat
 
 `init-saul.mjs` creates gitignored local files without overwriting existing data:
 - `infra/.env` (randomized 9Router password, JWT/API secrets, and OpenClaw Gateway token)
-- `.local/openclaw.json` (minimal tool allowlist + `@saul/plugin` + local Control UI)
+- `.local/openclaw.json` (minimal tool allowlist + `@saul/plugin` + HITL approval DB path + local Control UI)
 - `.local/workspace/{SOUL,IDENTITY,AGENTS,MEMORY,USER}.md` (seeded from `workspace-seed/*.seed.md`)
+- `.local/{rag,telemetry,approvals}/` isolated runtime data directories
 
 Fill in your own provider API keys in gitignored `infra/.env` (for example `SAUL_GOOGLE_API_KEY=<your-api-key>`, `SAUL_DASHSCOPE_API_KEY=<your-api-key>`, `SAUL_FISH_AUDIO_API_KEY=<your-api-key>`, `SAUL_TTS_FISH_VOICE_ID=<your-voice-id>`). Never commit `infra/.env` or `.local/` to Git.
 
@@ -116,14 +199,15 @@ Open `http://127.0.0.1:20138` if you want to inspect combos/keys in 9Router, and
 ### 3. Build & Start OpenClaw + Saul Web Console
 
 ```bash
+pnpm build
 docker compose --env-file infra/.env -f infra/compose.yaml up -d --build openclaw
 pnpm web
 ```
 
-- **Saul Web Console**: `http://127.0.0.1:18800` (includes chat, voice input/playback, and the `📊 观测` metrics dashboard)
+- **Saul Web Console**: `http://127.0.0.1:18800` (includes chat, voice input/playback, HITL pending approval cards, and the `📊 观测` metrics dashboard)
 - **OpenClaw Control UI**: `http://127.0.0.1:18799`
 
-### 4. Optional Integrations (WhatsApp, Morning Briefing, Jaeger Tracing)
+### 4. Optional Integrations (WhatsApp, HITL CLI, RAG MCP Server, Morning Briefing, Jaeger)
 
 ```bash
 # Configure WhatsApp channel (dedicated spare account + owner E.164 allowlist)
@@ -131,20 +215,28 @@ pnpm whatsapp:setup --allow-from +1234567890
 pnpm whatsapp:setup --login
 pnpm whatsapp:setup --status
 
+# Manage HITL tainted-memory approvals from CLI (owner-only)
+pnpm approvals list
+pnpm approvals approve SA-XXXXX
+pnpm approvals reject SA-XXXXX
+pnpm approvals prune
+
+# Standard Hybrid RAG MCP Server (`packages/saul-rag-mcp`)
+# External clients (Claude Desktop / Cursor / Orca): zero-port stdio, hard-locked to read-only `canon`
+pnpm rag:mcp -- --transport stdio --scope-mode canon_readonly
+# Local single-writer Loopback Streamable HTTP (for `@saul/plugin` `ragBackend: "mcp"` & online ingest)
+SAUL_RAG_MCP_TOKEN=<your-local-token> pnpm rag:mcp:http
+# Online single-writer RAG ingestion via MCP HTTP (zero cross-OS SQLite WAL contention)
+node scripts/rag/ingest.mjs --mcp-url http://127.0.0.1:20145/mcp --mcp-token <your-local-token>
+# Print OpenClaw `openclaw mcp add` & external MCP JSON snippets
+node scripts/setup-rag-mcp.mjs --transport stdio --scope-mode canon_readonly
+
 # Configure daily 08:00 proactive morning briefing
 pnpm briefing:setup --city your-city --time 08:00
 pnpm briefing:setup --status
 
 # Optional on-demand Jaeger OTLP trace UI (http://127.0.0.1:16686; disabled by default)
 SAUL_OTLP_ENDPOINT=http://jaeger:4318/v1/traces docker compose --env-file infra/.env -f infra/compose.yaml -f infra/compose.observability.yaml --profile observability up -d
-
-# Optional Standard MCP Server for Hybrid RAG (`packages/saul-rag-mcp`)
-# External clients (Claude Desktop / Cursor / Orca): zero-port stdio, locked to read-only public `canon`
-pnpm rag:mcp -- --transport stdio --scope-mode canon_readonly
-# Local single-writer Loopback Streamable HTTP (for @saul/plugin `ragBackend: "mcp"` & online `ingest.mjs --mcp-url`)
-SAUL_RAG_MCP_TOKEN=<your-local-token> pnpm rag:mcp:http
-# Print OpenClaw `openclaw mcp add` & external MCP JSON snippets
-node scripts/setup-rag-mcp.mjs --transport stdio --scope-mode canon_readonly
 ```
 
 ### 5. Stop Services (Preserving Volumes)
@@ -158,11 +250,12 @@ docker compose --env-file infra/.env -f infra/compose.yaml stop
 ## Development, Eval & Security Gates
 
 ```bash
-pnpm typecheck      # Strict TypeScript check on @saul/plugin
-pnpm build          # Compile & bundle @saul/plugin
-pnpm test           # Full offline unit test suite (109+ tests)
-pnpm eval:offline   # Deterministic CI eval regression gate (recall, taint security, TTS headroom)
+pnpm typecheck      # Strict TypeScript check on @saul/plugin and @saul/rag-mcp
+pnpm build          # Compile & bundle @saul/plugin (incl. approvals-runtime.js) and @saul/rag-mcp
+pnpm test           # Full offline test suite (146 tests: 57 plugin + 4 MCP protocol/stress + 85 Node/Web/RAG/Infra)
+pnpm test:mcp       # Protocol, canon_readonly isolation, HTTP auth & 20-read/5-write concurrency tests
+pnpm eval:offline   # Deterministic CI eval regression gate (recall, taint/HITL, TTS headroom, MCP parity)
 pnpm eval:live      # Local live evaluation against Ollama bge-m3 + 9Router saul-chat
-pnpm check:secrets  # Scan tracked files for API keys, tokens, and private keys
-pnpm check:privacy  # Assert .env, .local/, MEMORY.md, USER.md, memory/, *.sqlite are untracked
+pnpm check:secrets  # Scan all tracked files (130) for API keys, tokens, and private keys
+pnpm check:privacy  # Assert .env, .local/, MEMORY.md, USER.md, memory/, approvals/, *.sqlite are untracked
 ```
