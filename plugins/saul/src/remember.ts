@@ -99,6 +99,7 @@ const UNTRUSTED_RESULT_TOOLS =
 
 const TRUST_TTL_MS = 30 * 60 * 1000;
 const TRUST_MAX = 256;
+const COMPACTION_LOCK_TTL_MS = 120_000;
 
 interface TurnTrust {
   trusted: boolean;
@@ -107,22 +108,113 @@ interface TurnTrust {
   at: number;
 }
 
+interface SessionCompactionTrust {
+  hadTaintedTurn: boolean;
+  inCompactionAt?: number;
+  postCompactionGuardRemaining: number;
+  lastCompactionTaintCarried: boolean;
+  updatedAt: number;
+}
+
 /** Per-session trust of the current turn, derived from host provenance, never message text. */
 export class TurnTrustRegistry {
   private readonly turns = new Map<string, TurnTrust>();
+  private readonly sessionCompaction = new Map<string, SessionCompactionTrust>();
+
+  private getOrCreateCompaction(sessionKey: string, now: number): SessionCompactionTrust {
+    let state = this.sessionCompaction.get(sessionKey);
+    if (!state) {
+      state = {
+        hadTaintedTurn: false,
+        postCompactionGuardRemaining: 0,
+        lastCompactionTaintCarried: false,
+        updatedAt: now,
+      };
+      this.sessionCompaction.set(sessionKey, state);
+      while (this.sessionCompaction.size > TRUST_MAX) {
+        const oldest = this.sessionCompaction.keys().next().value;
+        if (oldest === undefined) break;
+        this.sessionCompaction.delete(oldest);
+      }
+    } else {
+      // Refresh LRU insertion order.
+      this.sessionCompaction.delete(sessionKey);
+      this.sessionCompaction.set(sessionKey, state);
+      state.updatedAt = now;
+    }
+    return state;
+  }
 
   begin(sessionKey: string, trusted: boolean, now = Date.now()): void {
     this.turns.delete(sessionKey);
-    this.turns.set(sessionKey, { trusted, tainted: false, at: now });
+    const comp = this.sessionCompaction.get(sessionKey);
+    if (comp && comp.postCompactionGuardRemaining > 0) {
+      comp.postCompactionGuardRemaining -= 1;
+      comp.updatedAt = now;
+      this.turns.set(sessionKey, {
+        trusted,
+        tainted: true,
+        taintSource: 'compaction_summary',
+        at: now,
+      });
+    } else {
+      this.turns.set(sessionKey, { trusted, tainted: false, at: now });
+    }
     while (this.turns.size > TRUST_MAX) this.turns.delete(this.turns.keys().next().value!);
   }
 
-  taint(sessionKey: string, source: TaintSource = 'external_tool'): void {
+  taint(sessionKey: string, source: TaintSource = 'external_tool', now = Date.now()): void {
     const turn = this.turns.get(sessionKey);
     if (turn) {
       turn.tainted = true;
       turn.taintSource = source;
     }
+    if (sessionKey) {
+      const comp = this.getOrCreateCompaction(sessionKey, now);
+      comp.hadTaintedTurn = true;
+    }
+  }
+
+  enterCompaction(sessionKey: string, now = Date.now()): void {
+    if (!sessionKey) return;
+    const comp = this.getOrCreateCompaction(sessionKey, now);
+    comp.inCompactionAt = now;
+    comp.lastCompactionTaintCarried = false;
+  }
+
+  exitCompaction(sessionKey: string, now = Date.now()): { taintCarried: boolean } {
+    if (!sessionKey) return { taintCarried: false };
+    const comp = this.sessionCompaction.get(sessionKey);
+    if (!comp) return { taintCarried: false };
+    comp.inCompactionAt = undefined;
+    comp.updatedAt = now;
+    if (comp.hadTaintedTurn) {
+      comp.postCompactionGuardRemaining = 1;
+      comp.hadTaintedTurn = false;
+      comp.lastCompactionTaintCarried = true;
+      // Immediately taint the active turn to block mid-turn auto-compaction retries that do not re-run begin().
+      const activeTurn = this.turns.get(sessionKey);
+      if (activeTurn && now - activeTurn.at <= TRUST_TTL_MS) {
+        activeTurn.tainted = true;
+        activeTurn.taintSource = 'compaction_summary';
+      }
+      return { taintCarried: true };
+    }
+    comp.lastCompactionTaintCarried = false;
+    return { taintCarried: false };
+  }
+
+  /** Non-mutating check for telemetry spans regardless of after_compaction hook registration order. */
+  peekCompactionTaintCarried(sessionKey: string): boolean {
+    if (!sessionKey) return false;
+    const comp = this.sessionCompaction.get(sessionKey);
+    return Boolean(comp && (comp.hadTaintedTurn || comp.lastCompactionTaintCarried));
+  }
+
+  clearSession(sessionKey: string): void {
+    if (!sessionKey) return;
+    this.turns.delete(sessionKey);
+    this.sessionCompaction.delete(sessionKey);
   }
 
   getTaintSource(sessionKey: string): TaintSource {
@@ -130,6 +222,13 @@ export class TurnTrustRegistry {
   }
 
   check(sessionKey: string, now = Date.now()): 'ok' | 'untrusted_turn' | 'tainted_turn' {
+    const comp = this.sessionCompaction.get(sessionKey);
+    if (comp?.inCompactionAt !== undefined) {
+      if (now - comp.inCompactionAt <= COMPACTION_LOCK_TTL_MS) {
+        return 'untrusted_turn';
+      }
+      comp.inCompactionAt = undefined;
+    }
     const turn = this.turns.get(sessionKey);
     if (!turn || !turn.trusted || now - turn.at > TRUST_TTL_MS) return 'untrusted_turn';
     return turn.tainted ? 'tainted_turn' : 'ok';
@@ -158,6 +257,7 @@ const TAINT_SOURCE_LABELS: Record<TaintSource, string> = {
   web_lookup: '联网检索',
   rag_recall: '剧集/冷记忆检索',
   external_tool: '外部工具',
+  compaction_summary: '历史摘要压缩',
 };
 
 export function authorizeRemember(
@@ -243,6 +343,7 @@ export interface RememberDependencies {
   whatsappAllowFrom?: readonly string[];
   parseShortcut?: ShortcutParserLike;
   checkOwnerApprover?: OwnerApproverCheckLike;
+  skipSystemPromptRule?: boolean;
 }
 
 /** Per-group isolated memory file under `memory/sessions/`, never shared across groups or DMs. */
@@ -977,13 +1078,15 @@ export function registerSaulRemember(
     );
 
     if (shortcut.matched && shortcut.prependContext) {
-      return {
-        appendSystemContext: REMEMBER_RULE,
-        prependContext: shortcut.prependContext,
-      };
+      return dependencies.skipSystemPromptRule
+        ? { prependContext: shortcut.prependContext }
+        : {
+            appendSystemContext: REMEMBER_RULE,
+            prependContext: shortcut.prependContext,
+          };
     }
 
-    return { appendSystemContext: REMEMBER_RULE };
+    return dependencies.skipSystemPromptRule ? undefined : { appendSystemContext: REMEMBER_RULE };
   });
 
   api.on('after_tool_call', (event, context) => {

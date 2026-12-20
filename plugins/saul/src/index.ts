@@ -1,4 +1,5 @@
 import { definePluginEntry } from 'openclaw/plugin-sdk/core';
+import { registerSaulContextHygiene, type ContextHygieneConfig } from './context-hygiene.js';
 import { registerSaulDailyBriefing } from './daily-briefing.js';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
@@ -29,6 +30,9 @@ interface SaulPluginRawConfig {
   otlpEndpoint?: string;
   approvalDbPath?: string;
   approvalTtlMs?: number;
+  toolResultPruneEnabled?: boolean;
+  toolResultMaxChars?: number;
+  compactTurnReminder?: boolean;
 }
 
 const saulPluginConfigSchema = {
@@ -54,6 +58,9 @@ const saulPluginConfigSchema = {
       otlpEndpoint: { type: 'string', minLength: 1 },
       approvalDbPath: { type: 'string', minLength: 1 },
       approvalTtlMs: { type: 'integer', minimum: 10000, maximum: 86400000 },
+      toolResultPruneEnabled: { type: 'boolean' },
+      toolResultMaxChars: { type: 'integer', minimum: 300, maximum: 2000 },
+      compactTurnReminder: { type: 'boolean' },
     },
     additionalProperties: false,
   },
@@ -89,21 +96,38 @@ const entry = definePluginEntry({
       ...(rawConfig.ttsVoice ? { ttsVoice: rawConfig.ttsVoice } : {}),
       ...(rawConfig.whatsappVoicePolicy ? { whatsappVoicePolicy: rawConfig.whatsappVoicePolicy } : {}),
     };
-    registerSaulTelemetry(api, {
+    const hygieneConfig: ContextHygieneConfig = {
+      ...(typeof rawConfig.voiceEnabled === 'boolean' ? { voiceEnabled: rawConfig.voiceEnabled } : {}),
+      ...(typeof rawConfig.toolResultPruneEnabled === 'boolean'
+        ? { toolResultPruneEnabled: rawConfig.toolResultPruneEnabled }
+        : {}),
+      ...(typeof rawConfig.toolResultMaxChars === 'number'
+        ? { toolResultMaxChars: rawConfig.toolResultMaxChars }
+        : {}),
+      ...(typeof rawConfig.compactTurnReminder === 'boolean'
+        ? { compactTurnReminder: rawConfig.compactTurnReminder }
+        : {}),
+    };
+    const telemetry = registerSaulTelemetry(api, {
       ...(rawConfig.telemetryDbPath ? { dbPath: rawConfig.telemetryDbPath } : {}),
       ...(rawConfig.otlpEndpoint ? { otlpEndpoint: rawConfig.otlpEndpoint } : {}),
+    });
+    registerSaulContextHygiene(api, {
+      config: hygieneConfig,
+      telemetry,
     });
     registerSaulRemember(api, {
       timezoneOffsetHours,
       ragConfig,
       ...(rawConfig.approvalDbPath ? { approvalDbPath: rawConfig.approvalDbPath } : {}),
       ...(typeof rawConfig.approvalTtlMs === 'number' ? { approvalTtlMs: rawConfig.approvalTtlMs } : {}),
+      skipSystemPromptRule: true,
     });
     registerSaulVision(api);
-    registerSaulRecall(api, { ragConfig });
-    registerSaulVoice(api, voiceConfig);
-    registerSaulWebLookup(api);
-    registerSaulDailyBriefing(api, { timezoneOffsetHours });
+    registerSaulRecall(api, { ragConfig, skipSystemPromptRule: true });
+    registerSaulVoice(api, voiceConfig, { skipSystemPromptRule: true });
+    registerSaulWebLookup(api, { skipSystemPromptRule: true });
+    registerSaulDailyBriefing(api, { timezoneOffsetHours, skipSystemPromptRule: true });
     registerSaulWhatsAppDelivery(api, voiceConfig);
   },
 });
@@ -154,3 +178,17 @@ export {
   resolveWhatsAppVoicePolicy,
   shouldAttachWhatsAppVoice,
 } from './whatsapp-delivery.js';
+export {
+  buildStaticSaulSystemPrompt,
+  COMPACT_TURN_BILINGUAL_REMINDER,
+  hashStableContent,
+  pruneToolResultMessage,
+  registerSaulContextHygiene,
+} from './context-hygiene.js';
+export { registerSaulVision } from './vision.js';
+export { registerSaulRemember } from './remember.js';
+export {
+  buildOtlpTracePayload,
+  registerSaulTelemetry,
+  SaulTelemetry,
+} from './telemetry.js';

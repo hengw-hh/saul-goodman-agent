@@ -89,8 +89,13 @@ export const BILINGUAL_REPLY_RULE = [
   '4. When web lookup returns weak or uncertain links (`confidence: "low"`), candidly say so and place the URLs at the very end under a separate `参考链接：` block after **English:** (never inside **English:**).',
 ].join('\n');
 
-export const TURN_BILINGUAL_REMINDER =
+export const FULL_TURN_BILINGUAL_REMINDER =
   '[Saul Reply Contract: Always write **中文：** FIRST, then **English:** SECOND. Match length to the task: simple Q&A/casual/not-found = crisp 1–2 sentences (~30–90 ZH / ~80–240 EN, zero padding); complex/contract/deep advice = 3–5 vivid sentences (~160–300 ZH / ~320–550 EN, stay under ~600 EN). Vary phrasing across turns; keep **English:** 100% free of Chinese, [tags]/(stage directions), HTML/lists, and URLs; put low-relevance URLs at the very end under `参考链接：`. Never reply in Chinese only.]';
+
+export const COMPACT_TURN_BILINGUAL_REMINDER =
+  '[Saul Reply: **中文：** FIRST, **English:** SECOND. Match length (1–2 vs 3–5 sentences), never fabricate; keep **English:** pure (no CJK/tags/URLs); put links under `参考链接：`.]';
+
+export const TURN_BILINGUAL_REMINDER = COMPACT_TURN_BILINGUAL_REMINDER;
 
 export const VOICE_RULE = [
   '【Saul Adaptive English Voice Delivery & Grounded Scene Rules (Web / WhatsApp Ready)】',
@@ -562,7 +567,12 @@ export async function synthesizeSaulSpeech(params: {
   };
 }
 
-export function registerSaulVoice(api: OpenClawPluginApi, voiceConfig: SaulVoiceConfig = {}): void {
+export function registerSaulVoice(
+  api: OpenClawPluginApi,
+  voiceConfig: SaulVoiceConfig = {},
+  opts: { skipSystemPromptRule?: boolean } = {},
+): void {
+  if (opts.skipSystemPromptRule) return;
   api.on('before_prompt_build', (_event, context) => {
     const sessionKey = context.sessionKey;
     if (!sessionKey || chatKind(sessionKey) === 'other') return;

@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
-import { chatKind } from './remember.js';
+import { chatKind, turnTrust, type TurnTrustRegistry } from './remember.js';
 
 export type TelemetrySpanKind =
   | 'turn'
@@ -11,7 +11,10 @@ export type TelemetrySpanKind =
   | 'tool_call'
   | 'tts_synth'
   | 'whatsapp_delivery'
-  | 'hitl_approval';
+  | 'hitl_approval'
+  | 'llm_call'
+  | 'compaction'
+  | 'context_prune';
 
 export type TelemetrySpanStatus = 'ok' | 'error' | 'fallback' | 'refused';
 
@@ -49,6 +52,8 @@ const DEFAULT_OTLP_TIMEOUT_MS = 2_000;
 const PRUNE_EVERY_N_WRITES = 50;
 const TURN_TTL_MS = 10 * 60_000;
 const TURN_MAX = 256;
+const MAX_TRACKED_SESSIONS = 256;
+const PENDING_TTL_MS = 5 * 60_000;
 
 /**
  * Strict allowlist of safe metadata attribute keys.
@@ -56,42 +61,71 @@ const TURN_MAX = 256;
  */
 const ALLOWED_ATTR_KEYS = new Set<string>([
   'action',
+  'afterTokens',
   'approvalIdPrefix',
   'approvalStatus',
   'attachedVoice',
   'audioBytes',
   'audioMs',
+  'beforeTokens',
   'cacheHit',
+  'cacheHitRatio',
+  'cacheWriteTokens',
+  'cachedTokens',
   'chatKind',
   'circuitOpen',
+  'compactedCount',
+  'compactingCount',
+  'contextBudget',
+  'contextUtilization',
   'decisionChannel',
   'deduplicated',
   'englishChars',
+  'failureKind',
   'fallbackReason',
   'format',
   'ftsUsed',
   'hasImage',
+  'historyMessagesCount',
   'hitCount',
   'imageFailed',
+  'imagesCount',
   'inboundVoice',
   'marginTo1200',
   'marginTo900',
+  'messageCount',
   'namespaceCount',
+  'originalBytes',
+  'outputTokens',
   'ownerOnly',
   'policy',
+  'prefixChanged',
+  'promptTokens',
   'providerModel',
+  'pruneReason',
+  'prunedBytes',
   'reason',
+  'requestBytes',
+  'savedBytes',
+  'savedTokens',
   'scope',
   'source',
   'style',
+  'systemPromptChars',
+  'systemPromptHash',
   'taintBlocked',
+  'taintCarried',
   'taintSource',
   'tainted',
   'toolName',
+  'toolsChanged',
+  'toolsHash',
   'top1Score',
   'top1TextScore',
   'top1VectorScore',
+  'totalTokens',
   'truncated',
+  'ttfbMs',
   'ttftMs',
   'voiceMandatory',
   'voiceOutcome',
@@ -100,7 +134,28 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
 ]);
 
 const SENSITIVE_VALUE_RE =
-  /(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.[A-Za-z0-9._-]{16,}|Bearer\s+\S+|\+?\d{10,15}|-----BEGIN)/iu;
+  /(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.[A-Za-z0-9._-]{16,}|Bearer\s+\S+|\+?\d{10,15}|-----BEGIN|(?:^|[\s=:("'\[])(?:\/(?:Users|home|etc|var|tmp|root)\/|[A-Za-z]:\\))/iu;
+
+function canonicalSerialize(value: unknown, seen = new WeakSet<object>()): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (seen.has(value)) return '"[Circular]"';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalSerialize(item, seen)).join(',')}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${canonicalSerialize((value as Record<string, unknown>)[k], seen)}`)
+    .join(',')}}`;
+}
+
+/** Deterministic 12-hex SHA-256 content hash for observability; never returns plaintext. */
+export function hashStableContent(input: unknown): string {
+  const normalized = typeof input === 'string' ? input : canonicalSerialize(input);
+  return createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+}
 
 export function generateTraceId(): string {
   return randomBytes(16).toString('hex');
@@ -191,7 +246,7 @@ function initTelemetrySchema(db: DatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
-    PRAGMA busy_timeout = 500;
+    PRAGMA busy_timeout = 3000;
     CREATE TABLE IF NOT EXISTS telemetry_spans (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       trace_id TEXT NOT NULL,
@@ -218,6 +273,53 @@ interface ActiveTurn {
   attributes: Record<string, TelemetryPrimitive>;
 }
 
+interface SessionPrefixState {
+  systemPromptHash: string;
+  toolsHash: string;
+  updatedAt: number;
+}
+
+interface PendingLlmInput {
+  startTimeMs: number;
+  sessionKey?: string;
+  systemPromptHash: string;
+  toolsHash: string;
+  systemPromptChars: number;
+  prefixChanged: boolean;
+  toolsChanged: boolean;
+  historyMessagesCount: number;
+  imagesCount: number;
+  ttfbMs?: number;
+  requestBytes?: number;
+  outputRecorded: boolean;
+  spanRef?: TelemetrySpanRecord;
+}
+
+interface PendingCompaction {
+  startTimeMs: number;
+  messageCount: number;
+  compactingCount?: number;
+  beforeTokens?: number;
+}
+
+function safeNonNegNumber(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function trimBoundedMap<V>(map: Map<string, V>, max: number, isExpired?: (v: V) => boolean): void {
+  if (isExpired) {
+    for (const [k, v] of map) {
+      if (isExpired(v)) map.delete(k);
+    }
+  }
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export class SaulTelemetry {
   private dbPath: string | undefined;
   private otlpEndpoint: string | undefined;
@@ -234,6 +336,10 @@ export class SaulTelemetry {
   private readonly queue: TelemetrySpanRecord[] = [];
   private drainScheduled = false;
   private readonly activeTurns = new Map<string, ActiveTurn>();
+  private readonly sessionPrefixState = new Map<string, SessionPrefixState>();
+  private readonly pendingLlmInputs = new Map<string, PendingLlmInput>();
+  private readonly completedLlmRuns = new Map<string, number>();
+  private readonly pendingCompactions = new Map<string, PendingCompaction>();
 
   constructor(options: SaulTelemetryOptions = {}) {
     const env = options.env ?? process.env;
@@ -360,6 +466,346 @@ export class SaulTelemetry {
     });
   }
 
+  recordLlmInput(
+    event: {
+      runId?: string;
+      sessionId?: string;
+      systemPrompt?: string;
+      historyMessages?: unknown[];
+      imagesCount?: number;
+      tools?: unknown[];
+    },
+    context?: { sessionKey?: string },
+  ): void {
+    try {
+      const now = this.nowMs();
+      trimBoundedMap(this.pendingLlmInputs, MAX_TRACKED_SESSIONS, (v) => now - v.startTimeMs > PENDING_TTL_MS);
+      trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
+
+      const sessionKey = (context?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
+      const systemPromptStr = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
+      const systemPromptHash = hashStableContent(systemPromptStr);
+      const toolsHash = hashStableContent(Array.isArray(event.tools) ? event.tools : []);
+      const systemPromptChars = systemPromptStr.length;
+      const historyMessagesCount = Array.isArray(event.historyMessages) ? event.historyMessages.length : 0;
+      const imagesCount = Math.round(safeNonNegNumber(event.imagesCount));
+
+      let prefixChanged = false;
+      let toolsChanged = false;
+      if (sessionKey) {
+        const prev = this.sessionPrefixState.get(sessionKey);
+        if (prev) {
+          prefixChanged = prev.systemPromptHash !== systemPromptHash;
+          toolsChanged = prev.toolsHash !== toolsHash;
+        }
+        this.sessionPrefixState.delete(sessionKey);
+        this.sessionPrefixState.set(sessionKey, { systemPromptHash, toolsHash, updatedAt: now });
+        trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
+      }
+
+      const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
+      if (runId) {
+        this.completedLlmRuns.delete(runId);
+        this.pendingLlmInputs.delete(runId);
+        this.pendingLlmInputs.set(runId, {
+          startTimeMs: now,
+          sessionKey,
+          systemPromptHash,
+          toolsHash,
+          systemPromptChars,
+          prefixChanged,
+          toolsChanged,
+          historyMessagesCount,
+          imagesCount,
+          outputRecorded: false,
+        });
+        trimBoundedMap(this.pendingLlmInputs, MAX_TRACKED_SESSIONS);
+      }
+
+      if (sessionKey) {
+        this.annotateTurn(sessionKey, {
+          systemPromptHash,
+          toolsHash,
+          systemPromptChars,
+          prefixChanged,
+          toolsChanged,
+          historyMessagesCount,
+          imagesCount,
+        });
+      }
+    } catch {
+      // Telemetry must never disrupt chat execution.
+    }
+  }
+
+  recordLlmOutput(
+    event: {
+      runId?: string;
+      sessionId?: string;
+      provider?: string;
+      model?: string;
+      resolvedRef?: string;
+      contextTokenBudget?: number;
+      usage?: {
+        input?: number;
+        output?: number;
+        cacheRead?: number;
+        cacheWrite?: number;
+        total?: number;
+      };
+    },
+    context?: { sessionKey?: string },
+  ): void {
+    try {
+      const now = this.nowMs();
+      const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
+      const pending = runId ? this.pendingLlmInputs.get(runId) : undefined;
+      if (pending) {
+        pending.outputRecorded = true;
+      }
+      if (runId) {
+        this.completedLlmRuns.set(runId, now);
+        trimBoundedMap(this.completedLlmRuns, MAX_TRACKED_SESSIONS, (ts) => now - ts > PENDING_TTL_MS);
+      }
+
+      const usage = event.usage ?? {};
+      const uncachedInput = safeNonNegNumber(usage.input);
+      const cachedTokens = safeNonNegNumber(usage.cacheRead);
+      const cacheWriteTokens = safeNonNegNumber(usage.cacheWrite);
+      const promptTokens = uncachedInput + cachedTokens + cacheWriteTokens;
+      const outputTokens = safeNonNegNumber(usage.output);
+      const totalTokens =
+        usage.total !== undefined ? safeNonNegNumber(usage.total) : promptTokens + outputTokens;
+      const cacheHitRatio = promptTokens > 0 ? cachedTokens / promptTokens : 0;
+      const contextBudget = safeNonNegNumber(event.contextTokenBudget);
+      const contextUtilization = contextBudget > 0 ? promptTokens / contextBudget : 0;
+
+      const sessionKey = (context?.sessionKey ?? pending?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
+      const providerModel =
+        event.resolvedRef ||
+        (event.provider && event.model ? `${event.provider}/${event.model}` : event.model || event.provider || '');
+
+      const durationMs = pending ? Math.max(0, now - pending.startTimeMs) : 0;
+      const emittedSpan = this.recordSpanAndReturn({
+        kind: 'llm_call',
+        name: 'saul.llm_call',
+        status: 'ok',
+        ...(pending ? { startTimeMs: pending.startTimeMs } : {}),
+        durationMs,
+        sessionKey,
+        attributes: {
+          chatKind: chatKind(sessionKey),
+          ...(providerModel ? { providerModel } : {}),
+          ...(pending
+            ? {
+                systemPromptHash: pending.systemPromptHash,
+                toolsHash: pending.toolsHash,
+                systemPromptChars: pending.systemPromptChars,
+                prefixChanged: pending.prefixChanged,
+                toolsChanged: pending.toolsChanged,
+                historyMessagesCount: pending.historyMessagesCount,
+                imagesCount: pending.imagesCount,
+                ...(pending.ttfbMs !== undefined ? { ttfbMs: pending.ttfbMs } : {}),
+                ...(pending.requestBytes !== undefined ? { requestBytes: pending.requestBytes } : {}),
+              }
+            : {}),
+          promptTokens,
+          cachedTokens,
+          cacheWriteTokens,
+          outputTokens,
+          totalTokens,
+          cacheHitRatio,
+          ...(contextBudget > 0 ? { contextBudget, contextUtilization } : { contextUtilization: 0 }),
+        },
+      });
+      if (pending && emittedSpan) {
+        pending.spanRef = emittedSpan;
+      }
+    } catch {
+      // Telemetry must never disrupt chat execution.
+    }
+  }
+
+  recordModelCallEnded(
+    event: {
+      runId?: string;
+      sessionKey?: string;
+      sessionId?: string;
+      provider?: string;
+      model?: string;
+      durationMs?: number;
+      outcome?: 'completed' | 'error';
+      errorCategory?: string;
+      failureKind?: string;
+      requestPayloadBytes?: number;
+      timeToFirstByteMs?: number;
+      contextTokenBudget?: number;
+    },
+    context?: { sessionKey?: string },
+  ): void {
+    try {
+      const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
+      const pending = runId ? this.pendingLlmInputs.get(runId) : undefined;
+      const alreadyRecorded = pending ? pending.outputRecorded : Boolean(runId && this.completedLlmRuns.has(runId));
+      const sessionKey =
+        (context?.sessionKey ?? event.sessionKey ?? pending?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
+      const ttfbMs =
+        typeof event.timeToFirstByteMs === 'number' && Number.isFinite(event.timeToFirstByteMs)
+          ? Math.max(0, event.timeToFirstByteMs)
+          : undefined;
+      const requestBytes =
+        typeof event.requestPayloadBytes === 'number' && Number.isFinite(event.requestPayloadBytes)
+          ? Math.max(0, event.requestPayloadBytes)
+          : undefined;
+
+      if (event.outcome === 'error') {
+        if (!alreadyRecorded) {
+          const providerModel =
+            event.provider && event.model ? `${event.provider}/${event.model}` : event.model || event.provider || '';
+          const contextBudget = safeNonNegNumber(event.contextTokenBudget);
+          this.recordSpan({
+            kind: 'llm_call',
+            name: 'saul.llm_call',
+            status: 'error',
+            ...(pending ? { startTimeMs: pending.startTimeMs } : {}),
+            durationMs: safeNonNegNumber(event.durationMs),
+            sessionKey,
+            attributes: {
+              chatKind: chatKind(sessionKey),
+              ...(providerModel ? { providerModel } : {}),
+              failureKind: event.failureKind ?? event.errorCategory ?? 'error',
+              ...(ttfbMs !== undefined ? { ttfbMs } : {}),
+              ...(requestBytes !== undefined ? { requestBytes } : {}),
+              ...(contextBudget > 0 ? { contextBudget } : {}),
+              ...(pending
+                ? {
+                    systemPromptHash: pending.systemPromptHash,
+                    toolsHash: pending.toolsHash,
+                    systemPromptChars: pending.systemPromptChars,
+                    prefixChanged: pending.prefixChanged,
+                    toolsChanged: pending.toolsChanged,
+                    historyMessagesCount: pending.historyMessagesCount,
+                    imagesCount: pending.imagesCount,
+                  }
+                : {}),
+            },
+          });
+        }
+        if (runId) this.pendingLlmInputs.delete(runId);
+        return;
+      }
+
+      if (event.outcome === 'completed') {
+        if (pending && !pending.outputRecorded) {
+          if (ttfbMs !== undefined) pending.ttfbMs = ttfbMs;
+          if (requestBytes !== undefined) pending.requestBytes = requestBytes;
+        } else {
+          if (pending?.spanRef) {
+            const patch = sanitizeSpanAttributes({
+              ...(ttfbMs !== undefined ? { ttfbMs } : {}),
+              ...(requestBytes !== undefined ? { requestBytes } : {}),
+            });
+            Object.assign(pending.spanRef.attributes, patch);
+          }
+          if (sessionKey && ttfbMs !== undefined) {
+            this.annotateTurn(sessionKey, { ttfbMs });
+          }
+          if (runId) this.pendingLlmInputs.delete(runId);
+        }
+      }
+    } catch {
+      // Telemetry must never disrupt chat execution.
+    }
+  }
+
+  recordBeforeCompaction(
+    event: {
+      messageCount?: number;
+      compactingCount?: number;
+      tokenCount?: number;
+    },
+    context?: { sessionKey?: string },
+  ): void {
+    try {
+      const now = this.nowMs();
+      trimBoundedMap(this.pendingCompactions, MAX_TRACKED_SESSIONS, (v) => now - v.startTimeMs > PENDING_TTL_MS);
+      const sessionKey = (context?.sessionKey ?? '').trim();
+      if (!sessionKey) return;
+      this.pendingCompactions.delete(sessionKey);
+      this.pendingCompactions.set(sessionKey, {
+        startTimeMs: now,
+        messageCount: Math.round(safeNonNegNumber(event.messageCount)),
+        ...(typeof event.compactingCount === 'number' && Number.isFinite(event.compactingCount)
+          ? { compactingCount: Math.max(0, Math.round(event.compactingCount)) }
+          : {}),
+        ...(typeof event.tokenCount === 'number' && Number.isFinite(event.tokenCount)
+          ? { beforeTokens: Math.max(0, Math.round(event.tokenCount)) }
+          : {}),
+      });
+      trimBoundedMap(this.pendingCompactions, MAX_TRACKED_SESSIONS);
+    } catch {
+      // Telemetry must never disrupt compaction.
+    }
+  }
+
+  recordAfterCompaction(
+    event: {
+      messageCount?: number;
+      compactedCount?: number;
+      tokenCount?: number;
+    },
+    context?: { sessionKey?: string },
+    opts: { taintCarried?: boolean } = {},
+  ): void {
+    try {
+      const now = this.nowMs();
+      const sessionKey = (context?.sessionKey ?? '').trim() || undefined;
+      const pending = sessionKey ? this.pendingCompactions.get(sessionKey) : undefined;
+      if (sessionKey) this.pendingCompactions.delete(sessionKey);
+
+      const beforeTokens = pending?.beforeTokens;
+      const afterTokens =
+        typeof event.tokenCount === 'number' && Number.isFinite(event.tokenCount)
+          ? Math.max(0, Math.round(event.tokenCount))
+          : undefined;
+      const savedTokens =
+        beforeTokens !== undefined && afterTokens !== undefined ? Math.max(0, beforeTokens - afterTokens) : 0;
+      const durationMs = pending ? Math.max(0, now - pending.startTimeMs) : 0;
+
+      this.recordSpan({
+        kind: 'compaction',
+        name: 'saul.compaction',
+        status: 'ok',
+        ...(pending ? { startTimeMs: pending.startTimeMs } : {}),
+        durationMs,
+        sessionKey,
+        attributes: {
+          chatKind: chatKind(sessionKey),
+          messageCount: Math.round(safeNonNegNumber(event.messageCount)),
+          ...(pending?.compactingCount !== undefined ? { compactingCount: pending.compactingCount } : {}),
+          compactedCount: Math.round(safeNonNegNumber(event.compactedCount)),
+          ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+          ...(afterTokens !== undefined ? { afterTokens } : {}),
+          savedTokens,
+          taintCarried: Boolean(opts.taintCarried),
+        },
+      });
+    } catch {
+      // Telemetry must never disrupt compaction.
+    }
+  }
+
+  clearSessionState(sessionKey: string): void {
+    const key = typeof sessionKey === 'string' ? sessionKey.trim() : '';
+    if (!key) return;
+    this.activeTurns.delete(key);
+    this.sessionPrefixState.delete(key);
+    this.pendingCompactions.delete(key);
+    for (const [runId, pending] of this.pendingLlmInputs) {
+      if (pending.sessionKey === key) this.pendingLlmInputs.delete(runId);
+    }
+  }
+
   recordSpan(input: {
     kind: TelemetrySpanKind;
     name: string;
@@ -373,8 +819,24 @@ export class SaulTelemetry {
     parentSpanId?: string;
     attributes?: Record<string, unknown>;
   }): void {
+    this.recordSpanAndReturn(input);
+  }
+
+  private recordSpanAndReturn(input: {
+    kind: TelemetrySpanKind;
+    name: string;
+    status: TelemetrySpanStatus;
+    startTimeMs?: number;
+    durationMs: number;
+    sessionKey?: string;
+    sessionHash?: string;
+    traceId?: string;
+    spanId?: string;
+    parentSpanId?: string;
+    attributes?: Record<string, unknown>;
+  }): TelemetrySpanRecord | undefined {
     try {
-      if (!this.isEnabled()) return;
+      if (!this.isEnabled()) return undefined;
       const now = this.nowMs();
       const active = input.sessionKey ? this.getActiveTurn(input.sessionKey) : undefined;
       const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0));
@@ -403,8 +865,10 @@ export class SaulTelemetry {
       }
       this.queue.push(span);
       this.scheduleDrain();
+      return span;
     } catch {
       // Telemetry must NEVER disrupt chat or tool execution.
+      return undefined;
     }
   }
 
@@ -523,6 +987,10 @@ export class SaulTelemetry {
       this.db = null;
     }
     this.activeTurns.clear();
+    this.sessionPrefixState.clear();
+    this.pendingLlmInputs.clear();
+    this.completedLlmRuns.clear();
+    this.pendingCompactions.clear();
   }
 }
 
@@ -532,16 +1000,39 @@ export function registerSaulTelemetry(
   api: OpenClawPluginApi,
   options: SaulTelemetryOptions = {},
   instance: SaulTelemetry = saulTelemetry,
+  hooksOpts: { registry?: TurnTrustRegistry } = {},
 ): SaulTelemetry {
   if (Object.keys(options).length > 0) {
     instance.configure(options);
   }
+  const registry = hooksOpts.registry ?? turnTrust;
 
   api.on('before_prompt_build', (_event, context) => {
     const sessionKey = context.sessionKey;
     if (!sessionKey) return;
     const kind = chatKind(sessionKey);
     instance.beginTurn(sessionKey, { chatKind: kind });
+  });
+
+  api.on('llm_input', (event, context) => {
+    instance.recordLlmInput(event, context);
+  });
+
+  api.on('llm_output', (event, context) => {
+    instance.recordLlmOutput(event, context);
+  });
+
+  api.on('model_call_ended', (event, context) => {
+    instance.recordModelCallEnded(event, context);
+  });
+
+  api.on('before_compaction', (event, context) => {
+    instance.recordBeforeCompaction(event, context);
+  });
+
+  api.on('after_compaction', (event, context) => {
+    const taintCarried = registry.peekCompactionTaintCarried(context.sessionKey ?? '');
+    instance.recordAfterCompaction(event, context, { taintCarried });
   });
 
   api.on('after_tool_call', (event, context) => {

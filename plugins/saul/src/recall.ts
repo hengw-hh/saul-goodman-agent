@@ -56,6 +56,7 @@ export interface RecallDependencies {
   ragConfig?: RagRuntimeConfig;
   env?: NodeJS.ProcessEnv;
   nowMs?: () => number;
+  skipSystemPromptRule?: boolean;
 }
 
 export async function runRecall(
@@ -174,9 +175,11 @@ export function registerSaulRecall(api: OpenClawPluginApi, dependencies: RecallD
     { name: RECALL_TOOL_NAME },
   );
 
-  api.on('before_prompt_build', (_event, context) => {
-    const sessionKey = context.sessionKey;
-    if (!sessionKey || chatKind(sessionKey) === 'other') return;
-    return { appendSystemContext: RECALL_RULE };
-  });
+  if (!dependencies.skipSystemPromptRule) {
+    api.on('before_prompt_build', (_event, context) => {
+      const sessionKey = context.sessionKey;
+      if (!sessionKey || chatKind(sessionKey) === 'other') return;
+      return { appendSystemContext: RECALL_RULE };
+    });
+  }
 }

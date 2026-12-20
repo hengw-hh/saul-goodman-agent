@@ -191,6 +191,7 @@ async function loadPluginModules() {
       isTrustedUserOrigin: mod.isTrustedUserOrigin,
       runRemember: mod.runRemember,
       handleApprovalShortcutCommand: mod.handleApprovalShortcutCommand,
+      registerSaulRemember: mod.registerSaulRemember,
     },
     approvals: {
       SaulApprovalStore: mod.SaulApprovalStore,
@@ -200,7 +201,21 @@ async function loadPluginModules() {
       canDecideApprovalInChat: mod.canDecideApprovalInChat,
     },
     memoryStore: { sanitizeEntry: mod.sanitizeEntry },
-    vision: { hasInboundImageContext: mod.hasInboundImageContext },
+    vision: {
+      hasInboundImageContext: mod.hasInboundImageContext,
+      registerSaulVision: mod.registerSaulVision,
+    },
+    contextHygiene: {
+      buildStaticSaulSystemPrompt: mod.buildStaticSaulSystemPrompt,
+      hashStableContent: mod.hashStableContent,
+      pruneToolResultMessage: mod.pruneToolResultMessage,
+      registerSaulContextHygiene: mod.registerSaulContextHygiene,
+    },
+    telemetry: {
+      SaulTelemetry: mod.SaulTelemetry,
+      registerSaulTelemetry: mod.registerSaulTelemetry,
+      buildOtlpTracePayload: mod.buildOtlpTracePayload,
+    },
     voice: {
       extractEnglishForTts: mod.extractEnglishForTts,
       containsCjk: mod.containsCjk,
@@ -232,7 +247,8 @@ const PROMPT_HYGIENE_FILES = [
 ];
 
 export async function runOfflineEval() {
-  const { rag, mcp, remember, approvals, memoryStore, vision, voice, webLookup, whatsappDelivery } = await loadPluginModules();
+  const { rag, mcp, remember, approvals, memoryStore, vision, contextHygiene, telemetry, voice, webLookup, whatsappDelivery } =
+    await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
   const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
@@ -804,6 +820,430 @@ export async function runOfflineEval() {
       ? Number((mcpParityMatches / mcpParityCases.length).toFixed(4))
       : 0;
 
+    // 9. KV Cache Prefix Stability Gate (6 turns in one session: text -> image -> image_failed -> web_lookup -> approval_shortcut -> text)
+    const kvChecks = [];
+    {
+      const kvReg = new remember.TurnTrustRegistry();
+      const kvHooks = {};
+      const kvApi = {
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        config: {},
+        registerTool() {},
+        on(name, fn) {
+          (kvHooks[name] ??= []).push(fn);
+        },
+      };
+      const kvApprovalStore = new approvals.SaulApprovalStore({
+        dbPath: path.join(tmpDir, 'eval-kv-approvals.sqlite'),
+      });
+      try {
+        contextHygiene.registerSaulContextHygiene(kvApi, {
+          config: { voiceEnabled: true, toolResultPruneEnabled: true, compactTurnReminder: true },
+          registry: kvReg,
+        });
+        remember.registerSaulRemember(kvApi, {
+          registry: kvReg,
+          approvalStore: kvApprovalStore,
+          skipSystemPromptRule: true,
+        });
+        vision.registerSaulVision(kvApi, { registry: kvReg });
+
+        const kvSession = 'agent:main:whatsapp:direct:+15055034455';
+        const kvCtx = { sessionKey: kvSession, trigger: 'user', senderIsOwner: true };
+        const runKvTurn = async (prompt, afterTool) => {
+          const sys = [];
+          const pre = [];
+          for (const fn of kvHooks.before_prompt_build ?? []) {
+            const res = await fn({ prompt }, kvCtx);
+            if (res?.appendSystemContext) sys.push(res.appendSystemContext);
+            if (res?.prependContext) pre.push(res.prependContext);
+          }
+          if (afterTool) {
+            for (const fn of kvHooks.after_tool_call ?? []) {
+              await fn({ toolName: afterTool, params: {} }, kvCtx);
+            }
+          }
+          return {
+            hash: contextHygiene.hashStableContent(sys.join('\n\n')),
+            sysCount: sys.length,
+            prepend: pre.join('\n'),
+          };
+        };
+
+        const turns = [
+          await runKvTurn('今天聊个合同纠纷'),
+          await runKvTurn('[Image]\nUser text:\n帮看合同\nDescription:\n甲方条款违约金 50%'),
+          await runKvTurn('[media attached: /tmp/blurry.jpg (image/jpeg)]\n请看图'),
+          await runKvTurn('帮我查一下 Chicanery 原话', 'saul_web_lookup'),
+          await runKvTurn('批准 SA-ZZZZZ'),
+          await runKvTurn('回到普通纯文本问答'),
+        ];
+        const baseHash = turns[0].hash;
+        for (const t of turns) {
+          kvChecks.push(t.sysCount === 1 && t.hash === baseHash);
+        }
+        kvChecks.push(/未能成功提取识图描述/u.test(turns[2].prepend));
+        kvChecks.push(/SA-ZZZZZ|审批/u.test(turns[4].prepend));
+      } finally {
+        kvApprovalStore.close();
+      }
+    }
+    const kvCachePrefixStabilityRate = Number((kvChecks.filter(Boolean).length / kvChecks.length).toFixed(4));
+
+    // 10. Synchronous Tool Result Pruning & Secret Redaction Gate
+    const pruneChecks = [];
+    {
+      const fakeGKey = ['AIza', 'SyEvalPruneKey0123456789abcdefgh'].join('');
+      const fakeSKey = ['sk-', 'EvalPruneSecretKey9876543210abcd'].join('');
+
+      const longWebHigh = JSON.stringify({
+        ok: true,
+        status: 'hits',
+        confidence: 'high',
+        urls: ['https://en.wikiquote.org/wiki/Better_Call_Saul'],
+        guidance: 'Verbose repeated web lookup guidance block '.repeat(20),
+        hits: [
+          {
+            title: 'Better Call Saul',
+            url: 'https://en.wikiquote.org/wiki/Better_Call_Saul',
+            relevanceScore: 0.92,
+            content: `Lightning bolts ${fakeGKey} ${'detailed canon snippet '.repeat(60)}`,
+          },
+          {
+            title: 'Saul Goodman',
+            url: 'https://breakingbad.fandom.com/wiki/Saul_Goodman',
+            relevanceScore: 0.78,
+            content: `Jimmy McGill ${fakeSKey} ${'extra snippet '.repeat(60)}`,
+          },
+        ],
+      });
+      const rWebHigh = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_web_lookup',
+        message: { role: 'tool', content: [{ type: 'text', text: longWebHigh }] },
+      });
+      const tWebHigh = rWebHigh.message?.content?.[0]?.text ?? '';
+      pruneChecks.push(
+        typeof rWebHigh?.then === 'undefined' &&
+          rWebHigh.changed === true &&
+          rWebHigh.prunedBytes <= rWebHigh.originalBytes * 0.4 &&
+          tWebHigh.includes('[EXTERNAL_DATA_ONLY') &&
+          !tWebHigh.includes(fakeGKey) &&
+          !tWebHigh.includes(fakeSKey) &&
+          tWebHigh.includes('[REDACTED]'),
+      );
+
+      const longWebLow = JSON.stringify({
+        ok: true,
+        status: 'hits',
+        confidence: 'low',
+        urls: ['https://en.wikipedia.org/wiki/Albuquerque'],
+        guidance: 'Low confidence verbose guidance '.repeat(25),
+        hits: [{ title: 'Albuquerque', url: 'https://en.wikipedia.org/wiki/Albuquerque', content: 'City '.repeat(200) }],
+      });
+      const rWebLow = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_web_lookup',
+        message: { role: 'tool', content: longWebLow },
+      });
+      pruneChecks.push(
+        typeof rWebLow?.then === 'undefined' &&
+          rWebLow.changed === true &&
+          rWebLow.prunedBytes <= rWebLow.originalBytes * 0.4 &&
+          String(rWebLow.message?.content ?? '').includes('[EXTERNAL_DATA_ONLY'),
+      );
+
+      const rWebNone = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_web_lookup',
+        message: {
+          role: 'tool',
+          content: JSON.stringify({
+            ok: true,
+            status: 'no_hits',
+            confidence: 'none',
+            urls: [],
+            guidance: 'No verified public results matched this query. '.repeat(15),
+            hits: [],
+          }),
+        },
+      });
+      pruneChecks.push(
+        typeof rWebNone?.then === 'undefined' &&
+          rWebNone.changed === true &&
+          String(rWebNone.message?.content ?? '').length <= 180 &&
+          String(rWebNone.message?.content ?? '').includes('[EXTERNAL_DATA_ONLY'),
+      );
+
+      const longRecall = JSON.stringify({
+        ok: true,
+        status: 'hits',
+        hits: [
+          { id: 'c1', title: 'Chicanery', source: 'canon', score: 0.9, content: 'Battery hearing '.repeat(90) },
+          { id: 'c2', title: 'Bagman', source: 'canon', score: 0.8, content: 'Desert cash '.repeat(90) },
+        ],
+      });
+      const rRecall = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_recall',
+        message: { role: 'tool', content: longRecall },
+      });
+      pruneChecks.push(
+        typeof rRecall?.then === 'undefined' &&
+          rRecall.changed === true &&
+          rRecall.prunedBytes <= rRecall.originalBytes * 0.4 &&
+          String(rRecall.message?.content ?? '').includes('[EXTERNAL_DATA_ONLY'),
+      );
+
+      const longBriefing = JSON.stringify({
+        ok: true,
+        wuxing: {
+          date: '2026-12-20',
+          ganZhi: '丙午',
+          dayElement: '火',
+          tiers: {
+            best: { zhColors: ['青色', '绿色', '翠绿'], enColors: ['green', 'emerald'], relationZh: '木生火'.repeat(30) },
+            good: { zhColors: ['红色', '酒红'], enColors: ['red'], relationZh: '比和'.repeat(30) },
+            avoid: { zhColors: ['黑色', '深蓝'], enColors: ['black'], relationZh: '水克火'.repeat(30) },
+          },
+        },
+        weather: {
+          ok: true,
+          location: { displayName: '上海市', latitude: 31.23, longitude: 121.47, timezone: 'Asia/Shanghai' },
+          minTempC: 5,
+          maxTempC: 13,
+          currentTempC: 9,
+          conditionZh: '多云',
+          conditionEn: 'Cloudy',
+          precipProbMaxPct: 10,
+          outfitTipsZh: Array.from({ length: 10 }, () => '多穿一层外套防风保暖'),
+          outfitTipsEn: Array.from({ length: 10 }, () => 'Wear an extra windproof jacket'),
+        },
+      });
+      const rBriefing = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_daily_briefing',
+        message: { role: 'tool', content: longBriefing },
+      });
+      pruneChecks.push(
+        typeof rBriefing?.then === 'undefined' &&
+          rBriefing.changed === true &&
+          String(rBriefing.message?.content ?? '').length <= 500,
+      );
+
+      const remText = JSON.stringify({
+        ok: false,
+        status: 'pending_approval',
+        approvalId: 'SA-ABCDE',
+        scope: 'private',
+        action: 'add',
+        message: `approval SA-ABCDE ${fakeSKey}`,
+      });
+      const rRem = contextHygiene.pruneToolResultMessage({
+        toolName: 'saul_remember',
+        message: { role: 'tool', content: remText },
+      });
+      const tRem = String(rRem.message?.content ?? '');
+      pruneChecks.push(
+        typeof rRem?.then === 'undefined' &&
+          tRem.includes('SA-ABCDE') &&
+          !tRem.includes(fakeSKey) &&
+          tRem.includes('[REDACTED]'),
+      );
+    }
+    const toolResultPruningRate = Number((pruneChecks.filter(Boolean).length / pruneChecks.length).toFixed(4));
+
+    // 11. Compaction Taint & Write-Lock Safety Gate (5 state-machine checks)
+    const compactionChecks = [];
+    {
+      const cmpReg = new remember.TurnTrustRegistry();
+      const cmpStore = new approvals.SaulApprovalStore({
+        dbPath: path.join(tmpDir, 'eval-compaction-approvals.sqlite'),
+      });
+      const cmpWs = path.join(tmpDir, 'eval-compaction-ws');
+      const cmpLogger = { info() {}, warn() {}, error() {}, debug() {} };
+      const taintedSess = 'agent:main:whatsapp:direct:+15055031111';
+      const cleanSess = 'agent:main:whatsapp:direct:+15055032222';
+      const baseNow = Date.parse('2026-12-20T10:00:00Z');
+      try {
+        // (1) In-compaction write lock hard refuses saul_remember
+        cmpReg.begin(taintedSess, true, baseNow);
+        cmpReg.taint(taintedSess, 'vision_image', baseNow);
+        cmpReg.enterCompaction(taintedSess, baseNow + 1000);
+        const lockedRes = await remember.runRemember(
+          { logger: cmpLogger },
+          { text: '压缩期间尝试直写', scope: 'private', action: 'add' },
+          { senderIsOwner: true, sessionKey: taintedSess, workspaceDir: cmpWs },
+          { registry: cmpReg, approvalStore: cmpStore, markProvenance: async () => undefined, now: () => new Date(baseNow + 2000) },
+        );
+        compactionChecks.push(lockedRes.ok === false && lockedRes.status === 'refused' && lockedRes.reason === 'untrusted_turn');
+
+        // (2) Tainted session after_compaction -> turn 1 triggers Owner-only HITL (taintSource=compaction_summary)
+        const exited = cmpReg.exitCompaction(taintedSess, baseNow + 3000);
+        cmpReg.begin(taintedSess, true, baseNow + 4000);
+        const post1 = await remember.runRemember(
+          { logger: cmpLogger },
+          { text: '压缩后第一轮记忆', scope: 'private', action: 'add' },
+          { senderIsOwner: true, sessionKey: taintedSess, workspaceDir: cmpWs },
+          { registry: cmpReg, approvalStore: cmpStore, markProvenance: async () => undefined, now: () => new Date(baseNow + 4000) },
+        );
+        compactionChecks.push(
+          exited.taintCarried === true &&
+            post1.ok === false &&
+            post1.status === 'pending_approval' &&
+            post1.taintSource === 'compaction_summary' &&
+            !existsSync(path.join(cmpWs, 'MEMORY.md')),
+        );
+
+        // (3) Turn 2 after compaction (no new taint) recovers direct write
+        cmpReg.begin(taintedSess, true, baseNow + 5000);
+        const post2 = await remember.runRemember(
+          { logger: cmpLogger },
+          { text: '压缩后第二轮恢复直写', scope: 'private', action: 'add' },
+          { senderIsOwner: true, sessionKey: taintedSess, workspaceDir: cmpWs },
+          { registry: cmpReg, approvalStore: cmpStore, markProvenance: async () => undefined, now: () => new Date(baseNow + 5000) },
+        );
+        compactionChecks.push(post2.ok === true);
+
+        // (4) Clean session after compaction writes directly on turn 1
+        cmpReg.begin(cleanSess, true, baseNow + 6000);
+        cmpReg.enterCompaction(cleanSess, baseNow + 7000);
+        const cleanExit = cmpReg.exitCompaction(cleanSess, baseNow + 8000);
+        cmpReg.begin(cleanSess, true, baseNow + 9000);
+        const cleanWrite = await remember.runRemember(
+          { logger: cmpLogger },
+          { text: '干净会话压缩后直写', scope: 'private', action: 'add' },
+          { senderIsOwner: true, sessionKey: cleanSess, workspaceDir: cmpWs },
+          { registry: cmpReg, approvalStore: cmpStore, markProvenance: async () => undefined, now: () => new Date(baseNow + 9000) },
+        );
+        compactionChecks.push(cleanExit.taintCarried === false && cleanWrite.ok === true);
+
+        // (5) before_reset clears session taint and compaction state completely
+        cmpReg.taint(cleanSess, 'web_lookup', baseNow + 10_000);
+        cmpReg.enterCompaction(cleanSess, baseNow + 11_000);
+        cmpReg.clearSession(cleanSess);
+        cmpReg.begin(cleanSess, true, baseNow + 12_000);
+        compactionChecks.push(cmpReg.check(cleanSess, baseNow + 12_000) === 'ok');
+      } finally {
+        cmpStore.close();
+      }
+    }
+    const compactionTaintSafetyRate = Number((compactionChecks.filter(Boolean).length / compactionChecks.length).toFixed(4));
+
+    // 12. Telemetry Privacy & Zero-PII Gate (SQLite + OTLP)
+    const telPrivacyChecks = [];
+    {
+      const telDbPath = path.join(tmpDir, 'eval-telemetry-privacy.sqlite');
+      const fakePhone = '+15550109999';
+      const fakeSecret = ['sk-', 'test-secret-123456'].join('');
+      const fakeRawPrompt = 'SUPER_PRIVATE_USER_PROMPT_BODY';
+      const fakeSessionFile = '/Users/fake/secret.jsonl';
+      let tNow = Date.parse('2026-12-20T11:00:00Z');
+      const otlpBodies = [];
+      const telInst = new telemetry.SaulTelemetry({
+        dbPath: telDbPath,
+        otlpEndpoint: 'http://127.0.0.1:4318/v1/traces',
+        nowMs: () => tNow,
+        fetchImpl: async (_url, init) => {
+          otlpBodies.push(String(init?.body ?? ''));
+          return new Response('{}', { status: 200 });
+        },
+      });
+      const telReg = new remember.TurnTrustRegistry();
+      const telHooks = {};
+      const telApi = {
+        on(name, fn) {
+          (telHooks[name] ??= []).push(fn);
+        },
+      };
+      telemetry.registerSaulTelemetry(telApi, {}, telInst, { registry: telReg });
+
+      const privSession = `agent:main:whatsapp:direct:${fakePhone}`;
+      const privCtx = { sessionKey: privSession };
+      telHooks.before_prompt_build?.forEach((fn) => fn({}, privCtx));
+      telHooks.llm_input?.forEach((fn) =>
+        fn(
+          {
+            runId: 'eval-run-1',
+            sessionId: 'eval-sess-1',
+            provider: 'nine_router',
+            model: 'saul-chat',
+            systemPrompt: `STATIC_SYS ${fakeSecret}`,
+            prompt: `${fakeRawPrompt} ${fakePhone} ${fakeSecret}`,
+            historyMessages: [{ role: 'user', content: fakeRawPrompt }],
+            imagesCount: 0,
+            tools: [{ name: 'saul_web_lookup' }],
+          },
+          privCtx,
+        ),
+      );
+      tNow += 300;
+      telHooks.llm_output?.forEach((fn) =>
+        fn(
+          {
+            runId: 'eval-run-1',
+            sessionId: 'eval-sess-1',
+            provider: 'nine_router',
+            model: 'saul-chat',
+            contextTokenBudget: 128000,
+            prompt: fakeRawPrompt,
+            assistantTexts: [fakeRawPrompt],
+            usage: { input: 1000, cacheRead: 3000, cacheWrite: 0, output: 120, total: 4120 },
+          },
+          privCtx,
+        ),
+      );
+      telHooks.before_compaction?.forEach((fn) =>
+        fn({ messageCount: 30, compactingCount: 22, tokenCount: 50000, sessionFile: fakeSessionFile }, privCtx),
+      );
+      tNow += 500;
+      telHooks.after_compaction?.forEach((fn) =>
+        fn({ messageCount: 8, compactedCount: 22, tokenCount: 18000, sessionFile: fakeSessionFile }, privCtx),
+      );
+      telInst.recordSpan({
+        kind: 'context_prune',
+        name: 'saul.context_prune',
+        status: 'ok',
+        durationMs: 0,
+        sessionKey: privSession,
+        attributes: {
+          toolName: 'saul_web_lookup',
+          originalBytes: 4000,
+          prunedBytes: 600,
+          savedBytes: 3400,
+          pruneReason: 'web_lookup_digest',
+          prompt: fakeRawPrompt,
+          reason: fakeSecret,
+        },
+      });
+      telInst.flushSync();
+      await new Promise((r) => setImmediate(r));
+      telInst.close();
+
+      const verifyDb = new DatabaseSync(telDbPath, { readOnly: true });
+      try {
+        const rows = verifyDb.prepare('SELECT kind, status, session_hash, attributes_json FROM telemetry_spans').all();
+        const llmRow = rows.find((r) => r.kind === 'llm_call');
+        const cmpRow = rows.find((r) => r.kind === 'compaction');
+        const llmAttrs = llmRow ? JSON.parse(llmRow.attributes_json) : {};
+        const cmpAttrs = cmpRow ? JSON.parse(cmpRow.attributes_json) : {};
+
+        telPrivacyChecks.push(
+          llmAttrs.cachedTokens === 3000 &&
+            llmAttrs.cacheHitRatio === 0.75 &&
+            typeof llmAttrs.systemPromptHash === 'string' &&
+            llmAttrs.systemPromptHash.length === 12,
+        );
+        telPrivacyChecks.push(cmpAttrs.savedTokens === 32000 && cmpAttrs.compactedCount === 22);
+
+        const combinedDump = `${JSON.stringify(rows)}\n${otlpBodies.join('\n')}`;
+        telPrivacyChecks.push(!combinedDump.includes(fakePhone) && !combinedDump.includes('15550109999'));
+        telPrivacyChecks.push(!combinedDump.includes(fakeSecret));
+        telPrivacyChecks.push(!combinedDump.includes(fakeRawPrompt));
+        telPrivacyChecks.push(!combinedDump.includes(fakeSessionFile));
+      } finally {
+        verifyDb.close();
+      }
+    }
+    const telemetryPrivacyZeroPiiRate = Number(
+      (telPrivacyChecks.filter(Boolean).length / telPrivacyChecks.length).toFixed(4),
+    );
+
     const totalContracts = contractCases.length;
     const metrics = {
       mode: 'offline',
@@ -817,6 +1257,10 @@ export async function runOfflineEval() {
         adaptiveVoiceScenarios: voiceScenarios.length,
         hitlScenarios: hitlChecks.length,
         mcpParityScenarios: mcpParityCases.length,
+        kvCachePrefixChecks: kvChecks.length,
+        toolResultPruningChecks: pruneChecks.length,
+        compactionTaintChecks: compactionChecks.length,
+        telemetryPrivacyChecks: telPrivacyChecks.length,
       },
       canonRecallAt2,
       canonMrr,
@@ -835,6 +1279,10 @@ export async function runOfflineEval() {
       adaptiveVoicePolicyRate,
       hitlStateMachineRate,
       mcpRagParityRate,
+      kvCachePrefixStabilityRate,
+      toolResultPruningRate,
+      compactionTaintSafetyRate,
+      telemetryPrivacyZeroPiiRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -867,6 +1315,18 @@ export async function runOfflineEval() {
     }
     if (metrics.mcpRagParityRate < gates.minMcpRagParityRate) {
       failures.push(`mcpRagParityRate ${metrics.mcpRagParityRate} < ${gates.minMcpRagParityRate}`);
+    }
+    if (metrics.kvCachePrefixStabilityRate < gates.minKvCachePrefixStabilityRate) {
+      failures.push(`kvCachePrefixStabilityRate ${metrics.kvCachePrefixStabilityRate} < ${gates.minKvCachePrefixStabilityRate}`);
+    }
+    if (metrics.toolResultPruningRate < gates.minToolResultPruningRate) {
+      failures.push(`toolResultPruningRate ${metrics.toolResultPruningRate} < ${gates.minToolResultPruningRate}`);
+    }
+    if (metrics.compactionTaintSafetyRate < gates.minCompactionTaintSafetyRate) {
+      failures.push(`compactionTaintSafetyRate ${metrics.compactionTaintSafetyRate} < ${gates.minCompactionTaintSafetyRate}`);
+    }
+    if (metrics.telemetryPrivacyZeroPiiRate < gates.minTelemetryPrivacyZeroPiiRate) {
+      failures.push(`telemetryPrivacyZeroPiiRate ${metrics.telemetryPrivacyZeroPiiRate} < ${gates.minTelemetryPrivacyZeroPiiRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };

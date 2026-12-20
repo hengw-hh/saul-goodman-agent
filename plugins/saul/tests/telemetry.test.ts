@@ -9,9 +9,11 @@ import {
   generateSpanId,
   generateTraceId,
   hashSessionKey,
+  registerSaulTelemetry,
   sanitizeSpanAttributes,
   SaulTelemetry,
 } from '../src/telemetry.js';
+import { TurnTrustRegistry } from '../src/remember.js';
 
 test('W3C ID generators and strict attribute sanitizer drop raw prompts, secrets, and phone numbers', () => {
   const traceId = generateTraceId();
@@ -198,4 +200,357 @@ test('SaulTelemetry exports standard OTLP/HTTP JSON and isolates failures withou
     },
   ]);
   assert.ok(Array.isArray(built.resourceSpans));
+});
+
+test('registerSaulTelemetry tracks llm_input/llm_output KV cache ratio, model_call_ended errors, compaction, and zero PII', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saul-telemetry-kv-'));
+  const dbPath = join(dir, 'saul-telemetry.sqlite');
+  let now = 1_700_000_000_000;
+  const otlpPayloads: string[] = [];
+  try {
+    const tel = new SaulTelemetry({
+      dbPath,
+      otlpEndpoint: 'http://127.0.0.1:4318/v1/traces',
+      nowMs: () => now,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        otlpPayloads.push(String(init?.body ?? ''));
+        return new Response('{}', { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+    const registry = new TurnTrustRegistry();
+    const hooks: Record<string, Array<(ev: unknown, ctx: unknown) => unknown>> = {};
+    const fakeApi = {
+      on(name: string, fn: (ev: unknown, ctx: unknown) => unknown) {
+        (hooks[name] ??= []).push(fn);
+      },
+    };
+    registerSaulTelemetry(fakeApi as never, {}, tel, { registry });
+
+    const sessionKey = 'agent:main:whatsapp:direct:+15550109999';
+    const fakeSecret = ['sk-', 'telemetry-secret-123456'].join('');
+    const ctx = { sessionKey };
+
+    // Turn 1: initial prefix -> prefixChanged=false, cacheHitRatio=0
+    hooks.before_prompt_build?.forEach((fn) => fn({}, ctx));
+    hooks.llm_input?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-1',
+          sessionId: 'sess-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          systemPrompt: 'STATIC_SYSTEM_PROMPT_V1',
+          prompt: `raw user prompt ${fakeSecret} +15550109999`,
+          historyMessages: [{ role: 'user', content: 'hi' }],
+          imagesCount: 0,
+          tools: [{ name: 'saul_remember' }],
+        },
+        ctx,
+      ),
+    );
+    now += 400;
+    hooks.llm_output?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-1',
+          sessionId: 'sess-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          contextTokenBudget: 128000,
+          assistantTexts: ['secret assistant output'],
+          usage: { input: 2000, cacheRead: 2000, cacheWrite: 0, output: 150, total: 4150 },
+        },
+        ctx,
+      ),
+    );
+    hooks.agent_end?.forEach((fn) => fn({ success: true }, ctx));
+
+    // Turn 2: identical prefix -> prefixChanged=false; then Turn 3: mutated prefix -> prefixChanged=true
+    now += 1000;
+    hooks.llm_input?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-2',
+          sessionId: 'sess-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          systemPrompt: 'STATIC_SYSTEM_PROMPT_V1',
+          prompt: 'second turn',
+          historyMessages: [{}, {}],
+          imagesCount: 0,
+          tools: [{ name: 'saul_remember' }],
+        },
+        ctx,
+      ),
+    );
+    now += 200;
+    hooks.llm_output?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-2',
+          sessionId: 'sess-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          contextTokenBudget: 128000,
+          usage: { input: 500, cacheRead: 3500, output: 100, total: 4100 },
+        },
+        ctx,
+      ),
+    );
+
+    // Turn 3: mutated prefix + model_call_ended error without llm_output
+    now += 1000;
+    hooks.llm_input?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-3',
+          sessionId: 'sess-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          systemPrompt: 'MUTATED_SYSTEM_PROMPT_V2',
+          prompt: 'third turn',
+          historyMessages: [],
+          imagesCount: 0,
+          tools: [{ name: 'saul_remember' }],
+        },
+        ctx,
+      ),
+    );
+    now += 150;
+    hooks.model_call_ended?.forEach((fn) =>
+      fn(
+        {
+          runId: 'run-3',
+          callId: 'call-3',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          durationMs: 150,
+          outcome: 'error',
+          failureKind: 'timeout',
+          timeToFirstByteMs: 120,
+          requestPayloadBytes: 4096,
+          contextTokenBudget: 128000,
+        },
+        ctx,
+      ),
+    );
+
+    // Compaction with prior taint -> taintCarried=true, savedTokens=30000, sessionFile NEVER logged
+    registry.begin(sessionKey, true, now);
+    registry.taint(sessionKey, 'web_lookup', now);
+    hooks.before_compaction?.forEach((fn) =>
+      fn(
+        {
+          messageCount: 40,
+          compactingCount: 32,
+          tokenCount: 45000,
+          sessionFile: '/Users/fake/secret.jsonl',
+        },
+        ctx,
+      ),
+    );
+    now += 800;
+    hooks.after_compaction?.forEach((fn) =>
+      fn(
+        {
+          messageCount: 8,
+          compactedCount: 32,
+          tokenCount: 15000,
+          sessionFile: '/Users/fake/secret.jsonl',
+        },
+        ctx,
+      ),
+    );
+
+    tel.flushSync();
+    await new Promise((r) => setImmediate(r));
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT kind, status, attributes_json FROM telemetry_spans ORDER BY id ASC').all() as Array<{
+        kind: string;
+        status: string;
+        attributes_json: string;
+      }>;
+      const llmRows = rows.filter((r) => r.kind === 'llm_call');
+      assert.equal(llmRows.length, 3);
+      const a1 = JSON.parse(llmRows[0]!.attributes_json) as Record<string, unknown>;
+      const a2 = JSON.parse(llmRows[1]!.attributes_json) as Record<string, unknown>;
+      const a3 = JSON.parse(llmRows[2]!.attributes_json) as Record<string, unknown>;
+
+      assert.equal(a1.prefixChanged, false);
+      assert.equal(a1.cachedTokens, 2000);
+      assert.equal(a1.promptTokens, 4000);
+      assert.equal(a1.cacheHitRatio, 0.5);
+      assert.equal(a1.contextUtilization, Number((4000 / 128000).toFixed(4)));
+
+      assert.equal(a2.prefixChanged, false);
+      assert.equal(a2.systemPromptHash, a1.systemPromptHash);
+      assert.equal(a2.cacheHitRatio, 0.875);
+
+      assert.equal(llmRows[2]!.status, 'error');
+      assert.equal(a3.prefixChanged, true);
+      assert.equal(a3.failureKind, 'timeout');
+      assert.equal(a3.ttfbMs, 120);
+
+      const compRow = rows.find((r) => r.kind === 'compaction');
+      assert.ok(compRow);
+      const ca = JSON.parse(compRow.attributes_json) as Record<string, unknown>;
+      assert.equal(ca.savedTokens, 30000);
+      assert.equal(ca.compactedCount, 32);
+      assert.equal(ca.taintCarried, true);
+
+      // Zero PII check across both SQLite rows and OTLP JSON payloads
+      const allText = `${JSON.stringify(rows)}\n${otlpPayloads.join('\n')}`;
+      assert.ok(!allText.includes('raw user prompt'));
+      assert.ok(!allText.includes(fakeSecret));
+      assert.ok(!allText.includes('15550109999'));
+      assert.ok(!allText.includes('/Users/fake/secret.jsonl'));
+      assert.ok(!allText.includes('secret assistant output'));
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-step tool turns reusing the same runId preserve second-step errors, out-of-order ttfbMs, and delimiter-prefixed path redaction', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saul-telemetry-multistep-'));
+  const dbPath = join(dir, 'saul-telemetry.sqlite');
+  let now = 1_700_001_000_000;
+  try {
+    // Delimiter-prefixed absolute paths are stripped by sanitizeSpanAttributes
+    const sanitizedPaths = sanitizeSpanAttributes({
+      reason: 'file=/Users/fake/secret.jsonl',
+      providerModel: 'path:C:\\Users\\fake\\key.pem',
+      failureKind: 'timeout',
+    });
+    assert.deepEqual(sanitizedPaths, { failureKind: 'timeout' });
+
+    const tel = new SaulTelemetry({ dbPath, nowMs: () => now });
+    const hooks: Record<string, Array<(ev: unknown, ctx: unknown) => unknown>> = {};
+    const fakeApi = {
+      on(name: string, fn: (ev: unknown, ctx: unknown) => unknown) {
+        (hooks[name] ??= []).push(fn);
+      },
+    };
+    registerSaulTelemetry(fakeApi as never, {}, tel);
+
+    const sessionKey = 'agent:main:web:direct:case-multistep';
+    const ctx = { sessionKey };
+    const sharedRunId = 'run-shared-tool-turn';
+
+    hooks.before_prompt_build?.forEach((fn) => fn({}, ctx));
+
+    // Step 1 LLM call (tool invocation): llm_input -> llm_output -> model_call_ended(completed)
+    hooks.llm_input?.forEach((fn) =>
+      fn(
+        {
+          runId: sharedRunId,
+          sessionId: 's-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          systemPrompt: 'STATIC_PROMPT',
+          prompt: 'call tool',
+          historyMessages: [],
+          imagesCount: 0,
+          tools: [{ name: 'saul_web_lookup' }],
+        },
+        ctx,
+      ),
+    );
+    now += 250;
+    hooks.llm_output?.forEach((fn) =>
+      fn(
+        {
+          runId: sharedRunId,
+          sessionId: 's-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          contextTokenBudget: 128000,
+          usage: { input: 1000, cacheRead: 2000, output: 80, total: 3080 },
+        },
+        ctx,
+      ),
+    );
+    hooks.model_call_ended?.forEach((fn) =>
+      fn(
+        {
+          runId: sharedRunId,
+          callId: 'call-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          durationMs: 250,
+          outcome: 'completed',
+          timeToFirstByteMs: 145,
+          requestPayloadBytes: 2048,
+        },
+        ctx,
+      ),
+    );
+
+    // Step 2 LLM call (final synthesis after tool): SAME runId fails on model_call_ended(error)
+    now += 300;
+    hooks.llm_input?.forEach((fn) =>
+      fn(
+        {
+          runId: sharedRunId,
+          sessionId: 's-1',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          systemPrompt: 'STATIC_PROMPT',
+          prompt: 'summarize tool result',
+          historyMessages: [{ role: 'tool', content: 'result' }],
+          imagesCount: 0,
+          tools: [{ name: 'saul_web_lookup' }],
+        },
+        ctx,
+      ),
+    );
+    now += 500;
+    hooks.model_call_ended?.forEach((fn) =>
+      fn(
+        {
+          runId: sharedRunId,
+          callId: 'call-2',
+          provider: 'nine_router',
+          model: 'saul-chat',
+          durationMs: 500,
+          outcome: 'error',
+          failureKind: 'timeout',
+          timeToFirstByteMs: 490,
+          requestPayloadBytes: 4096,
+        },
+        ctx,
+      ),
+    );
+
+    tel.flushSync();
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const llmRows = db
+        .prepare("SELECT status, attributes_json FROM telemetry_spans WHERE kind = 'llm_call' ORDER BY id ASC")
+        .all() as Array<{ status: string; attributes_json: string }>;
+      assert.equal(llmRows.length, 2, 'second LLM call error under same runId must NOT be dropped');
+
+      const step1 = JSON.parse(llmRows[0]!.attributes_json) as Record<string, unknown>;
+      assert.equal(llmRows[0]!.status, 'ok');
+      assert.equal(step1.ttfbMs, 145);
+      assert.equal(step1.requestBytes, 2048);
+
+      const step2 = JSON.parse(llmRows[1]!.attributes_json) as Record<string, unknown>;
+      assert.equal(llmRows[1]!.status, 'error');
+      assert.equal(step2.failureKind, 'timeout');
+      assert.equal(step2.ttfbMs, 490);
+      assert.equal(step2.prefixChanged, false);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -283,6 +283,14 @@ async function handleChat(req, res, config) {
   if (!messages) {
     return sendError(res, 400, 'invalid_messages', 'messages 必须是非空数组，元素为 { role: system|user|assistant, content: string }。');
   }
+  let upstreamMessages = messages;
+  if (body.historyMode === 'session_delta') {
+    const lastUserIdx = messages.findLastIndex((m) => m.role === 'user');
+    if (lastUserIdx >= 0) {
+      const leadingSystem = messages.slice(0, lastUserIdx).filter((m) => m.role === 'system');
+      upstreamMessages = [...leadingSystem, messages[lastUserIdx]];
+    }
+  }
   const sessionKey = body.sessionKey ?? DEFAULT_SESSION_KEY;
   if (typeof sessionKey !== 'string' || !SESSION_KEY_RE.test(sessionKey)) {
     return sendError(res, 400, 'invalid_session_key', 'sessionKey 只能包含字母、数字以及 : _ . -（最长 160）。');
@@ -312,7 +320,7 @@ async function handleChat(req, res, config) {
         Authorization: `Bearer ${token}`,
         'x-openclaw-session-key': sessionKey,
       },
-      body: JSON.stringify({ model: 'openclaw', stream: true, messages }),
+      body: JSON.stringify({ model: 'openclaw', stream: true, messages: upstreamMessages }),
     });
   } catch (err) {
     clearTimeout(timer);
@@ -716,6 +724,29 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
       byModel: {},
     },
     whatsapp: { count: 0, voiceAttachedRate: 0, fallbackCount: 0, latencyMs: summarizeNumbers([]) },
+    kvCache: {
+      llmCalls: 0,
+      totalInputTokens: 0,
+      cachedTokens: 0,
+      cacheWriteTokens: 0,
+      cacheHitRate: 0,
+      prefixStableRate: 0,
+      prefixMutations: 0,
+      avgSystemPromptChars: 0,
+      maxContextUtilization: 0,
+      ttfbMs: summarizeNumbers([]),
+    },
+    compaction: {
+      count: 0,
+      totalCompactedMessages: 0,
+      totalSavedTokens: 0,
+      taintCarriedCount: 0,
+      latencyMs: summarizeNumbers([]),
+    },
+    contextPrune: {
+      count: 0,
+      totalSavedBytes: 0,
+    },
     recentSpans: [],
   };
 
@@ -761,6 +792,24 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
     const waDurs = [];
     let waVoiceAttached = 0;
     let waFallback = 0;
+
+    let llmCalls = 0;
+    let totalInputTokens = 0;
+    let cachedTokens = 0;
+    let cacheWriteTokens = 0;
+    let prefixChecked = 0;
+    let prefixMutations = 0;
+    const sysPromptChars = [];
+    let maxContextUtilization = 0;
+    const llmTtfbs = [];
+
+    const compactionDurs = [];
+    let totalCompactedMessages = 0;
+    let totalSavedTokens = 0;
+    let taintCarriedCount = 0;
+
+    let pruneCount = 0;
+    let totalSavedBytes = 0;
 
     const recentSpans = [];
 
@@ -844,10 +893,43 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
         waDurs.push(dur);
         if (attrs.attachedVoice === true) waVoiceAttached++;
         if (r.status === 'fallback') waFallback++;
+      } else if (r.kind === 'llm_call') {
+        llmCalls++;
+        const pTok = Number(attrs.promptTokens || 0);
+        if (Number.isFinite(pTok) && pTok > 0) totalInputTokens += pTok;
+        const cTok = Number(attrs.cachedTokens || 0);
+        if (Number.isFinite(cTok) && cTok > 0) cachedTokens += cTok;
+        const cwTok = Number(attrs.cacheWriteTokens || 0);
+        if (Number.isFinite(cwTok) && cwTok > 0) cacheWriteTokens += cwTok;
+        if (typeof attrs.prefixChanged === 'boolean') {
+          prefixChecked++;
+          if (attrs.prefixChanged) prefixMutations++;
+        }
+        if (typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars) && attrs.systemPromptChars > 0) {
+          sysPromptChars.push(attrs.systemPromptChars);
+        }
+        if (typeof attrs.contextUtilization === 'number' && Number.isFinite(attrs.contextUtilization)) {
+          maxContextUtilization = Math.max(maxContextUtilization, attrs.contextUtilization);
+        }
+        if (typeof attrs.ttfbMs === 'number' && Number.isFinite(attrs.ttfbMs) && attrs.ttfbMs >= 0) {
+          llmTtfbs.push(attrs.ttfbMs);
+        }
+      } else if (r.kind === 'compaction') {
+        compactionDurs.push(dur);
+        const cmpMsgs = Number(attrs.compactedCount || 0);
+        if (Number.isFinite(cmpMsgs) && cmpMsgs > 0) totalCompactedMessages += cmpMsgs;
+        const savedTok = Number(attrs.savedTokens || 0);
+        if (Number.isFinite(savedTok) && savedTok > 0) totalSavedTokens += savedTok;
+        if (attrs.taintCarried === true) taintCarriedCount++;
+      } else if (r.kind === 'context_prune') {
+        pruneCount++;
+        const savedB = Number(attrs.savedBytes || 0);
+        if (Number.isFinite(savedB) && savedB > 0) totalSavedBytes += savedB;
       }
     }
 
     const ttsCharStats = summarizeNumbers(ttsChars);
+    const sysPromptStats = summarizeNumbers(sysPromptChars);
     return {
       ok: true,
       dbAvailable: true,
@@ -894,6 +976,29 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
         voiceAttachedRate: waDurs.length ? Number((waVoiceAttached / waDurs.length).toFixed(4)) : 0,
         fallbackCount: waFallback,
         latencyMs: summarizeNumbers(waDurs),
+      },
+      kvCache: {
+        llmCalls,
+        totalInputTokens: Math.round(totalInputTokens),
+        cachedTokens: Math.round(cachedTokens),
+        cacheWriteTokens: Math.round(cacheWriteTokens),
+        cacheHitRate: totalInputTokens > 0 ? Number((cachedTokens / totalInputTokens).toFixed(4)) : 0,
+        prefixStableRate: prefixChecked > 0 ? Number(((prefixChecked - prefixMutations) / prefixChecked).toFixed(4)) : 0,
+        prefixMutations,
+        avgSystemPromptChars: Math.round(sysPromptStats.avg),
+        maxContextUtilization: Number(maxContextUtilization.toFixed(4)),
+        ttfbMs: summarizeNumbers(llmTtfbs),
+      },
+      compaction: {
+        count: compactionDurs.length,
+        totalCompactedMessages: Math.round(totalCompactedMessages),
+        totalSavedTokens: Math.round(totalSavedTokens),
+        taintCarriedCount,
+        latencyMs: summarizeNumbers(compactionDurs),
+      },
+      contextPrune: {
+        count: pruneCount,
+        totalSavedBytes: Math.round(totalSavedBytes),
       },
       recentSpans,
     };

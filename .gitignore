@@ -23,3 +23,6 @@ memory/
 .DS_Store
 Thumbs.db
 *.log
+
+# Temporary local / handoff files
+.tmp/

@@ -97,6 +97,17 @@
         "type": "integer",
         "minimum": 10000,
         "maximum": 86400000
+      },
+      "toolResultPruneEnabled": {
+        "type": "boolean"
+      },
+      "toolResultMaxChars": {
+        "type": "integer",
+        "minimum": 300,
+        "maximum": 2000
+      },
+      "compactTurnReminder": {
+        "type": "boolean"
       }
     },
     "additionalProperties": false

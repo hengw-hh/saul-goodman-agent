@@ -13,7 +13,12 @@ export type ApprovalStatus =
   | 'resumed'
   | 'resume_failed';
 
-export type TaintSource = 'vision_image' | 'web_lookup' | 'rag_recall' | 'external_tool';
+export type TaintSource =
+  | 'vision_image'
+  | 'web_lookup'
+  | 'rag_recall'
+  | 'external_tool'
+  | 'compaction_summary';
 
 export type ApprovalDecisionChannel = 'whatsapp' | 'web_ui' | 'cli' | 'chat';
 
@@ -219,7 +224,8 @@ function rowToRecord(row: RawApprovalRow): ApprovalRecord {
     taintSource: (
       row.taint_source === 'vision_image' ||
       row.taint_source === 'web_lookup' ||
-      row.taint_source === 'rag_recall'
+      row.taint_source === 'rag_recall' ||
+      row.taint_source === 'compaction_summary'
         ? row.taint_source
         : 'external_tool'
     ) as TaintSource,

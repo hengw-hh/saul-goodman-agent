@@ -338,6 +338,7 @@ export interface WebLookupDependencies {
   fetchImpl?: typeof globalThis.fetch;
   lookupImpl?: (hostname: string) => Promise<{ address: string }>;
   timeoutMs?: number;
+  skipSystemPromptRule?: boolean;
 }
 
 async function safeFetchJson(
@@ -655,9 +656,11 @@ export function registerSaulWebLookup(
     { name: WEB_LOOKUP_TOOL_NAME },
   );
 
-  api.on('before_prompt_build', (_event, context) => {
-    const sessionKey = context.sessionKey;
-    if (!sessionKey || chatKind(sessionKey) === 'other') return;
-    return { appendSystemContext: WEB_LOOKUP_RULE };
-  });
+  if (!deps.skipSystemPromptRule) {
+    api.on('before_prompt_build', (_event, context) => {
+      const sessionKey = context.sessionKey;
+      if (!sessionKey || chatKind(sessionKey) === 'other') return;
+      return { appendSystemContext: WEB_LOOKUP_RULE };
+    });
+  }
 }

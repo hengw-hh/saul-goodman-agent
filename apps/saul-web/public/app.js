@@ -626,7 +626,10 @@ function stopStreaming() {
 }
 
 async function runAssistant(c) {
-  const history = c.messages.filter((m) => !m.error && m.content).map(({ role, content }) => ({ role, content }));
+  const validMsgs = c.messages.filter((m) => !m.error && m.content);
+  const lastUser = [...validMsgs].reverse().find((m) => m.role === 'user');
+  const lastUserContent = lastUser?.content ?? validMsgs.at(-1)?.content ?? '';
+  const deltaMessages = lastUserContent ? [{ role: 'user', content: lastUserContent }] : [];
   const msg = { role: 'assistant', content: '', ts: Date.now(), pending: true, demo: state.settings.demo };
   c.messages.push(msg);
   const controller = new AbortController();
@@ -654,9 +657,9 @@ async function runAssistant(c) {
 
   try {
     if (state.settings.demo) {
-      await streamDemo(demoReplyFor(history.at(-1)?.content ?? ''), onDelta, controller.signal);
+      await streamDemo(demoReplyFor(lastUserContent), onDelta, controller.signal);
     } else {
-      await streamGateway(c.sessionKey, history, onDelta, controller.signal);
+      await streamGateway(c.sessionKey, deltaMessages, onDelta, controller.signal);
     }
     if (!msg.content.trim()) throw new Error('网关返回了空回复。Saul 罕见地无话可说。');
   } catch (err) {
@@ -683,7 +686,12 @@ async function streamGateway(sessionKey, messages, onDelta, signal) {
   const headers = { 'Content-Type': 'application/json' };
   const token = getToken();
   if (token) headers['x-saul-gateway-token'] = token;
-  const res = await fetch('/api/chat', { method: 'POST', headers, body: JSON.stringify({ sessionKey, messages }), signal });
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ sessionKey, messages, historyMode: 'session_delta' }),
+    signal,
+  });
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try {
@@ -854,6 +862,16 @@ function renderMetricsData(m) {
       `${m.tts?.count ?? 0} 次 · 缓存 ${fmtPct(m.tts?.cacheHitRate)}`,
       `降级 ${m.tts?.fallbackCount ?? 0} · 熔断 ${m.tts?.circuitOpenCount ?? 0} · ${ttsMargin}`,
     ),
+    card(
+      'KV CACHE & PREFIX',
+      `${m.kvCache?.llmCalls ?? 0} 次 · 命中 ${fmtPct(m.kvCache?.cacheHitRate)}`,
+      `前缀稳定 ${fmtPct(m.kvCache?.prefixStableRate)} (变异 ${m.kvCache?.prefixMutations ?? 0}) · 均长 ${m.kvCache?.avgSystemPromptChars ?? 0}c`,
+    ),
+    card(
+      'CONTEXT & COMPACTION',
+      `峰值占用 ${fmtPct(m.kvCache?.maxContextUtilization)}`,
+      `裁剪 ${m.contextPrune?.count ?? 0} 次省 ${m.contextPrune?.totalSavedBytes ?? 0}B · 压缩 ${m.compaction?.count ?? 0} 次省 ${m.compaction?.totalSavedTokens ?? 0} tok`,
+    ),
   );
 
   const toolEntries = Object.entries(m.tools?.byTool ?? {});
@@ -922,6 +940,7 @@ const TAINT_LABELS = {
   web_lookup: '联网检索',
   rag_recall: '剧集回忆',
   external_tool: '外部工具',
+  compaction_summary: '历史摘要压缩',
 };
 
 const SCOPE_LABELS = {
