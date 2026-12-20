@@ -69,6 +69,8 @@ services:
       SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
       SAUL_RAG_DB_PATH: /home/node/.openclaw/rag/saul-rag.sqlite
       SAUL_TELEMETRY_DB_PATH: /home/node/.openclaw/telemetry/saul-telemetry.sqlite
+      SAUL_APPROVAL_DB_PATH: /home/node/.openclaw/approvals/saul-approvals.sqlite
+      SAUL_APPROVAL_TTL_MS: ${SAUL_APPROVAL_TTL_MS:-900000}
       SAUL_OTLP_ENDPOINT: ${SAUL_OTLP_ENDPOINT:-}
       SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
@@ -86,6 +88,7 @@ services:
       - ../.local/workspace:/home/node/.openclaw/workspace
       - ../.local/rag:/home/node/.openclaw/rag
       - ../.local/telemetry:/home/node/.openclaw/telemetry
+      - ../.local/approvals:/home/node/.openclaw/approvals
     ports:
       - "127.0.0.1:${OPENCLAW_PORT:-18799}:18789"
     networks: [saul-backend]

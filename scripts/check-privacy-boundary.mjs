@@ -52,8 +52,17 @@ export function findPrivacyViolations(files) {
       continue;
     }
 
-    // 5. Block runtime SQLite database files
-    if (FORBIDDEN_DB_EXTS.some((ext) => baseLower.endsWith(ext))) {
+    // 5. Block runtime approvals/ directory (root approvals/... or nested .../approvals/...)
+    if (segments.slice(0, -1).some((seg) => seg.toLowerCase() === 'approvals')) {
+      violations.push(`${normalized}: tracked file inside runtime approvals/ directory`);
+      continue;
+    }
+
+    // 6. Block runtime SQLite database files (including saul-approvals.sqlite* anywhere)
+    if (
+      FORBIDDEN_DB_EXTS.some((ext) => baseLower.endsWith(ext)) ||
+      baseLower.startsWith('saul-approvals.sqlite')
+    ) {
       violations.push(`${normalized}: tracked runtime SQLite database file`);
     }
   }

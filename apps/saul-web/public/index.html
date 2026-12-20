@@ -134,6 +134,16 @@
         </div>
       </section>
 
+      <!-- HITL Approvals tray (hidden when empty) -->
+      <section class="approvals-tray" id="approvalsBar" aria-label="待签字卷宗审批" hidden>
+        <header class="approvals-tray__head">
+          <span class="approvals-tray__title">⚖️ 待签字卷宗审批</span>
+          <span class="approvals-tray__count mono" id="approvalsCount">0</span>
+          <button class="btn btn--ghost approvals-tray__refresh" id="approvalsRefreshBtn" type="button" title="刷新待审批卷宗">↻ 刷新</button>
+        </header>
+        <div class="approvals-tray__list" id="approvalsList"></div>
+      </section>
+
       <!-- Conversation -->
       <main class="thread" id="thread" aria-live="polite" aria-label="对话记录">
         <div class="thread__inner" id="threadInner"></div>

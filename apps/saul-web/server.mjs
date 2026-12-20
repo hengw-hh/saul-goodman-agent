@@ -3,6 +3,7 @@
 // Serves the static strip-mall law office UI and proxies chat to the OpenClaw gateway.
 // The gateway token stays server-side: it is never written into any response body or header.
 
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -115,6 +116,17 @@ export function resolveConfig(options = {}) {
       options.telemetryDbPath === undefined
         ? (env.SAUL_TELEMETRY_DB_PATH || join(REPO_ROOT, '.local', 'telemetry', 'saul-telemetry.sqlite'))
         : options.telemetryDbPath,
+    approvalDbPath:
+      options.approvalDbPath === undefined
+        ? (env.SAUL_APPROVAL_DB_PATH || join(REPO_ROOT, '.local', 'approvals', 'saul-approvals.sqlite'))
+        : options.approvalDbPath,
+    requireExplicitApprovalToken:
+      typeof options.requireExplicitApprovalToken === 'boolean'
+        ? options.requireExplicitApprovalToken
+        : env.SAUL_APPROVAL_REQUIRE_TOKEN === '1',
+    resumeApproval:
+      typeof options.resumeApproval === 'function' ? options.resumeApproval : defaultResumeApproval,
+    now: typeof options.now === 'function' ? options.now : () => Date.now(),
     /** 9Router key for voice; server-side only, never returned to the browser. */
     getNineRouterKey() {
       return usable(options.nineRouterKey) ?? usable(env.SAUL_9ROUTER_API_KEY) ?? usable(readEnvFileSafe(envFile).SAUL_9ROUTER_API_KEY);
@@ -896,6 +908,348 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
   }
 }
 
+/* ---------------- HITL approvals ---------------- */
+
+const APPROVAL_ID_RE = /^SA-[A-Z0-9]{5,8}$/iu;
+const APPROVAL_APPROVE_RE = /^\/api\/approvals\/([^/]+)\/approve$/u;
+const APPROVAL_REJECT_RE = /^\/api\/approvals\/([^/]+)\/reject$/u;
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex');
+}
+
+function safeEqualTokens(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function extractExplicitAuthToken(req) {
+  const custom = usable(String(req.headers['x-saul-gateway-token'] ?? ''));
+  if (custom) return custom;
+  const auth = String(req.headers.authorization ?? '');
+  const m = /^Bearer\s+(.+)$/iu.exec(auth.trim());
+  return m ? usable(m[1]) : undefined;
+}
+
+function hasSameOriginBrowserHeader(req) {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      return new URL(origin).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      return new URL(referer).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function authorizeApprovalRequest(req, config) {
+  if (!isSameOrigin(req)) {
+    return { ok: false, status: 403, code: 'cross_origin_forbidden', message: '跨站请求被拒绝：审批接口仅限本机同源调用。' };
+  }
+  const serverToken = config.getToken();
+  if (!serverToken) {
+    return { ok: false, status: 401, code: 'token_missing', message: '尚未配置 OpenClaw Gateway Token，审批接口已锁定。' };
+  }
+  const hasAuthHeader =
+    Boolean(String(req.headers['x-saul-gateway-token'] ?? '').trim()) ||
+    Boolean(String(req.headers.authorization ?? '').trim());
+  if (hasAuthHeader) {
+    const provided = extractExplicitAuthToken(req);
+    if (!provided || !safeEqualTokens(provided, serverToken)) {
+      return { ok: false, status: 401, code: 'invalid_token', message: 'Gateway Token 无效。' };
+    }
+    return { ok: true, actor: 'web_ui_token' };
+  }
+  if (config.requireExplicitApprovalToken) {
+    return { ok: false, status: 401, code: 'auth_required', message: '缺少 Gateway Token 鉴权头。' };
+  }
+  if (hasSameOriginBrowserHeader(req)) {
+    return { ok: true, actor: 'web_ui_owner' };
+  }
+  return { ok: false, status: 401, code: 'auth_required', message: '请提供 Gateway Token 或从本机 Saul Web 页面发起审批。' };
+}
+
+async function defaultResumeApproval(row) {
+  try {
+    const modUrl = pathToFileURL(join(REPO_ROOT, 'plugins', 'saul', 'dist', 'approvals-runtime.js')).href;
+    const mod = await import(modUrl);
+    if (typeof mod.resumeApprovedMemoryWrite !== 'function') {
+      return { ok: false, error: 'approvals_runtime_unavailable' };
+    }
+    return await mod.resumeApprovedMemoryWrite(row);
+  } catch (err) {
+    const code = err?.code === 'ERR_MODULE_NOT_FOUND' ? 'approvals_runtime_unavailable' : 'resume_error';
+    return { ok: false, error: code, message: String(err?.message ?? err).slice(0, 200) };
+  }
+}
+
+function openApprovalDb(dbPath) {
+  const db = new DatabaseSync(dbPath, { open: true });
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 2000;');
+  return db;
+}
+
+function hasApprovalsTable(db) {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saul_approvals'")
+    .get();
+  return Boolean(row);
+}
+
+function sanitizeApprovalRow(row) {
+  return {
+    id: String(row.id),
+    status: String(row.status),
+    chatKind: String(row.chat_kind),
+    ownerRequired: Boolean(row.owner_required),
+    taintSource: String(row.taint_source),
+    scope: String(row.scope),
+    action: String(row.action),
+    preview: String(row.preview),
+    createdAt: Number(row.created_at),
+    expiresAt: Number(row.expires_at),
+    decidedAt: row.decided_at == null ? null : Number(row.decided_at),
+    decisionChannel: row.decision_channel == null ? null : String(row.decision_channel),
+    resumedAt: row.resumed_at == null ? null : Number(row.resumed_at),
+    resultSummary: row.result_summary == null ? null : String(row.result_summary),
+  };
+}
+
+function handleListApprovals(req, res, url, config) {
+  const auth = authorizeApprovalRequest(req, config);
+  if (!auth.ok) return sendError(res, auth.status, auth.code, auth.message);
+
+  const statusParam = String(url.searchParams.get('status') ?? 'pending').trim().toLowerCase();
+  const statusFilter = statusParam === 'all' ? 'all' : 'pending';
+  const rawLimit = Number(url.searchParams.get('limit') ?? 20);
+  const limit = Math.max(1, Math.min(50, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 20));
+  const dbPath = config.approvalDbPath;
+
+  if (!dbPath || !existsSync(dbPath)) {
+    return send(res, 200, { ok: true, available: false, items: [], pendingCount: 0 });
+  }
+
+  let db;
+  try {
+    db = openApprovalDb(dbPath);
+    if (!hasApprovalsTable(db)) {
+      return send(res, 200, { ok: true, available: false, items: [], pendingCount: 0 });
+    }
+    const now = config.now();
+    db.prepare("UPDATE saul_approvals SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?").run(now);
+    const cols =
+      'id, status, chat_kind, owner_required, taint_source, scope, action, preview, created_at, expires_at, decided_at, decision_channel, resumed_at, result_summary';
+    const rows =
+      statusFilter === 'all'
+        ? db.prepare(`SELECT ${cols} FROM saul_approvals ORDER BY created_at DESC LIMIT ?`).all(limit)
+        : db.prepare(`SELECT ${cols} FROM saul_approvals WHERE status = 'pending' ORDER BY created_at DESC LIMIT ?`).all(limit);
+    const countRow = db.prepare("SELECT COUNT(*) AS n FROM saul_approvals WHERE status = 'pending'").get();
+    return send(res, 200, {
+      ok: true,
+      available: true,
+      items: rows.map(sanitizeApprovalRow),
+      pendingCount: Number(countRow?.n ?? 0),
+    });
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '无法读取审批卷宗库。', { detail: redact(err?.message ?? err, [config.getToken()]) });
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function handleApproveById(req, res, rawId, config) {
+  const auth = authorizeApprovalRequest(req, config);
+  if (!auth.ok) return sendError(res, auth.status, auth.code, auth.message);
+
+  let idDecoded;
+  try {
+    idDecoded = decodeURIComponent(rawId);
+  } catch {
+    return sendError(res, 400, 'invalid_approval_id', '审批编号格式无效。');
+  }
+  if (!APPROVAL_ID_RE.test(idDecoded)) {
+    return sendError(res, 400, 'invalid_approval_id', '审批编号必须为 SA- 加 5~8 位字母数字。');
+  }
+  const id = idDecoded.toUpperCase();
+  const dbPath = config.approvalDbPath;
+  if (!dbPath || !existsSync(dbPath)) {
+    return sendError(res, 404, 'approval_not_found', '审批库尚未初始化，未找到该审批单。');
+  }
+
+  const now = config.now();
+  const actorHash = sha256Hex(auth.actor).slice(0, 16);
+  let claimedRow;
+  let db;
+  try {
+    db = openApprovalDb(dbPath);
+    if (!hasApprovalsTable(db)) {
+      return sendError(res, 404, 'approval_not_found', '未找到该审批单。');
+    }
+    db.prepare("UPDATE saul_approvals SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?").run(now);
+    const existing = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+    if (!existing) {
+      return sendError(res, 404, 'approval_not_found', `未找到审批单 ${id}。`);
+    }
+    if (existing.status !== 'pending') {
+      return send(res, 409, {
+        ok: false,
+        error: { code: 'already_decided_or_expired', message: `审批单 ${id} 当前状态为 ${existing.status}，无法重复审批。` },
+        approval: sanitizeApprovalRow(existing),
+      });
+    }
+    const actualHash = sha256Hex(existing.payload_json);
+    if (actualHash !== String(existing.payload_hash)) {
+      db.prepare(
+        "UPDATE saul_approvals SET status = 'resume_failed', decided_at = ?, decided_by_hash = ?, decision_channel = 'web_ui', resumed_at = ?, result_summary = 'payload_hash_mismatch' WHERE id = ? AND status = 'pending'",
+      ).run(now, actorHash, now, id);
+      const tampered = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+      return send(res, 409, {
+        ok: false,
+        error: { code: 'payload_hash_mismatch', message: '审批内容哈希校验失败，已拒绝执行。' },
+        approval: sanitizeApprovalRow(tampered),
+      });
+    }
+    const cas = db
+      .prepare(
+        "UPDATE saul_approvals SET status = 'approved', decided_at = ?, decided_by_hash = ?, decision_channel = 'web_ui' WHERE id = ? AND status = 'pending' AND expires_at > ?",
+      )
+      .run(now, actorHash, id, now);
+    if (Number(cas.changes) !== 1) {
+      const latest = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+      return send(res, 409, {
+        ok: false,
+        error: { code: 'already_decided_or_expired', message: `审批单 ${id} 已被处理或已过期。` },
+        approval: latest ? sanitizeApprovalRow(latest) : null,
+      });
+    }
+    claimedRow = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '审批事务失败。', { detail: redact(err?.message ?? err, [config.getToken()]) });
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  let resumeResult;
+  try {
+    resumeResult = await config.resumeApproval(claimedRow);
+  } catch (err) {
+    resumeResult = { ok: false, error: 'resume_threw', message: String(err?.message ?? err).slice(0, 200) };
+  }
+
+  const finishedAt = config.now();
+  const ok = Boolean(resumeResult && resumeResult.ok === true);
+  const summary = ok
+    ? String(resumeResult.summary ?? resumeResult.resultSummary ?? 'resumed').slice(0, 240)
+    : String(resumeResult?.error ?? resumeResult?.message ?? 'resume_failed').slice(0, 240);
+
+  let updatedRow = claimedRow;
+  try {
+    db = openApprovalDb(dbPath);
+    db.prepare(
+      'UPDATE saul_approvals SET status = ?, resumed_at = ?, result_summary = ? WHERE id = ? AND status = ?',
+    ).run(ok ? 'resumed' : 'resume_failed', finishedAt, summary, id, 'approved');
+    updatedRow = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id) ?? claimedRow;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (!ok) {
+    const safeMsg = redact(resumeResult?.message ?? summary, [config.getToken()]);
+    return send(res, 422, {
+      ok: false,
+      error: { code: 'resume_failed', message: safeMsg || '审批已记录，但续写执行失败。' },
+      approval: sanitizeApprovalRow(updatedRow),
+    });
+  }
+
+  return send(res, 200, {
+    ok: true,
+    approval: sanitizeApprovalRow(updatedRow),
+    resume: { ok: true, summary: redact(summary, [config.getToken()]) },
+  });
+}
+
+function handleRejectById(req, res, rawId, config) {
+  const auth = authorizeApprovalRequest(req, config);
+  if (!auth.ok) return sendError(res, auth.status, auth.code, auth.message);
+
+  let idDecoded;
+  try {
+    idDecoded = decodeURIComponent(rawId);
+  } catch {
+    return sendError(res, 400, 'invalid_approval_id', '审批编号格式无效。');
+  }
+  if (!APPROVAL_ID_RE.test(idDecoded)) {
+    return sendError(res, 400, 'invalid_approval_id', '审批编号必须为 SA- 加 5~8 位字母数字。');
+  }
+  const id = idDecoded.toUpperCase();
+  const dbPath = config.approvalDbPath;
+  if (!dbPath || !existsSync(dbPath)) {
+    return sendError(res, 404, 'approval_not_found', '审批库尚未初始化，未找到该审批单。');
+  }
+
+  const now = config.now();
+  const actorHash = sha256Hex(auth.actor).slice(0, 16);
+  let db;
+  try {
+    db = openApprovalDb(dbPath);
+    if (!hasApprovalsTable(db)) {
+      return sendError(res, 404, 'approval_not_found', '未找到该审批单。');
+    }
+    db.prepare("UPDATE saul_approvals SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?").run(now);
+    const existing = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+    if (!existing) {
+      return sendError(res, 404, 'approval_not_found', `未找到审批单 ${id}。`);
+    }
+    const cas = db
+      .prepare(
+        "UPDATE saul_approvals SET status = 'rejected', decided_at = ?, decided_by_hash = ?, decision_channel = 'web_ui', result_summary = 'rejected_by_owner' WHERE id = ? AND status = 'pending' AND expires_at > ?",
+      )
+      .run(now, actorHash, id, now);
+    if (Number(cas.changes) !== 1) {
+      const latest = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+      return send(res, 409, {
+        ok: false,
+        error: { code: 'already_decided_or_expired', message: `审批单 ${id} 已被处理或已过期。` },
+        approval: latest ? sanitizeApprovalRow(latest) : null,
+      });
+    }
+    const updated = db.prepare('SELECT * FROM saul_approvals WHERE id = ?').get(id);
+    return send(res, 200, { ok: true, approval: sanitizeApprovalRow(updated) });
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '拒绝审批失败。', { detail: redact(err?.message ?? err, [config.getToken()]) });
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /** Create (but do not start) the HTTP server. */
 export function createSaulWebServer(options = {}) {
   const config = resolveConfig(options);
@@ -917,6 +1271,20 @@ export function createSaulWebServer(options = {}) {
           webTtftSamples: config._webTtftSamples,
         });
         return send(res, 200, metrics);
+      }
+      if (pathname === '/api/approvals') {
+        if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');
+        return handleListApprovals(req, res, url, config);
+      }
+      const approveMatch = APPROVAL_APPROVE_RE.exec(pathname);
+      if (approveMatch) {
+        if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
+        return await handleApproveById(req, res, approveMatch[1], config);
+      }
+      const rejectMatch = APPROVAL_REJECT_RE.exec(pathname);
+      if (rejectMatch) {
+        if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
+        return handleRejectById(req, res, rejectMatch[1], config);
       }
       if (pathname === '/api/chat') {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only', {});

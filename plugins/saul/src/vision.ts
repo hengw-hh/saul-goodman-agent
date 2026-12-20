@@ -37,10 +37,10 @@ export function registerSaulVision(
     if (!sessionKey || chatKind(sessionKey) === 'other') return;
     if (!hasInboundImageContext(event.prompt)) return;
 
-    // Deterministically taint this turn so `saul_remember` cannot persist image/contract data or screenshot prompt injections.
-    registry.taint(sessionKey);
+    // Deterministically taint this turn so `saul_remember` cannot persist image/contract data or screenshot prompt injections directly.
+    registry.taint(sessionKey, 'vision_image');
     const failed = hasImageUnderstandingFailure(event.prompt);
-    saulTelemetry.annotateTurn(sessionKey, { hasImage: true, imageFailed: failed, tainted: true });
+    saulTelemetry.annotateTurn(sessionKey, { hasImage: true, imageFailed: failed, tainted: true, taintSource: 'vision_image' });
     return {
       appendSystemContext: failed
         ? `${SAUL_VISION_RULE}\n（本轮系统检测到图片附件但未能成功提取识图描述，请按第 3 条如实礼貌说明并请对方重发清晰图片。）`

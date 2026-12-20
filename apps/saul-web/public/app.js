@@ -51,6 +51,10 @@ const els = {
   tokenInput: $('tokenInput'),
   tokenClearBtn: $('tokenClearBtn'),
   toast: $('toast'),
+  approvalsBar: $('approvalsBar'),
+  approvalsCount: $('approvalsCount'),
+  approvalsList: $('approvalsList'),
+  approvalsRefreshBtn: $('approvalsRefreshBtn'),
 };
 
 const state = {
@@ -59,6 +63,8 @@ const state = {
   health: null,
   stream: null, // { controller, caseId }
   metricsHours: 24,
+  approvals: [],
+  approvalsBusy: new Set(),
 };
 
 /* ---------------- helpers ---------------- */
@@ -668,6 +674,7 @@ async function runAssistant(c) {
     if (activeCase().id === c.id) patchAssistantNode(c, c.messages.length - 1, { finalize: true });
     renderCases();
     updateComposer();
+    loadApprovals();
   }
 }
 
@@ -908,6 +915,151 @@ function openMetrics() {
   loadMetrics(state.metricsHours);
 }
 
+/* ---------------- HITL approvals tray ---------------- */
+
+const TAINT_LABELS = {
+  vision_image: '图片/合同识图',
+  web_lookup: '联网检索',
+  rag_recall: '剧集回忆',
+  external_tool: '外部工具',
+};
+
+const SCOPE_LABELS = {
+  private: '私有卷宗',
+  public: '公开卷宗',
+};
+
+const ACTION_LABELS = {
+  add: '写入',
+  forget: '遗忘',
+};
+
+function approvalHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = getToken();
+  if (token) headers['x-saul-gateway-token'] = token;
+  return headers;
+}
+
+function fmtCountdown(expiresAt) {
+  const remainingSec = Math.max(0, Math.floor((Number(expiresAt) - Date.now()) / 1000));
+  const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+  const ss = String(remainingSec % 60).padStart(2, '0');
+  return `剩余 ${mm}:${ss}`;
+}
+
+function updateApprovalCountdowns() {
+  if (!els.approvalsList) return;
+  for (const el of els.approvalsList.querySelectorAll('[data-expires-at]')) {
+    el.textContent = fmtCountdown(el.dataset.expiresAt);
+  }
+}
+
+function renderApprovals() {
+  if (!els.approvalsBar || !els.approvalsList || !els.approvalsCount) return;
+  const items = Array.isArray(state.approvals) ? state.approvals : [];
+  if (items.length === 0) {
+    els.approvalsBar.hidden = true;
+    els.approvalsCount.textContent = '0';
+    els.approvalsList.replaceChildren();
+    return;
+  }
+  els.approvalsBar.hidden = false;
+  els.approvalsCount.textContent = `${items.length} 待签`;
+  const cards = items.map((item) => {
+    const busy = state.approvalsBusy.has(item.id);
+    const taintLabel = TAINT_LABELS[item.taintSource] ?? String(item.taintSource || '外部工具');
+    const scopeLabel = SCOPE_LABELS[item.scope] ?? String(item.scope || '');
+    const actionLabel = ACTION_LABELS[item.action] ?? String(item.action || '');
+    return h(
+      'article',
+      { class: 'approval-card', dataset: { approvalId: item.id } },
+      h(
+        'div',
+        { class: 'approval-card__meta' },
+        h('span', { class: 'approval-badge approval-badge--id mono', text: item.id }),
+        h('span', { class: 'approval-badge approval-badge--taint', text: taintLabel }),
+        h('span', { class: 'approval-badge approval-badge--scope', text: `${scopeLabel} · ${actionLabel}` }),
+        h('span', { class: 'approval-badge approval-badge--lock', text: '仅 Owner 审批' }),
+        h('span', { class: 'approval-card__countdown mono', dataset: { expiresAt: String(item.expiresAt) }, text: fmtCountdown(item.expiresAt) }),
+      ),
+      h('p', { class: 'approval-card__preview', text: item.preview || '（无预览）' }),
+      h(
+        'div',
+        { class: 'approval-card__actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn approval-btn approval-btn--approve',
+            disabled: busy,
+            onclick: () => decideApproval(item.id, 'approve'),
+          },
+          busy ? '处理中…' : '批准写入',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn approval-btn approval-btn--reject',
+            disabled: busy,
+            onclick: () => decideApproval(item.id, 'reject'),
+          },
+          '拒绝',
+        ),
+      ),
+    );
+  });
+  els.approvalsList.replaceChildren(...cards);
+}
+
+async function loadApprovals() {
+  if (!els.approvalsBar) return;
+  try {
+    const r = await fetch('/api/approvals?status=pending', {
+      cache: 'no-store',
+      headers: approvalHeaders(),
+    });
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) {
+        state.approvals = [];
+        renderApprovals();
+      }
+      return;
+    }
+    const data = await r.json().catch(() => null);
+    state.approvals = Array.isArray(data?.items) ? data.items : [];
+    renderApprovals();
+  } catch {
+    /* ignore transient network errors */
+  }
+}
+
+async function decideApproval(id, action) {
+  if (state.approvalsBusy.has(id)) return;
+  state.approvalsBusy.add(id);
+  renderApprovals();
+  try {
+    const r = await fetch(`/api/approvals/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+      headers: approvalHeaders({ 'Content-Type': 'application/json' }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data?.ok) {
+      toast(data?.error?.message ?? `审批操作失败（HTTP ${r.status}）`);
+    } else if (action === 'approve') {
+      toast(`已批准 ${id} · 卷宗已归档 ✅`);
+    } else {
+      toast(`已拒绝 ${id} · 未写入记忆`);
+    }
+  } catch {
+    toast('审批请求失败，请检查本机服务');
+  } finally {
+    state.approvalsBusy.delete(id);
+    await loadApprovals();
+  }
+}
+
 /* ---------------- wire up ---------------- */
 
 els.composer.addEventListener('submit', (e) => {
@@ -936,6 +1088,7 @@ els.metricsBtn.addEventListener('click', openMetrics);
 els.metricsWin24Btn.addEventListener('click', () => loadMetrics(24));
 els.metricsWin168Btn.addEventListener('click', () => loadMetrics(168));
 els.metricsRefreshBtn.addEventListener('click', () => loadMetrics(state.metricsHours));
+els.approvalsRefreshBtn?.addEventListener('click', loadApprovals);
 els.settingsBtn.addEventListener('click', openSettings);
 els.recheckBtn.addEventListener('click', checkHealth);
 els.tokenClearBtn.addEventListener('click', () => {
@@ -960,4 +1113,11 @@ applyDemo();
 renderQuick();
 renderAll();
 checkHealth();
+loadApprovals();
 setInterval(checkHealth, 30_000);
+setInterval(() => {
+  if (!document.hidden) loadApprovals();
+}, 15_000);
+setInterval(() => {
+  if (!document.hidden && state.approvals.length > 0) updateApprovalCountdowns();
+}, 1_000);

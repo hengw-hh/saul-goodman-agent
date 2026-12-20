@@ -20,7 +20,11 @@ test('allows seed templates, env examples, and normal source files', () => {
     'workspace-seed/SOUL.seed.md',
     'workspace-seed/USER.seed.md',
     'plugins/saul/src/memory-store.ts',
+    'plugins/saul/src/approval-store.ts',
+    'plugins/saul/tests/approvals.test.ts',
     'plugins/saul/skills/saul-memory/SKILL.md',
+    'apps/saul-web/approvals.test.mjs',
+    'scripts/saul-approvals.mjs',
     'scripts/check-privacy-boundary.mjs',
   ];
   assert.deepEqual(findPrivacyViolations(allowed), []);
@@ -42,6 +46,9 @@ test('blocks tracked dotenv, .local, runtime memory files, memory dirs, and sqli
     'runtime/memory/notes.md',
     'data/saul-rag.sqlite',
     'data/saul-rag.sqlite-wal',
+    'approvals/saul-approvals.sqlite',
+    'runtime/approvals/queue.json',
+    'saul-approvals.sqlite.bak',
   ];
   const violations = findPrivacyViolations(forbidden);
   assert.equal(violations.length, forbidden.length);
