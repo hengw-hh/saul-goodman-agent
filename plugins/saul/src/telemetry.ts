@@ -86,7 +86,9 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'top1VectorScore',
   'truncated',
   'ttftMs',
+  'voiceMandatory',
   'voiceOutcome',
+  'voiceReason',
   'weatherOk',
 ]);
 

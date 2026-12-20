@@ -77,10 +77,10 @@ const INBOUND_VOICE_MARKER_RE =
   /(?:^|\n)\[Audio(?:\s+\d+\/\d+)?\]|\[media attached:\s*[^\]]*(?:audio\/|\.ogg\b|\.opus\b|voice)/iu;
 
 const EXPLICIT_TEXT_ONLY_RE =
-  /(不要发语音|别发语音|不用语音|别用语音|不发语音|只发文字|纯文字|文字回复就行|文字就行|打字回复|no\s+voice|text\s*only|don'?t\s+send\s+(?:a\s+)?voice|without\s+voice|no\s+audio)/iu;
+  /(不要发语音|别发语音|不用发语音|不需要发语音|不要用语音|别用语音|不用语音|别发声音|只发文字|只要文字|纯文字|文字回复就行|文字就行|打字回复就行|打字就行|no\s+voice(?:\s+note)?|text\s*only|don'?t\s+send\s+(?:a\s+)?voice|without\s+voice|no\s+audio)/iu;
 
 const EXPLICIT_VOICE_REQUEST_RE =
-  /(发条?个?语音|来段?个?语音|发语音|语音说|语音回复|语音回答|回我?语音|用语音(?:说|回|讲|念|读|答)|语音播报|说给我听|讲给我听|念给我听|念出来|读出来|说出来|听听你的?声音|听一下声音|开腔|声演|原声演绎|voice\s*note|voice\s*message|voice\s*reply|send\s*(?:me\s*)?(?:a\s*)?(?:voice|audio)|reply\s*(?:with|in)\s*(?:voice|audio)|speak\s*(?:to\s*me|aloud|this|it)|read\s*(?:this|it)?\s*aloud|say\s*(?:this|it)\s*(?:out\s*loud|aloud|in\s*voice)|in\s+saul(?:'s)?\s+voice|audio\s*(?:reply|version|clip))/iu;
+  /(发[一两]?[条个段句]?[英文中文]*语音|来[一两]?[条个段句]?[英文中文]*语音|回[我一两]?[条个段句]?[英文中文]*语音|发语音|发条语音|发个语音|语音说|语音回复|语音回答|语音播报|语音消息|语音聊聊?|用语音|说给我听|讲给我听|念给我听|念出来|读出来|说出来|听听你的?声音|听一下你的?声音|听你说话|开腔|声演|原声演绎|(?:为什么|为啥|怎么|咋|干嘛).{0,8}(?:不发|没发|没有|没|不回).{0,4}语音|voice\s*note|voice\s*message|voice\s*reply|send\s*(?:me\s*)?(?:a\s*)?(?:voice|audio)|reply\s*(?:with|in)\s*(?:voice|audio)|speak\s*(?:to\s*me|aloud|this|it)|read\s*(?:this|it)?\s*aloud|say\s*(?:this|it)\s*(?:out\s*loud|aloud|in\s*voice)|in\s+saul(?:'s)?\s+voice|audio\s*(?:reply|version|clip))/iu;
 
 const ICONIC_SCENE_REQUEST_RE =
   /(复刻|演绎|名场面|演一段|台词秀|better call saul\s*(?:commercial|ad)|chicanery|lightning bolts|squat cobbler|cucumber water|bagman)/iu;
@@ -95,9 +95,24 @@ const PROMPT_CACHE_TTL_MS = 15 * 60_000;
 const SETTLED_MAX = 1024;
 const SETTLED_TTL_MS = 30 * 60_000;
 
+const CURRENT_MESSAGE_MARKER_RE = /\[Current message[^\]]*\]\s*/iu;
+const GROUP_HISTORY_BLOCK_RE = /\[Chat messages since[^\]]*\][\s\S]*?(?=\[Current message[^\]]*\]|$)/giu;
+const REPLIED_BLOCK_RE = /\[Replied message[^\]]*\][\s\S]*?(?=\n\n|$)/giu;
+
+/** Isolate only the current user message so earlier group chat history or quoted messages cannot poison voice intent detection. */
+export function extractCurrentTurnPrompt(rawPrompt?: string): string {
+  const raw = String(rawPrompt ?? '').trim();
+  if (!raw) return '';
+  const currentMatch = CURRENT_MESSAGE_MARKER_RE.exec(raw);
+  if (currentMatch) {
+    return raw.slice(currentMatch.index + currentMatch[0].length).replace(REPLIED_BLOCK_RE, '').trim();
+  }
+  return raw.replace(GROUP_HISTORY_BLOCK_RE, '').replace(REPLIED_BLOCK_RE, '').trim();
+}
+
 export function hasInboundVoiceSignal(inboundVoice: boolean, userPrompt?: string): boolean {
   if (inboundVoice === true) return true;
-  const prompt = String(userPrompt ?? '');
+  const prompt = extractCurrentTurnPrompt(userPrompt);
   return prompt.length > 0 && INBOUND_VOICE_MARKER_RE.test(prompt);
 }
 
@@ -136,7 +151,7 @@ export function decideWhatsAppVoice(params: {
   if (policy === 'off') return { attach: false, reason: 'policy_off', mandatory: false };
   if (policy === 'always') return { attach: true, reason: 'policy_always', mandatory: true };
 
-  const prompt = String(params.userPrompt ?? '').trim();
+  const prompt = extractCurrentTurnPrompt(params.userPrompt);
   if (hasInboundVoiceSignal(params.inboundVoice, prompt)) {
     return { attach: true, reason: 'inbound_voice', mandatory: true };
   }

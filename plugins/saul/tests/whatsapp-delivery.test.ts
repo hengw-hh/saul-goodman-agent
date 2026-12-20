@@ -5,6 +5,7 @@ import {
   createSaulWhatsAppDeliveryBoundary,
   decideWhatsAppVoice,
   DELIVERY_BOUNDARY_GLOBAL,
+  extractCurrentTurnPrompt,
   hasInboundVoiceSignal,
   registerSaulWhatsAppDelivery,
   resolveWhatsAppVoicePolicy,
@@ -105,14 +106,55 @@ test('decideWhatsAppVoice defaults to adaptive and enforces strict deterministic
     { attach: false, reason: 'explicit_text_only', mandatory: false },
   );
 
-  // Explicit voice request is MANDATORY even on short 1-sentence replies
-  for (const prompt of ['发条语音', '来段语音', '发语音', '语音说', '帮我用语音念出来', 'Read it aloud in Saul voice']) {
+  // Explicit voice request is MANDATORY even on short 1-sentence replies (including natural CN group phrasings & "why no voice" complaints)
+  for (const prompt of [
+    '发条语音',
+    '来段语音',
+    '发语音',
+    '语音说',
+    '帮我用语音念出来',
+    'Read it aloud in Saul voice',
+    '@Saul 发一段语音',
+    '@Saul 来一条语音',
+    '@Saul 用语音',
+    '@Saul 发个英文语音',
+    '@Saul 回条语音',
+    '@Saul 怎么不发语音了？',
+    '@Saul 为什么不发语音了，发语音给我听',
+    '@Saul 为啥没语音了',
+  ]) {
     assert.deepEqual(
       decideWhatsAppVoice({ inboundVoice: false, userPrompt: prompt, replyText: shortReply }),
       { attach: true, reason: 'explicit_request', mandatory: true },
       `expected explicit_request for: ${prompt}`,
     );
   }
+
+  // Group chat history contamination must NOT trigger explicit_text_only or stale inbound_voice on the current turn
+  const groupHistoryWithTextOnly = [
+    '[Chat messages since your last reply - for context]',
+    'Alice: 刚才别发语音，纯文字就行',
+    'Bob: [Audio] earlier voice note',
+    '[Current message - respond to this]',
+    '@Saul 发语音说说你的看法',
+  ].join('\n');
+  assert.equal(extractCurrentTurnPrompt(groupHistoryWithTextOnly), '@Saul 发语音说说你的看法');
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: groupHistoryWithTextOnly, replyText: shortReply }),
+    { attach: true, reason: 'explicit_request', mandatory: true },
+  );
+
+  const groupHistoryAudioThenShortText = [
+    '[Chat messages since your last reply - for context]',
+    'Alice: [Audio] old message',
+    '[Current message - respond to this]',
+    '@Saul 晚饭吃啥',
+  ].join('\n');
+  assert.equal(hasInboundVoiceSignal(false, groupHistoryAudioThenShortText), false);
+  assert.deepEqual(
+    decideWhatsAppVoice({ inboundVoice: false, userPrompt: groupHistoryAudioThenShortText, replyText: shortReply }),
+    { attach: false, reason: 'adaptive_skip_short_reply', mandatory: false },
+  );
 
   // on_demand override
   assert.deepEqual(
