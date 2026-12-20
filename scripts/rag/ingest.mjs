@@ -29,6 +29,167 @@ async function readJsonl(filePath) {
     .map((l) => JSON.parse(l));
 }
 
+const DEFAULT_MCP_TIMEOUT_MS = 30_000;
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+
+function sanitizeToken(text, token) {
+  const str = String(text ?? '');
+  return token ? str.split(token).join('[REDACTED]') : str;
+}
+
+function parseSseMessages(rawText) {
+  const messages = [];
+  for (const block of rawText.split(/\r?\n\r?\n/u)) {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/u)) {
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length === 0) continue;
+    const payload = dataLines.join('\n').trim();
+    if (!payload || payload === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(payload);
+      if (parsed && typeof parsed === 'object') messages.push(parsed);
+    } catch {
+      // Ignore non-JSON SSE keep-alive or comment lines.
+    }
+  }
+  return messages;
+}
+
+function pickJsonRpcMessage(messages, expectedId) {
+  if (messages.length === 0) return undefined;
+  if (expectedId !== undefined) {
+    const exact = messages.find((m) => m.id === expectedId);
+    if (exact) return exact;
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if ('result' in messages[i] || 'error' in messages[i]) return messages[i];
+  }
+  return messages[messages.length - 1];
+}
+
+async function createMcpSession({ url, token, timeoutMs = DEFAULT_MCP_TIMEOUT_MS, fetchImpl = globalThis.fetch }) {
+  let sessionId;
+  let nextId = 1;
+
+  const buildHeaders = (includeSession = true) => {
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (includeSession && sessionId) headers['Mcp-Session-Id'] = sessionId;
+    return headers;
+  };
+
+  const post = async (body, { expectedId, includeSession = true } = {}) => {
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: buildHeaders(includeSession),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new Error(`mcp_transport_error: ${sanitizeToken(err?.message ?? err, token).slice(0, 200)}`);
+    }
+    const returnedSession = res.headers.get('mcp-session-id');
+    if (returnedSession && returnedSession.trim()) sessionId = returnedSession.trim();
+
+    if (!res.ok) {
+      const bodyText = sanitizeToken(await res.text().catch(() => ''), token).trim().slice(0, 200);
+      const err = new Error(bodyText ? `mcp_http_${res.status}: ${bodyText}` : `mcp_http_${res.status}`);
+      err.httpStatus = res.status;
+      throw err;
+    }
+    if (res.status === 202 || res.status === 204) return undefined;
+    const rawText = await res.text();
+    if (!rawText.trim()) return undefined;
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      return pickJsonRpcMessage(parseSseMessages(rawText), expectedId);
+    }
+    if (contentType.includes('application/json') || rawText.trimStart().startsWith('{')) {
+      return JSON.parse(rawText);
+    }
+    return pickJsonRpcMessage(parseSseMessages(rawText), expectedId);
+  };
+
+  const initialize = async (force = false) => {
+    if (force) sessionId = undefined;
+    const initId = nextId++;
+    const msg = await post(
+      {
+        jsonrpc: '2.0',
+        id: initId,
+        method: 'initialize',
+        params: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'saul-rag-ingest', version: '0.1.0' },
+        },
+      },
+      { expectedId: initId, includeSession: false },
+    );
+    if (msg?.error) {
+      throw new Error(`mcp_initialize_error: ${sanitizeToken(msg.error.message ?? 'unknown', token)}`);
+    }
+    try {
+      await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    } catch {
+      // Best-effort notification for stateful servers; ignore stateless rejections.
+    }
+  };
+
+  await initialize(false);
+
+  return {
+    async callTool(name, args) {
+      const invoke = async () => {
+        const id = nextId++;
+        return post(
+          {
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          },
+          { expectedId: id },
+        );
+      };
+      let msg;
+      try {
+        msg = await invoke();
+      } catch (err) {
+        if (err?.httpStatus === 404 && sessionId) {
+          await initialize(true);
+          msg = await invoke();
+        } else {
+          throw err;
+        }
+      }
+      if (!msg) throw new Error('mcp_empty_response');
+      if (msg.error) {
+        throw new Error(`mcp_rpc_error: ${sanitizeToken(msg.error.message ?? 'unknown', token)}`);
+      }
+      const result = msg.result;
+      if (!result || typeof result !== 'object') throw new Error('mcp_invalid_tool_result');
+      if (result.isError === true) {
+        const detail =
+          result.structuredContent !== undefined
+            ? JSON.stringify(result.structuredContent)
+            : (result.content?.[0]?.text ?? 'tool returned error');
+        throw new Error(`mcp_tool_error: ${sanitizeToken(detail, token).slice(0, 300)}`);
+      }
+      if (result.structuredContent !== undefined) return result.structuredContent;
+      if (typeof result.content?.[0]?.text === 'string') return JSON.parse(result.content[0].text);
+      throw new Error('mcp_empty_tool_result');
+    },
+  };
+}
+
 export async function runIngest({
   cleanDir = DEFAULT_CLEAN_DIR,
   dbPath = DEFAULT_DB_PATH,
@@ -37,9 +198,21 @@ export async function runIngest({
   prune = false,
   env = process.env,
   client,
+  mcpUrl,
+  mcpToken,
+  fetchImpl,
+  timeoutMs = DEFAULT_MCP_TIMEOUT_MS,
   log = console.log,
 } = {}) {
-  const embedClient = client ?? new EmbeddingClient({ env });
+  const rawMcpUrl = mcpUrl ?? env.SAUL_RAG_MCP_URL;
+  const resolvedMcpUrl = typeof rawMcpUrl === 'string' && rawMcpUrl.trim() ? rawMcpUrl.trim() : undefined;
+  const rawMcpToken = mcpToken ?? env.SAUL_RAG_MCP_TOKEN;
+  const resolvedMcpToken = typeof rawMcpToken === 'string' && rawMcpToken.trim() ? rawMcpToken.trim() : undefined;
+
+  if (resolvedMcpUrl && reindex) {
+    throw new Error('reindex_requires_offline_direct_mode: stop MCP server and omit --mcp-url to run --reindex');
+  }
+
   const stageAPath = join(cleanDir, 'canon-chunks.jsonl');
   const stageBPath = join(cleanDir, 'canon-zh-cards.jsonl');
 
@@ -52,6 +225,48 @@ export async function runIngest({
     if (await exists(stageAPath)) inputFiles.push(stageAPath);
     if (await exists(stageBPath)) inputFiles.push(stageBPath);
   }
+
+  // Online single-writer MCP mode: never opens local SQLite directly.
+  if (resolvedMcpUrl) {
+    const incoming = [];
+    for (const file of inputFiles) {
+      const rows = await readJsonl(file);
+      incoming.push(...rows);
+      log(`[ingest] Loaded ${rows.length} records from ${file}`);
+    }
+    if (incoming.length === 0) {
+      throw new Error(`no_input_jsonl_found_in: ${cleanDir}`);
+    }
+    log(`[ingest] Online MCP mode: sending ${incoming.length} records sequentially to ${resolvedMcpUrl}...`);
+    const session = await createMcpSession({
+      url: resolvedMcpUrl,
+      token: resolvedMcpToken,
+      timeoutMs,
+      fetchImpl: fetchImpl ?? globalThis.fetch,
+    });
+    let inserted = 0;
+    let vectorized = 0;
+    for (const rawDoc of incoming) {
+      const payload = await session.callTool('rag_upsert', {
+        id: rawDoc.id,
+        namespace: rawDoc.namespace ?? 'canon',
+        docType: rawDoc.doc_type ?? rawDoc.docType ?? 'canon',
+        title: rawDoc.title,
+        content: rawDoc.content,
+        metadata: rawDoc.metadata ?? {},
+      });
+      if (!payload || payload.ok !== true) {
+        const msg = sanitizeToken(payload?.message ?? payload?.error ?? 'upsert failed', resolvedMcpToken);
+        throw new Error(`mcp_upsert_failed for ${rawDoc.id}: ${msg}`);
+      }
+      inserted += 1;
+      if (payload.vectorized) vectorized += 1;
+    }
+    log(`[ingest] Online MCP ingest complete: inserted=${inserted}, vectorized=${vectorized}, mode=mcp`);
+    return { inserted, updated: 0, skipped: 0, reindexed: 0, pruned: 0, vectorized, mode: 'mcp' };
+  }
+
+  const embedClient = client ?? new EmbeddingClient({ env });
 
   const store = new RagStore(dbPath);
   try {
@@ -164,5 +379,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const prune = args.includes('--prune');
   const sourceIdx = args.indexOf('--source');
   const source = sourceIdx !== -1 && args[sourceIdx + 1] ? args[sourceIdx + 1] : 'auto';
-  await runIngest({ reindex, prune, source });
+  const mcpUrlIdx = args.indexOf('--mcp-url');
+  const mcpUrl = mcpUrlIdx !== -1 && args[mcpUrlIdx + 1] ? args[mcpUrlIdx + 1] : undefined;
+  const mcpTokenIdx = args.indexOf('--mcp-token');
+  const mcpToken = mcpTokenIdx !== -1 && args[mcpTokenIdx + 1] ? args[mcpTokenIdx + 1] : undefined;
+  await runIngest({ reindex, prune, source, mcpUrl, mcpToken });
 }

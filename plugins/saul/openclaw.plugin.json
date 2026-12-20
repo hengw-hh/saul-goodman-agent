@@ -18,6 +18,21 @@
         "type": "string",
         "minLength": 1
       },
+      "ragBackend": {
+        "type": "string",
+        "enum": [
+          "embedded",
+          "mcp"
+        ]
+      },
+      "ragMcpUrl": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ragMcpToken": {
+        "type": "string",
+        "minLength": 1
+      },
       "ragTopK": {
         "type": "integer",
         "minimum": 1,

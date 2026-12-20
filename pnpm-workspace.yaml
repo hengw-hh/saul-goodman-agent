@@ -1,5 +1,6 @@
 packages:
   - plugins/*
+  - packages/*
 allowBuilds:
   '@google/genai': true
   esbuild: true
