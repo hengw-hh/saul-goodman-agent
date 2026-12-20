@@ -28,4 +28,5 @@ test('runOfflineEval passes all baseline regression gates deterministically with
   assert.equal(result.metrics.ttsUrlExclusionRate, 1);
   assert.equal(result.metrics.adaptiveVoicePolicyRate, 1);
   assert.equal(result.metrics.hitlStateMachineRate, 1);
+  assert.equal(result.metrics.mcpRagParityRate, 1);
 });

@@ -173,9 +173,18 @@ async function loadPluginModules() {
   if (!existsSync(bundlePath)) {
     throw new Error('Missing compiled plugin bundle plugins/saul/dist/index.js. Run "pnpm build" first.');
   }
+  const mcpBundlePath = path.join(REPO_ROOT, 'packages', 'saul-rag-mcp', 'dist', 'index.js');
+  if (!existsSync(mcpBundlePath)) {
+    throw new Error('Missing compiled MCP bundle packages/saul-rag-mcp/dist/index.js. Run "pnpm build" first.');
+  }
   const mod = await import(pathToFileURL(bundlePath).href);
+  const mcpMod = await import(pathToFileURL(mcpBundlePath).href);
   return {
     rag: { searchRagDatabase: mod.searchRagDatabase },
+    mcp: {
+      RagEngine: mcpMod.RagEngine,
+      createLoopbackMcpHttpServer: mcpMod.createLoopbackMcpHttpServer,
+    },
     remember: {
       TurnTrustRegistry: mod.TurnTrustRegistry,
       authorizeRemember: mod.authorizeRemember,
@@ -223,7 +232,7 @@ const PROMPT_HYGIENE_FILES = [
 ];
 
 export async function runOfflineEval() {
-  const { rag, remember, approvals, memoryStore, vision, voice, webLookup, whatsappDelivery } = await loadPluginModules();
+  const { rag, mcp, remember, approvals, memoryStore, vision, voice, webLookup, whatsappDelivery } = await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
   const contractCases = loadJsonl(path.join(HERE, 'dataset-contract-risks.jsonl'));
@@ -736,6 +745,65 @@ export async function runOfflineEval() {
     const hitlChecksOk = hitlChecks.filter(Boolean).length;
     const hitlStateMachineRate = Number((hitlChecksOk / hitlChecks.length).toFixed(4));
 
+    // 8. MCP RAG Parity Rate: embedded searchRagDatabase vs live Loopback Streamable HTTP MCP server
+    const mcpParityCases = [...positives.slice(0, 8), ...negatives.slice(0, 4)];
+    const mcpToken = 'eval-mcp-parity-token-12345';
+    const mcpEngine = new mcp.RagEngine({
+      dbPath,
+      embeddingModel: 'offline-deterministic-256',
+      fetchImpl: fakeEmbedFetch,
+    });
+    const { server: mcpHttpServer } = mcp.createLoopbackMcpHttpServer({
+      engine: mcpEngine,
+      scopeMode: 'scoped_full',
+      host: '127.0.0.1',
+      port: 0,
+      token: mcpToken,
+    });
+    let mcpParityMatches = 0;
+    try {
+      await new Promise((resolveListen) => mcpHttpServer.listen(0, '127.0.0.1', resolveListen));
+      const addr = mcpHttpServer.address();
+      const mcpUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+      for (const item of mcpParityCases) {
+        const embeddedRes = await rag.searchRagDatabase({
+          dbPath,
+          queryText: item.query,
+          namespaces: ['canon'],
+          topK: 2,
+          minScore: 0.22,
+          minVectorScore: 0.14,
+          config: { embeddingModel: 'offline-deterministic-256', fetchImpl: fakeEmbedFetch },
+        });
+        const mcpRes = await rag.searchRagDatabase({
+          dbPath: '',
+          queryText: item.query,
+          namespaces: ['canon'],
+          topK: 2,
+          minScore: 0.22,
+          minVectorScore: 0.14,
+          config: {
+            ragBackend: 'mcp',
+            ragMcpUrl: mcpUrl,
+            ragMcpToken: mcpToken,
+          },
+        });
+        const sameOk = embeddedRes.ok === mcpRes.ok;
+        const embIds = embeddedRes.ok ? embeddedRes.hits.map((h) => `${h.id}:${h.score}`) : [];
+        const mcpIds = mcpRes.ok ? mcpRes.hits.map((h) => `${h.id}:${h.score}`) : [];
+        if (sameOk && JSON.stringify(embIds) === JSON.stringify(mcpIds)) {
+          mcpParityMatches += 1;
+        }
+      }
+    } finally {
+      await new Promise((resolveClose) => mcpHttpServer.close(resolveClose));
+      mcpEngine.close();
+    }
+    const mcpRagParityRate = mcpParityCases.length
+      ? Number((mcpParityMatches / mcpParityCases.length).toFixed(4))
+      : 0;
+
     const totalContracts = contractCases.length;
     const metrics = {
       mode: 'offline',
@@ -748,6 +816,7 @@ export async function runOfflineEval() {
         webHonestyScenarios: webChecksTotal,
         adaptiveVoiceScenarios: voiceScenarios.length,
         hitlScenarios: hitlChecks.length,
+        mcpParityScenarios: mcpParityCases.length,
       },
       canonRecallAt2,
       canonMrr,
@@ -765,6 +834,7 @@ export async function runOfflineEval() {
       ttsUrlExclusionRate,
       adaptiveVoicePolicyRate,
       hitlStateMachineRate,
+      mcpRagParityRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -794,6 +864,9 @@ export async function runOfflineEval() {
     }
     if (metrics.hitlStateMachineRate < gates.minHitlStateMachineRate) {
       failures.push(`hitlStateMachineRate ${metrics.hitlStateMachineRate} < ${gates.minHitlStateMachineRate}`);
+    }
+    if (metrics.mcpRagParityRate < gates.minMcpRagParityRate) {
+      failures.push(`mcpRagParityRate ${metrics.mcpRagParityRate} < ${gates.minMcpRagParityRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };

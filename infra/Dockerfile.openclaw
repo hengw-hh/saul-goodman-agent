@@ -4,7 +4,8 @@ WORKDIR /src
 RUN npm install --global pnpm@11.19.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY plugins/saul ./plugins/saul
-RUN pnpm install --frozen-lockfile --filter @saul/plugin... && pnpm build
+COPY packages/saul-rag-mcp ./packages/saul-rag-mcp
+RUN pnpm install --frozen-lockfile --filter @saul/plugin... && pnpm --filter @saul/plugin build
 
 FROM ghcr.io/openclaw/openclaw:2026.9.4@sha256:cc596b846506a5f4cfcee111394a2725f375f01cca2ebb492a161fd1b747f101
 USER root

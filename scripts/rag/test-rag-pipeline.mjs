@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -394,6 +395,133 @@ test('ingest + RagStore: incremental skip, model mismatch guard, --reindex migra
     assert.equal(alphaHits.length, 1);
     assert.equal(alphaHits[0].id, 'mem:group-alpha:01');
     storeAfter.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runIngest online MCP mode streams JSONL via Streamable HTTP without touching local SQLite and rejects --reindex', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'saul-rag-mcp-ingest-'));
+  try {
+    const cleanDir = join(dir, 'clean');
+    const dbPath = join(dir, 'should-not-exist.sqlite');
+    await mkdir(cleanDir, { recursive: true });
+    const records = [
+      {
+        id: 'canon:bcs:s03e05:01',
+        namespace: 'canon',
+        doc_type: 'episode_plot',
+        title: 'BCS S03E05 Chicanery',
+        content: 'Chuck loses control over the battery.',
+        metadata: { code: 'S03E05' },
+      },
+      {
+        id: 'canon:bcs:s05e08:01',
+        namespace: 'canon',
+        doc_type: 'episode_plot',
+        title: 'BCS S05E08 Bagman',
+        content: 'Jimmy walks across the desert with bail money.',
+        metadata: { code: 'S05E08' },
+      },
+    ];
+    await writeFile(join(cleanDir, 'canon-chunks.jsonl'), `${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
+
+    const secretToken = 'ingest-secret-token-42';
+    const calls = [];
+    const mockFetch = async (_url, init) => {
+      const headers = init?.headers ?? {};
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      calls.push({ method: body.method, auth: headers.Authorization, sessionId: headers['Mcp-Session-Id'], params: body.params });
+
+      if (body.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'ingest-sid-1' },
+        });
+      }
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === 'tools/call' && body.params?.name === 'rag_upsert') {
+        // Alternate JSON and SSE responses to cover both Streamable HTTP encodings.
+        if (body.params.arguments.id === 'canon:bcs:s03e05:01') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { structuredContent: { ok: true, id: body.params.arguments.id, vectorized: true } },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const ssePayload = `event: message\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, id: body.params.arguments.id, vectorized: true }) }] },
+        })}\n\n`;
+        return new Response(ssePayload, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response('unexpected', { status: 400 });
+    };
+
+    const result = await runIngest({
+      cleanDir,
+      dbPath,
+      mcpUrl: 'http://127.0.0.1:20145/mcp',
+      mcpToken: secretToken,
+      fetchImpl: mockFetch,
+      log: () => {},
+    });
+
+    assert.deepEqual(result, {
+      inserted: 2,
+      updated: 0,
+      skipped: 0,
+      reindexed: 0,
+      pruned: 0,
+      vectorized: 2,
+      mode: 'mcp',
+    });
+    assert.equal(existsSync(dbPath), false);
+    assert.equal(calls.length, 4); // initialize + notifications/initialized + 2x rag_upsert
+    assert.ok(calls.every((c) => c.auth === `Bearer ${secretToken}`));
+    assert.equal(calls[2].sessionId, 'ingest-sid-1');
+    assert.equal(calls[2].params.arguments.docType, 'episode_plot');
+    assert.equal(calls[3].sessionId, 'ingest-sid-1');
+
+    // --reindex must fail cleanly when mcpUrl is set.
+    await assert.rejects(
+      () =>
+        runIngest({
+          cleanDir,
+          dbPath,
+          mcpUrl: 'http://127.0.0.1:20145/mcp',
+          mcpToken: secretToken,
+          reindex: true,
+          fetchImpl: mockFetch,
+          log: () => {},
+        }),
+      /reindex_requires_offline_direct_mode/,
+    );
+    assert.equal(existsSync(dbPath), false);
+
+    // HTTP errors must not leak bearer token.
+    await assert.rejects(
+      () =>
+        runIngest({
+          cleanDir,
+          dbPath,
+          mcpUrl: 'http://127.0.0.1:20145/mcp',
+          mcpToken: secretToken,
+          fetchImpl: async () => new Response(`denied ${secretToken}`, { status: 401 }),
+          log: () => {},
+        }),
+      (err) => {
+        assert.match(err.message, /mcp_http_401/);
+        assert.equal(err.message.includes(secretToken), false);
+        return true;
+      },
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

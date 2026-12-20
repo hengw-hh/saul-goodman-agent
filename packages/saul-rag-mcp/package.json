@@ -1,0 +1,33 @@
+{
+  "name": "@saul/rag-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standard dual-mode (stdio + loopback Streamable HTTP) MCP Server exposing Saul Goodman's portable node:sqlite hybrid RAG engine with protocol-level namespace isolation.",
+  "bin": {
+    "saul-rag-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./engine": "./dist/rag-engine.js"
+  },
+  "files": [
+    "dist",
+    "package.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && esbuild src/index.ts src/rag-engine.ts src/cli.ts --bundle --platform=node --format=esm --packages=external --external:node:sqlite --outdir=dist --sourcemap",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test tests/**/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.6",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.13",
+    "typescript": "5.9.2"
+  }
+}

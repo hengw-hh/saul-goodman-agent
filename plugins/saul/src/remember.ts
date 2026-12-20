@@ -27,9 +27,10 @@ import {
   type ProvenanceMarker,
   type RememberResult,
 } from './memory-store.js';
+import { resolveRagMcpConfig } from './rag-mcp-client.js';
 import {
   archiveColdMemories,
-  forgetColdMemories,
+  forgetColdMemoriesAsync,
   groupRagNamespace,
   type RagRuntimeConfig,
 } from './rag-runtime.js';
@@ -452,9 +453,12 @@ export async function runRemember(
     markProvenance,
   });
 
-  // Bridge evicted hot bullets & forget actions to isolated SQLite cold memory (best-effort, never breaks hot writes).
+  // Bridge evicted hot bullets & forget actions to isolated cold memory (MCP or SQLite, best-effort).
+  const ragConfig = dependencies.ragConfig ?? {};
+  const mcpCfg = resolveRagMcpConfig(ragConfig, dependencies.env ?? process.env);
   const ragDbPath =
-    dependencies.ragConfig?.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+    ragConfig.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+  const coldEnabled = mcpCfg.backend === 'mcp' ? Boolean(mcpCfg.url) : Boolean(ragDbPath);
   const coldNamespace =
     isGroup && context.sessionKey
       ? groupRagNamespace(context.sessionKey)
@@ -463,15 +467,15 @@ export async function runRemember(
         : undefined;
   const coldDocType = isGroup ? 'group_memory' : 'private_memory';
 
-  if (ragDbPath && coldNamespace) {
+  if (coldEnabled && coldNamespace) {
     if (result.ok && action === 'add' && result.evicted && result.evicted.length > 0) {
       try {
         const archived = await archiveColdMemories({
-          dbPath: ragDbPath,
+          dbPath: ragDbPath ?? '',
           namespace: coldNamespace,
           docType: coldDocType,
           bullets: result.evicted,
-          config: dependencies.ragConfig ?? {},
+          config: ragConfig,
           env: dependencies.env,
           nowMs: nowDate.getTime(),
         });
@@ -485,10 +489,12 @@ export async function runRemember(
       }
     } else if (action === 'forget') {
       try {
-        const coldRemoved = forgetColdMemories({
+        const coldRemoved = await forgetColdMemoriesAsync({
           dbPath: ragDbPath,
           namespace: coldNamespace,
           query: params.text,
+          config: ragConfig,
+          env: dependencies.env,
         });
         if (coldRemoved > 0) {
           if (result.ok) {

@@ -12,6 +12,9 @@ import { registerSaulWhatsAppDelivery } from './whatsapp-delivery.js';
 interface SaulPluginRawConfig {
   timezoneOffsetHours?: number;
   ragDbPath?: string;
+  ragBackend?: 'embedded' | 'mcp';
+  ragMcpUrl?: string;
+  ragMcpToken?: string;
   ragTopK?: number;
   ragMinScore?: number;
   ragMinVectorScore?: number;
@@ -34,6 +37,9 @@ const saulPluginConfigSchema = {
     properties: {
       timezoneOffsetHours: { type: 'integer', minimum: -12, maximum: 14 },
       ragDbPath: { type: 'string', minLength: 1 },
+      ragBackend: { type: 'string', enum: ['embedded', 'mcp'] },
+      ragMcpUrl: { type: 'string', minLength: 1 },
+      ragMcpToken: { type: 'string', minLength: 1 },
       ragTopK: { type: 'integer', minimum: 1, maximum: 3 },
       ragMinScore: { type: 'number', minimum: 0, maximum: 1 },
       ragMinVectorScore: { type: 'number', minimum: 0, maximum: 1 },
@@ -65,6 +71,9 @@ const entry = definePluginEntry({
       typeof rawConfig.timezoneOffsetHours === 'number' ? rawConfig.timezoneOffsetHours : 8;
     const ragConfig: RagRuntimeConfig = {
       ...(rawConfig.ragDbPath ? { dbPath: rawConfig.ragDbPath } : {}),
+      ...(rawConfig.ragBackend ? { ragBackend: rawConfig.ragBackend } : {}),
+      ...(rawConfig.ragMcpUrl ? { ragMcpUrl: rawConfig.ragMcpUrl } : {}),
+      ...(rawConfig.ragMcpToken ? { ragMcpToken: rawConfig.ragMcpToken } : {}),
       ...(typeof rawConfig.ragTopK === 'number' ? { topK: rawConfig.ragTopK } : {}),
       ...(typeof rawConfig.ragMinScore === 'number' ? { minScore: rawConfig.ragMinScore } : {}),
       ...(typeof rawConfig.ragMinVectorScore === 'number'
@@ -102,6 +111,7 @@ const entry = definePluginEntry({
 export default entry;
 
 export { searchRagDatabase } from './rag-runtime.js';
+export { SaulRagMcpClient, resolveRagMcpConfig } from './rag-mcp-client.js';
 export {
   TurnTrustRegistry,
   authorizeRemember,

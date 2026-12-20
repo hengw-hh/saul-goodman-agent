@@ -6,6 +6,7 @@ import {
 } from 'openclaw/plugin-sdk/core';
 import { chatKind } from './remember.js';
 import { saulTelemetry } from './telemetry.js';
+import { resolveRagMcpConfig } from './rag-mcp-client.js';
 import {
   DEFAULT_RAG_TOP_K,
   MAX_RAG_TOP_K,
@@ -68,8 +69,13 @@ export async function runRecall(
     return { ok: false, status: 'refused', message: '检索关键词不能为空。' };
   }
   const ragConfig = dependencies.ragConfig ?? {};
+  const mcpCfg = resolveRagMcpConfig(ragConfig, dependencies.env ?? process.env);
   const dbPath = ragConfig.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
-  if (!dbPath) {
+  if (mcpCfg.backend === 'mcp') {
+    if (!mcpCfg.url) {
+      return { ok: false, status: 'unavailable', message: '已启用 MCP RAG 后端但未配置 ragMcpUrl。' };
+    }
+  } else if (!dbPath) {
     return { ok: false, status: 'unavailable', message: '未配置 RAG 检索库路径。' };
   }
 
@@ -85,7 +91,7 @@ export async function runRecall(
 
   const started = Date.now();
   const outcome = await searchRagDatabase({
-    dbPath,
+    dbPath: dbPath ?? '',
     queryText: query,
     namespaces,
     topK: params.topK,

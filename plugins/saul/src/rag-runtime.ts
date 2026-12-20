@@ -2,12 +2,16 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveRagMcpConfig, SaulRagMcpClient } from './rag-mcp-client.js';
 
 export type RagSourceFilter = 'all' | 'canon' | 'memory';
 export type ChatKindLike = 'direct' | 'group' | 'other';
 
 export interface RagRuntimeConfig {
   dbPath?: string;
+  ragBackend?: 'embedded' | 'mcp';
+  ragMcpUrl?: string;
+  ragMcpToken?: string;
   topK?: number;
   minScore?: number;
   minVectorScore?: number;
@@ -53,6 +57,31 @@ export const COLD_MEMORY_HALF_LIFE_DAYS = 60;
 const EMBED_CACHE_MAX = 64;
 const EMBED_CACHE_TTL_MS = 10 * 60_000;
 const runtimeEmbedCache = new Map<string, { vec: Float32Array; at: number }>();
+const runtimeMcpClients = new Map<string, SaulRagMcpClient>();
+
+function getRagMcpClient(
+  mcpCfg: { url: string; token?: string; timeoutMs: number },
+  config: RagRuntimeConfig,
+): SaulRagMcpClient {
+  if (config.fetchImpl) {
+    return new SaulRagMcpClient({
+      url: mcpCfg.url,
+      token: mcpCfg.token,
+      timeoutMs: mcpCfg.timeoutMs,
+      fetchImpl: config.fetchImpl,
+    });
+  }
+  const cacheKey = `${mcpCfg.url}|${mcpCfg.token ?? ''}|${mcpCfg.timeoutMs}`;
+  const existing = runtimeMcpClients.get(cacheKey);
+  if (existing) return existing;
+  const created = new SaulRagMcpClient({
+    url: mcpCfg.url,
+    token: mcpCfg.token,
+    timeoutMs: mcpCfg.timeoutMs,
+  });
+  runtimeMcpClients.set(cacheKey, created);
+  return created;
+}
 
 /** Canonical per-group RAG namespace, strictly isolated from Owner private memory and other groups. */
 export function groupRagNamespace(sessionKey: string): string {
@@ -266,17 +295,38 @@ export async function searchRagDatabase(params: {
   if (namespaces.length === 0) {
     return { ok: true, hits: [], namespacesSearched: [], note: '当前会话无权检索目标记忆范围。' };
   }
+  const topK = Math.max(1, Math.min(MAX_RAG_TOP_K, params.topK ?? config.topK ?? DEFAULT_RAG_TOP_K));
+  const minScore = params.minScore ?? config.minScore ?? DEFAULT_RAG_MIN_SCORE;
+  const minVectorScore = params.minVectorScore ?? config.minVectorScore ?? DEFAULT_RAG_MIN_VECTOR_SCORE;
+
+  const mcpCfg = resolveRagMcpConfig(config, env);
+  if (mcpCfg.backend === 'mcp') {
+    if (!mcpCfg.url) {
+      return { ok: false, status: 'unavailable', message: '已启用 MCP RAG 后端但未配置 ragMcpUrl。' };
+    }
+    try {
+      const client = getRagMcpClient({ url: mcpCfg.url, token: mcpCfg.token, timeoutMs: mcpCfg.timeoutMs }, config);
+      return await client.search({
+        query: queryText,
+        namespaces,
+        topK,
+        minScore,
+        minVectorScore,
+      });
+    } catch {
+      return { ok: false, status: 'unavailable', message: 'RAG MCP 服务暂时不可用，无法执行语义检索。' };
+    }
+  }
+
   if (!existsSync(dbPath)) {
     return { ok: false, status: 'unavailable', message: '记忆与剧集检索库尚未初始化。' };
   }
 
   const embedCfg = resolveRuntimeEmbedConfig(config, env);
-  const topK = Math.max(1, Math.min(MAX_RAG_TOP_K, params.topK ?? config.topK ?? DEFAULT_RAG_TOP_K));
-  const minScore = params.minScore ?? config.minScore ?? DEFAULT_RAG_MIN_SCORE;
-  const minVectorScore = params.minVectorScore ?? config.minVectorScore ?? DEFAULT_RAG_MIN_VECTOR_SCORE;
 
   const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
   try {
+    db.exec('PRAGMA busy_timeout = 3000;');
     const modelRow = db.prepare('SELECT value FROM index_meta WHERE key = ?').get('embedding_model') as
       | { value?: string }
       | undefined;
@@ -419,10 +469,32 @@ export async function archiveColdMemories(params: {
   const { dbPath, namespace, docType, bullets, config, env = process.env, nowMs = Date.now() } = params;
   if (bullets.length === 0) return { archived: 0, vectorized: 0 };
 
+  const mcpCfg = resolveRagMcpConfig(config, env);
+  if (mcpCfg.backend === 'mcp') {
+    if (!mcpCfg.url) return { archived: 0, vectorized: 0 };
+    const client = getRagMcpClient({ url: mcpCfg.url, token: mcpCfg.token, timeoutMs: mcpCfg.timeoutMs }, config);
+    let archived = 0;
+    let vectorized = 0;
+    for (let i = 0; i < bullets.length; i += 1) {
+      const text = bullets[i].trim();
+      if (!text) continue;
+      const hash = createHash('sha256').update(`${namespace}\n${text}`).digest('hex');
+      const id = `cold:${namespace}:${hash.slice(0, 16)}`;
+      const title = text.slice(0, 48);
+      const metadata = { archivedFrom: 'saul_remember', archivedAt: new Date(nowMs).toISOString() };
+      const res = await client.upsert({ id, namespace, docType, title, content: text, metadata });
+      if (res.ok) {
+        archived += 1;
+        if (res.vectorized) vectorized += 1;
+      }
+    }
+    return { archived, vectorized };
+  }
+
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;');
     initSchema(db);
 
     const embedCfg = resolveRuntimeEmbedConfig(config, env);
@@ -503,6 +575,7 @@ export function forgetColdMemories(params: { dbPath: string; namespace: string; 
 
   const db = new DatabaseSync(dbPath);
   try {
+    db.exec('PRAGMA busy_timeout = 3000;');
     const rows = db
       .prepare("SELECT rowid, content FROM documents WHERE namespace = ? AND doc_type IN ('group_memory', 'private_memory')")
       .all(namespace) as Array<{ rowid: number | bigint; content: string }>;
@@ -518,4 +591,26 @@ export function forgetColdMemories(params: { dbPath: string; namespace: string; 
   } finally {
     db.close();
   }
+}
+
+/** Async cold-memory deletion that routes through MCP when `ragBackend === 'mcp'`, else local SQLite. */
+export async function forgetColdMemoriesAsync(params: {
+  dbPath?: string;
+  namespace: string;
+  query: string;
+  config?: RagRuntimeConfig;
+  env?: NodeJS.ProcessEnv;
+}): Promise<number> {
+  const { dbPath, namespace, query, config = {}, env = process.env } = params;
+  const mcpCfg = resolveRagMcpConfig(config, env);
+  if (mcpCfg.backend === 'mcp') {
+    if (!mcpCfg.url) return 0;
+    const needle = normalizeForMatch(query);
+    if (needle.length < 2) return 0;
+    const client = getRagMcpClient({ url: mcpCfg.url, token: mcpCfg.token, timeoutMs: mcpCfg.timeoutMs }, config);
+    const res = await client.forget({ namespace, query });
+    return res.ok ? res.removed : 0;
+  }
+  if (!dbPath) return 0;
+  return forgetColdMemories({ dbPath, namespace, query });
 }

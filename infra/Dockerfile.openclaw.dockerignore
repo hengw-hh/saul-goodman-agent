@@ -9,6 +9,12 @@
 plugins/saul/node_modules
 plugins/saul/dist
 plugins/saul/*.tsbuildinfo
+!packages/
+!packages/saul-rag-mcp/
+!packages/saul-rag-mcp/**
+packages/saul-rag-mcp/node_modules
+packages/saul-rag-mcp/dist
+packages/saul-rag-mcp/*.tsbuildinfo
 !infra/
 !infra/Dockerfile.openclaw
 !infra/openclaw/

@@ -137,6 +137,14 @@ pnpm briefing:setup --status
 
 # Optional on-demand Jaeger OTLP trace UI (http://127.0.0.1:16686; disabled by default)
 SAUL_OTLP_ENDPOINT=http://jaeger:4318/v1/traces docker compose --env-file infra/.env -f infra/compose.yaml -f infra/compose.observability.yaml --profile observability up -d
+
+# Optional Standard MCP Server for Hybrid RAG (`packages/saul-rag-mcp`)
+# External clients (Claude Desktop / Cursor / Orca): zero-port stdio, locked to read-only public `canon`
+pnpm rag:mcp -- --transport stdio --scope-mode canon_readonly
+# Local single-writer Loopback Streamable HTTP (for @saul/plugin `ragBackend: "mcp"` & online `ingest.mjs --mcp-url`)
+SAUL_RAG_MCP_TOKEN=<your-local-token> pnpm rag:mcp:http
+# Print OpenClaw `openclaw mcp add` & external MCP JSON snippets
+node scripts/setup-rag-mcp.mjs --transport stdio --scope-mode canon_readonly
 ```
 
 ### 5. Stop Services (Preserving Volumes)
