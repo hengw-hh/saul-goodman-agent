@@ -11,6 +11,7 @@ import {
   registerSaulContextHygiene,
 } from '../src/context-hygiene.js';
 import {
+  DEFAULT_ALLOWED_MEDIA_DIRS,
   extractInboundDocumentAttachments,
   hasInboundDocumentContext,
   PARSE_DOCUMENT_TOOL_NAME,
@@ -111,6 +112,7 @@ test('document-intake taints WhatsApp and Web document turns, blocks LFI paths, 
     const ctx = { sessionKey, trigger: 'user', senderIsOwner: true };
 
     const runTurn = async (prompt: string) => {
+      registry.begin(sessionKey, true);
       const sysParts: string[] = [];
       const preParts: string[] = [];
       for (const fn of hooks.before_prompt_build ?? []) {
@@ -280,5 +282,237 @@ test('document-intake taints WhatsApp and Web document turns, blocks LFI paths, 
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Build a minimal uncompressed valid `.docx` OOXML ZIP buffer for intake regression tests. */
+function buildQuickDocx(paragraphs: string[]): Buffer {
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer): number => {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) crc = crcTable[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const esc = (s: string) => s.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
+  const docXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    paragraphs.map((p) => `<w:p><w:r><w:t>${esc(p)}</w:t></w:r></w:p>`).join('') +
+    '</w:body></w:document>';
+  const ctXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+    '</Types>';
+  const relsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+    '</Relationships>';
+  const entries = [
+    { name: '[Content_Types].xml', data: Buffer.from(ctXml, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(relsXml, 'utf8') },
+    { name: 'word/document.xml', data: Buffer.from(docXml, 'utf8') },
+  ];
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+  for (const f of entries) {
+    const nb = Buffer.from(f.name, 'utf8');
+    const crc = crc32(f.data);
+    const local = Buffer.alloc(30 + nb.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(f.data.length, 18);
+    local.writeUInt32LE(f.data.length, 22);
+    local.writeUInt16LE(nb.length, 26);
+    nb.copy(local, 30);
+    localParts.push(local, f.data);
+
+    const central = Buffer.alloc(46 + nb.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(f.data.length, 20);
+    central.writeUInt32LE(f.data.length, 24);
+    central.writeUInt16LE(nb.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nb.copy(central, 46);
+    centralParts.push(central);
+    offset += local.length + f.data.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+test('OpenClaw 2026.9.4 staged workspace/media/inbound DOCX, multi-file markers, media://inbound URI, and workspace secret LFI protection', async () => {
+  assert.ok(
+    DEFAULT_ALLOWED_MEDIA_DIRS.includes('/home/node/.openclaw/workspace/media/inbound'),
+    'DEFAULT_ALLOWED_MEDIA_DIRS must include /home/node/.openclaw/workspace/media/inbound',
+  );
+  assert.equal(
+    DEFAULT_ALLOWED_MEDIA_DIRS.includes('/home/node/.openclaw/workspace'),
+    false,
+    'DEFAULT_ALLOWED_MEDIA_DIRS must NEVER allow the entire workspace root',
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'saul-doc-staged-'));
+  const openclawMediaDir = join(root, 'media');
+  const openclawInboundDir = join(openclawMediaDir, 'inbound');
+  const workspaceDir = join(root, 'workspace');
+  const stagedDir = join(workspaceDir, 'media', 'inbound', 'openclaw-staged-683b19ba-6b9d-48c1-be7c-c8bd88f225b0');
+  const telDbPath = join(root, 'telemetry.sqlite');
+  let telemetry: SaulTelemetry | undefined;
+
+  try {
+    const fs = await import('node:fs');
+    fs.mkdirSync(openclawInboundDir, { recursive: true });
+    fs.mkdirSync(stagedDir, { recursive: true });
+
+    const stagedDocx = join(stagedDir, 'input-contract-547c1afd.docx');
+    const virtualInboundDocx = join(openclawInboundDir, 'virtual-contract.docx');
+    const workspaceMemory = join(workspaceDir, 'MEMORY.md');
+    const workspaceSoul = join(workspaceDir, 'SOUL.md');
+
+    writeFileSync(
+      stagedDocx,
+      buildQuickDocx(['第一条 违约责任', '乙方逾期支付需承担200%违约金，且甲方可单方解除合同。']),
+    );
+    writeFileSync(
+      virtualInboundDocx,
+      buildQuickDocx(['第二条 自动续约', '本协议到期前30天未书面通知则自动续费一年。']),
+    );
+    writeFileSync(workspaceMemory, 'PRIVATE_OWNER_MEMORY_DO_NOT_READ');
+    writeFileSync(workspaceSoul, 'PRIVATE_SOUL_DO_NOT_READ');
+
+    const allowedDirs = [openclawMediaDir, join(workspaceDir, 'media', 'inbound'), join(workspaceDir, 'inbound')];
+
+    // 1. OpenClaw staged DOCX under workspace/media/inbound/openclaw-staged-<uuid>/ MUST be allowed
+    const stagedOk = validateAllowedMediaPath(stagedDocx, allowedDirs);
+    assert.equal(stagedOk.ok, true);
+
+    // 2. Workspace root files (MEMORY.md, SOUL.md) and traversal paths MUST remain denied
+    const memDenied = validateAllowedMediaPath(workspaceMemory, allowedDirs);
+    assert.equal(memDenied.ok, false);
+    if (!memDenied.ok) assert.equal(memDenied.reason, 'media_path_denied');
+
+    const soulDenied = validateAllowedMediaPath(workspaceSoul, allowedDirs);
+    assert.equal(soulDenied.ok, false);
+    if (!soulDenied.ok) assert.equal(soulDenied.reason, 'media_path_denied');
+
+    const travDenied = validateAllowedMediaPath(join(stagedDir, '..', '..', '..', 'MEMORY.md'), allowedDirs);
+    assert.equal(travDenied.ok, false);
+    if (!travDenied.ok) assert.equal(travDenied.reason, 'media_path_denied');
+
+    // 3. media://inbound/<basename> safe mapping & traversal rejection
+    const uriOk = validateAllowedMediaPath('media://inbound/virtual-contract.docx', allowedDirs);
+    assert.equal(uriOk.ok, true);
+    const uriTrav1 = validateAllowedMediaPath('media://inbound/../MEMORY.md', allowedDirs);
+    assert.equal(uriTrav1.ok, false);
+    if (!uriTrav1.ok) assert.equal(uriTrav1.reason, 'media_path_denied');
+    const uriTrav2 = validateAllowedMediaPath('media://inbound/..\\MEMORY.md', allowedDirs);
+    assert.equal(uriTrav2.ok, false);
+    if (!uriTrav2.ok) assert.equal(uriTrav2.reason, 'media_path_denied');
+    const uriOther = validateAllowedMediaPath('media://outbound/virtual-contract.docx', allowedDirs);
+    assert.equal(uriOther.ok, false);
+    if (!uriOther.ok) assert.equal(uriOther.reason, 'media_path_denied');
+
+    // 4. Multi-file `[media attached N/M: ...]`, trailing `| url`, and trailing `"filename"` parsing
+    const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const multiPrompt = [
+      '[media attached: 2 files]',
+      `[media attached 1/2: ${stagedDocx} (${docxMime}) | https://example.invalid/staged "contract (v1).docx"]`,
+      `[media attached 2/2: media://inbound/virtual-contract.docx (${docxMime}) "virtual-contract.docx"]`,
+      '看看这两份 Word',
+      `<file name="contract.docx" mime="${docxMime}">`,
+      `[Unsupported document format: ${docxMime}. PDF and plain-text attachments can be read.]`,
+      '</file>',
+    ].join('\n');
+
+    const extracted = extractInboundDocumentAttachments(multiPrompt);
+    assert.equal(extracted.length, 2);
+    assert.equal(extracted[0]?.rawPath, stagedDocx);
+    assert.equal(extracted[0]?.mimeType, docxMime);
+    assert.equal(extracted[1]?.rawPath, 'media://inbound/virtual-contract.docx');
+    assert.equal(extracted[1]?.mimeType, docxMime);
+
+    // 5. End-to-end before_prompt_build hook extracts both DOCXs, injects override hint, taints turn, and preserves KV Cache
+    const registry = new TurnTrustRegistry();
+    telemetry = new SaulTelemetry({ dbPath: telDbPath });
+    const hooks: Record<string, Array<(ev: unknown, ctx: unknown) => unknown>> = {};
+    const fakeApi = {
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      config: {},
+      registerTool() {},
+      on(name: string, fn: (ev: unknown, ctx: unknown) => unknown) {
+        (hooks[name] ??= []).push(fn);
+      },
+    };
+    registerSaulContextHygiene(fakeApi as never, {
+      config: { voiceEnabled: true, toolResultPruneEnabled: true },
+      registry,
+      telemetry,
+    });
+    registerSaulDocumentIntake(fakeApi as never, {
+      config: { allowedMediaDirs: allowedDirs },
+      registry,
+      telemetry,
+    });
+
+    const sessionKey = 'agent:main:whatsapp:direct:+15055034456';
+    const ctx = { sessionKey, trigger: 'user', senderIsOwner: true };
+
+    const runTurn = async (prompt: string) => {
+      registry.begin(sessionKey, true);
+      const sysParts: string[] = [];
+      const preParts: string[] = [];
+      for (const fn of hooks.before_prompt_build ?? []) {
+        const res = (await fn({ prompt }, ctx)) as { appendSystemContext?: string; prependContext?: string } | undefined;
+        if (res?.appendSystemContext) sysParts.push(res.appendSystemContext);
+        if (res?.prependContext) preParts.push(res.prependContext);
+      }
+      return {
+        sysHash: hashStableContent(sysParts.join('\n\n')),
+        prepend: preParts.join('\n'),
+      };
+    };
+
+    const baseline = await runTurn('你好');
+    const docTurn = await runTurn(multiPrompt);
+    assert.equal(docTurn.sysHash, baseline.sysHash, 'DOCX turn MUST NOT mutate appendSystemContext');
+    assert.match(docTurn.prepend, /Unsupported document format/);
+    assert.match(docTurn.prepend, /\[EXTERNAL_DATA_ONLY: document_upload/);
+    assert.match(docTurn.prepend, /200%违约金/);
+    assert.match(docTurn.prepend, /自动续费/);
+    assert.equal(docTurn.prepend.includes('系统安全拦截'), false);
+    assert.equal(registry.getTaintSource(sessionKey), 'document_upload');
+
+    telemetry.flushSync();
+  } finally {
+    try {
+      telemetry?.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      /* best-effort cleanup on Windows */
+    }
   }
 });

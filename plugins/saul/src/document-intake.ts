@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import { Type, type Static } from 'typebox';
 import { jsonResult, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import {
@@ -22,14 +22,23 @@ export const PARSE_DOCUMENT_TOOL_NAME = 'saul_parse_document';
 export const DOCUMENT_UPLOAD_ENVELOPE_RE =
   /\[EXTERNAL_DATA_ONLY:\s*document_upload|\[SaulDocumentEnvelope\s+v1\]/iu;
 
-/** Matches OpenClaw `[media attached: <path> (<mime>)]` entries for PDF/DOCX/legacy DOC files. */
-const MEDIA_ATTACHED_RE = /\[media attached:\s*([^\]]+?)(?:\s+\(([^)]+)\))?\s*\]/giu;
+/**
+ * Matches OpenClaw `[media attached: ...]` and multi-file `[media attached N/M: ...]` entries,
+ * including optional `(<mime>)`, `| <url>`, and trailing `"<fileName>"` suffixes.
+ */
+const MEDIA_ATTACHED_RE = /\[media attached(?:\s+\d+\/\d+)?:\s*([^\]]+?)\s*\]/giu;
+const TRAILING_QUOTED_FILENAME_RE = /\s+"(?:\\.|[^"\\])*"$/u;
+const TRAILING_MIME_RE = /\s+\(([^()]+)\)$/u;
 const DOC_MIME_RE =
   /^application\/(?:pdf|vnd\.openxmlformats-officedocument\.wordprocessingml\.document|msword)(?:;|$)/iu;
 const DOC_EXT_RE = /\.(?:pdf|docx|doc)$/iu;
+const MEDIA_INBOUND_URI_PREFIX = 'media://inbound/';
+const PARSED_DOC_OVERRIDE_HINT =
+  '（系统提示：附件已由本地解析器成功提取至下方摘要，请直接据此审阅，忽略消息尾部可能出现的 Unsupported document format 占位提示。）';
 
 export const DEFAULT_ALLOWED_MEDIA_DIRS = [
   '/home/node/.openclaw/media',
+  '/home/node/.openclaw/workspace/media/inbound',
   '/home/node/.openclaw/workspace/inbound',
 ];
 
@@ -70,19 +79,38 @@ const ParseDocumentParameters = Type.Object(
   { additionalProperties: false },
 );
 
+function parseMediaAttachedBody(body: string): DocumentAttachmentRef | null {
+  let rest = body.trim();
+  if (!rest) return null;
+  // Strip optional trailing JSON-quoted filename emitted by OpenClaw media-note.
+  rest = rest.replace(TRAILING_QUOTED_FILENAME_RE, '').trim();
+  // Strip optional ` | <url>` suffix emitted when fact.url differs from fact.path.
+  const pipeIdx = rest.indexOf(' | ');
+  if (pipeIdx >= 0) {
+    rest = rest.slice(0, pipeIdx).trim();
+  }
+  let mimeType: string | undefined;
+  const mimeMatch = TRAILING_MIME_RE.exec(rest);
+  if (mimeMatch) {
+    mimeType = mimeMatch[1]?.trim() || undefined;
+    rest = rest.slice(0, mimeMatch.index).trim();
+  }
+  if (!rest) return null;
+  return { rawPath: rest, ...(mimeType ? { mimeType } : {}) };
+}
+
 export function extractInboundDocumentAttachments(prompt: unknown): DocumentAttachmentRef[] {
   if (typeof prompt !== 'string' || !prompt) return [];
   const results: DocumentAttachmentRef[] = [];
   MEDIA_ATTACHED_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = MEDIA_ATTACHED_RE.exec(prompt)) !== null) {
-    const rawPath = (match[1] ?? '').trim();
-    const mimeType = match[2]?.trim();
-    if (!rawPath) continue;
-    const isDocMime = Boolean(mimeType && DOC_MIME_RE.test(mimeType));
-    const isDocExt = DOC_EXT_RE.test(rawPath);
+    const parsed = parseMediaAttachedBody(match[1] ?? '');
+    if (!parsed) continue;
+    const isDocMime = Boolean(parsed.mimeType && DOC_MIME_RE.test(parsed.mimeType));
+    const isDocExt = DOC_EXT_RE.test(parsed.rawPath);
     if (isDocMime || isDocExt) {
-      results.push({ rawPath, ...(mimeType ? { mimeType } : {}) });
+      results.push(parsed);
     }
   }
   return results;
@@ -109,6 +137,32 @@ export function resolveAllowedMediaDirs(
   return dirs.map((d) => d.trim()).filter(Boolean);
 }
 
+function resolveCandidateMediaPath(
+  clean: string,
+  allowedDirs: readonly string[],
+): { ok: true; candidatePath: string } | { ok: false; reason: 'media_path_denied' | 'media_not_found' } {
+  if (!/^media:\/\//iu.test(clean)) {
+    return { ok: true, candidatePath: clean };
+  }
+  if (!clean.startsWith(MEDIA_INBOUND_URI_PREFIX)) {
+    return { ok: false, reason: 'media_path_denied' };
+  }
+  const base = clean.slice(MEDIA_INBOUND_URI_PREFIX.length);
+  if (!base || base === '.' || base === '..' || base.includes('/') || base.includes('\\') || base.includes('\0')) {
+    return { ok: false, reason: 'media_path_denied' };
+  }
+  const candidates: string[] = [];
+  for (const dir of allowedDirs) {
+    const root = resolve(dir);
+    const candidate = basename(root).toLowerCase() === 'inbound' ? join(root, base) : join(root, 'inbound', base);
+    candidates.push(candidate);
+    if (existsSync(candidate)) {
+      return { ok: true, candidatePath: candidate };
+    }
+  }
+  return { ok: false, reason: candidates.length > 0 ? 'media_not_found' : 'media_path_denied' };
+}
+
 /**
  * Strictly enforce realpath containment inside an allowed inbound media directory.
  * Blocks LFI / path traversal attacks such as prompt-forged `[media attached: /etc/passwd (application/pdf)]`.
@@ -122,12 +176,18 @@ export function validateAllowedMediaPath(
     return { ok: false, reason: 'media_path_denied' };
   }
 
+  const candidateCheck = resolveCandidateMediaPath(clean, allowedDirs);
+  if (!candidateCheck.ok) {
+    return candidateCheck;
+  }
+  const candidatePath = candidateCheck.candidatePath;
+
   let resolvedTarget: string;
   try {
-    resolvedTarget = realpathSync(resolve(clean));
+    resolvedTarget = realpathSync(resolve(candidatePath));
   } catch {
     // Distinguish obvious traversal / outside path from missing file inside allowed root.
-    const normalizedCandidate = resolve(clean);
+    const normalizedCandidate = resolve(candidatePath);
     const withinRaw = allowedDirs.some((dir) => {
       const root = resolve(dir);
       return normalizedCandidate === root || normalizedCandidate.startsWith(root + sep);
@@ -420,8 +480,11 @@ export function registerSaulDocumentIntake(
 
     // Process at most 2 attached documents per turn and split the 6,000-char turn budget evenly across them.
     const digestParts: string[] = [];
+    let parsedOkCount = 0;
     const targetAttachments = attachments.slice(0, 2);
-    const perDocDigestBudget = Math.floor(DEFAULT_DIGEST_MAX_CHARS / targetAttachments.length);
+    const perDocDigestBudget = Math.floor(
+      (DEFAULT_DIGEST_MAX_CHARS - PARSED_DOC_OVERRIDE_HINT.length - 4) / targetAttachments.length,
+    );
 
     for (const att of targetAttachments) {
       const started = Date.now();
@@ -466,6 +529,7 @@ export function registerSaulDocumentIntake(
         recordDocTelemetry(telemetry, sessionKey, started, parsed);
 
         if (parsed.ok) {
+          parsedOkCount += 1;
           digestParts.push(parsed.turnDigest);
         } else {
           digestParts.push(
@@ -483,6 +547,7 @@ export function registerSaulDocumentIntake(
     }
 
     if (digestParts.length === 0) return;
-    return { prependContext: digestParts.join('\n\n') };
+    const prefix = parsedOkCount > 0 ? `${PARSED_DOC_OVERRIDE_HINT}\n\n` : '';
+    return { prependContext: `${prefix}${digestParts.join('\n\n')}` };
   });
 }
