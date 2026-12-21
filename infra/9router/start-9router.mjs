@@ -97,6 +97,7 @@ function startLauncher() {
     });
   }
   startOptional('asr', 'SAUL_ASR_BRIDGE_ENABLED', ['SAUL_ASR_BRIDGE_KEY', 'SAUL_DASHSCOPE_API_KEY'], 'asr-bridge.mjs');
+  startOptional('rerank', 'SAUL_RERANK_BRIDGE_ENABLED', ['SAUL_RERANK_BRIDGE_KEY', 'SAUL_DASHSCOPE_API_KEY'], 'rerank-bridge.mjs');
   startOptional(
     'tts',
     'SAUL_TTS_BRIDGE_ENABLED',

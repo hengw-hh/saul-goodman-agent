@@ -38,6 +38,9 @@ const els = {
   sendBtn: $('sendBtn'),
   stopBtn: $('stopBtn'),
   micBtn: $('micBtn'),
+  docBtn: $('docBtn'),
+  docInput: $('docInput'),
+  docChipBar: $('docChipBar'),
   composerHint: $('composerHint'),
   dialog: $('settingsDialog'),
   settingsForm: $('settingsForm'),
@@ -65,6 +68,8 @@ const state = {
   metricsHours: 24,
   approvals: [],
   approvalsBusy: new Set(),
+  pendingDoc: null, // { displayName, format, pageCount, chunkCount, selectedChunkCount, riskTagsSummary, docHash, status, turnDigest, userMessageZh, ok }
+  docUploading: false,
 };
 
 /* ---------------- helpers ---------------- */
@@ -456,6 +461,129 @@ async function toggleSpeak(msg, btn) {
   }
 }
 
+const RISK_TAG_LABELS = {
+  auto_renewal: '自动续费',
+  liquidated_damages: '高额违约金',
+  unilateral_termination: '单方解除',
+  indemnification_liability: '赔偿/免责',
+  non_compete_ip: '竞业/IP',
+  price_escalation: '调价条款',
+  dispute_arbitration: '争议/仲裁',
+  deposit_refund: '押金退还',
+  data_privacy_license: '隐私/授权',
+};
+
+const DOC_MAX_BYTES = 10 * 1024 * 1024;
+
+function renderDocChip() {
+  if (!els.docChipBar) return;
+  if (state.docUploading) {
+    els.docChipBar.hidden = false;
+    els.docChipBar.replaceChildren(
+      h('div', { class: 'doc-chip doc-chip--loading' }, h('span', { text: '📄 正在本地解析合同条款…' })),
+    );
+    return;
+  }
+  const doc = state.pendingDoc;
+  if (!doc) {
+    els.docChipBar.hidden = true;
+    els.docChipBar.replaceChildren();
+    return;
+  }
+  const isWarn = !doc.ok || doc.status !== 'ok';
+  const metaParts = [String(doc.format || '').toUpperCase()];
+  if (doc.pageCount > 0) metaParts.push(`${doc.pageCount} 页`);
+  if (doc.selectedChunkCount > 0) metaParts.push(`已选 ${doc.selectedChunkCount} 段`);
+  const tags = Array.isArray(doc.riskTagsSummary) ? doc.riskTagsSummary.slice(0, 5) : [];
+  els.docChipBar.hidden = false;
+  els.docChipBar.replaceChildren(
+    h(
+      'div',
+      { class: `doc-chip${isWarn ? ' doc-chip--warn' : ''}` },
+      h(
+        'div',
+        { class: 'doc-chip__main' },
+        h('span', { class: 'doc-chip__name', text: `${isWarn ? '⚠️' : '📄'} ${doc.displayName}` }),
+        h('span', { class: 'doc-chip__meta mono', text: metaParts.filter(Boolean).join(' · ') }),
+        tags.length
+          ? h(
+              'span',
+              { class: 'doc-chip__tags' },
+              ...tags.map((t) => h('span', { class: 'doc-tag', text: RISK_TAG_LABELS[t] ?? t })),
+            )
+          : null,
+        isWarn && doc.userMessageZh
+          ? h('p', { class: 'doc-chip__note', text: doc.userMessageZh })
+          : null,
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'icon-btn doc-chip__remove',
+          title: '移除附件',
+          'aria-label': '移除附件',
+          onclick: () => {
+            state.pendingDoc = null;
+            renderDocChip();
+          },
+        },
+        '✕',
+      ),
+    ),
+  );
+}
+
+async function uploadContractFile(file) {
+  if (!file || state.docUploading) return;
+  const lower = String(file.name || '').toLowerCase();
+  if (!lower.endsWith('.pdf') && !lower.endsWith('.docx')) {
+    return toast('仅支持 .pdf 或 .docx 合同文件（旧版 .doc 请先另存为 .docx）');
+  }
+  if (file.size > DOC_MAX_BYTES) {
+    return toast('文件超过 10 MiB 上限，请拆分或压缩后重试');
+  }
+  state.docUploading = true;
+  if (els.docBtn) els.docBtn.disabled = true;
+  renderDocChip();
+  try {
+    const headers = {
+      'Content-Type': file.type || 'application/octet-stream',
+      'X-Saul-Filename': encodeURIComponent(file.name || 'document'),
+    };
+    const token = getToken();
+    if (token) headers['x-saul-gateway-token'] = token;
+    const res = await fetch('/api/documents/parse', {
+      method: 'POST',
+      headers,
+      body: await file.arrayBuffer(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      state.pendingDoc = null;
+      const msg = data?.userMessageZh ?? data?.error?.message ?? `文档解析失败（HTTP ${res.status}）`;
+      toast(msg);
+      return;
+    }
+    state.pendingDoc = data;
+    if (data.status === 'scanned_pdf') {
+      toast('检测到扫描件无文本层：建议截取关键条款页图片发送');
+    } else if (!data.ok) {
+      toast(data.userMessageZh || '文档未能提取有效正文');
+    } else {
+      toast(`已解析 ${data.displayName}（本地分块完成，可发送审阅）`);
+    }
+  } catch {
+    state.pendingDoc = null;
+    toast('文档解析请求失败，请检查本机服务');
+  } finally {
+    state.docUploading = false;
+    if (els.docBtn) els.docBtn.disabled = false;
+    if (els.docInput) els.docInput.value = '';
+    renderDocChip();
+  }
+}
+
 function makeMessageTools(msg, isLastAssistant) {
   return h(
     'footer',
@@ -475,10 +603,22 @@ function messageNode(c, msg, idx) {
   const isUser = msg.role === 'user';
   const isLastAssistant = !isUser && idx === c.messages.length - 1;
   if (isUser) {
+    const att = msg.attachment;
+    const attBadges = att
+      ? h(
+          'div',
+          { class: 'msg__doc-meta' },
+          h('span', { class: 'doc-badge mono', text: `📄 ${att.displayName}${att.pageCount ? ` · ${att.pageCount} 页` : ''}` }),
+          ...(Array.isArray(att.riskTagsSummary)
+            ? att.riskTagsSummary.slice(0, 4).map((t) => h('span', { class: 'doc-tag', text: RISK_TAG_LABELS[t] ?? t }))
+            : []),
+        )
+      : null;
     return h(
       'article',
       { class: 'msg msg--user', dataset: { idx: String(idx) } },
       h('header', { class: 'msg__head mono' }, h('span', { text: 'CLIENT STATEMENT' }), h('time', { datetime: new Date(msg.ts).toISOString(), text: fmtTime(msg.ts) })),
+      attBadges,
       h('div', { class: 'msg__body msg__body--plain', text: msg.content }),
     );
   }
@@ -600,13 +740,30 @@ function autoGrow() {
 }
 
 async function sendMessage(text) {
-  const content = String(text ?? '').trim();
-  if (!content || state.stream) return;
+  const raw = String(text ?? '').trim();
+  const doc = state.pendingDoc && state.pendingDoc.ok && state.pendingDoc.turnDigest ? state.pendingDoc : null;
+  if ((!raw && !doc) || state.stream || state.docUploading) return;
+  const content = raw || `请帮我审查这份合同（${doc.displayName}）的关键风险条款。`;
   const c = activeCase();
-  c.messages.push({ role: 'user', content, ts: Date.now() });
+  const entry = { role: 'user', content, ts: Date.now() };
+  let turnDigest = null;
+  if (doc) {
+    // Store ONLY sanitized metadata in browser history/localStorage — never persist full contract text.
+    entry.attachment = {
+      displayName: doc.displayName,
+      format: doc.format,
+      pageCount: doc.pageCount,
+      riskTagsSummary: Array.isArray(doc.riskTagsSummary) ? doc.riskTagsSummary.slice(0, 9) : [],
+      docHash: doc.docHash || '',
+    };
+    turnDigest = String(doc.turnDigest).slice(0, 6000);
+    state.pendingDoc = null;
+    renderDocChip();
+  }
+  c.messages.push(entry);
   els.input.value = '';
   autoGrow();
-  await runAssistant(c);
+  await runAssistant(c, { turnDigest });
 }
 
 function regenerate() {
@@ -625,11 +782,13 @@ function stopStreaming() {
   state.stream?.controller.abort();
 }
 
-async function runAssistant(c) {
+async function runAssistant(c, { turnDigest = null } = {}) {
   const validMsgs = c.messages.filter((m) => !m.error && m.content);
   const lastUser = [...validMsgs].reverse().find((m) => m.role === 'user');
   const lastUserContent = lastUser?.content ?? validMsgs.at(-1)?.content ?? '';
-  const deltaMessages = lastUserContent ? [{ role: 'user', content: lastUserContent }] : [];
+  // Attach fenced document digest ONLY to this turn's session_delta payload; never persist it into history.
+  const outgoingUserContent = turnDigest ? `${turnDigest}\n\n${lastUserContent}` : lastUserContent;
+  const deltaMessages = outgoingUserContent ? [{ role: 'user', content: outgoingUserContent }] : [];
   const msg = { role: 'assistant', content: '', ts: Date.now(), pending: true, demo: state.settings.demo };
   c.messages.push(msg);
   const controller = new AbortController();
@@ -836,6 +995,14 @@ function renderMetricsData(m) {
   const ragTop = m.rag?.top1Score?.sampleCount
     ? `Top1 avg ${m.rag.top1Score.avg} · P50 ${m.rag.top1Score.p50} · ≥0.65:${m.rag.scoreBuckets?.['>=0.65'] ?? 0}`
     : 'Top1 暂无命中样本';
+  const ragRerank =
+    (m.rag?.rerankEligibleCount ?? 0) > 0
+      ? ` · canon精排 ${fmtPct(m.rag?.rerankUsedRate)} (${m.rag?.rerankLatencyMs?.p50 ?? 0}ms)`
+      : '';
+  const docStats = m.documents ?? {};
+  const docSub = docStats.count
+    ? `正常 ${docStats.okCount ?? 0} · 扫描降级 ${docStats.scannedCount ?? 0} · 均页 ${docStats.pageCountAvg ?? 0} · P50 ${docStats.latencyMs?.p50 ?? 0}ms`
+    : '尚无文档解析样本';
   const ttsMargin =
     m.tts?.englishChars?.minMarginTo900 !== null && m.tts?.englishChars?.minMarginTo900 !== undefined
       ? `EN max ${m.tts.englishChars.max}c · 距900余量 ${m.tts.englishChars.minMarginTo900}c`
@@ -850,7 +1017,12 @@ function renderMetricsData(m) {
     card(
       'RAG RECALL',
       `${m.rag?.count ?? 0} 次 · 命中 ${fmtPct(m.rag?.hitRate)}`,
-      `${ragTop} · P50 ${m.rag?.latencyMs?.p50 ?? 0}ms`,
+      `${ragTop} · P50 ${m.rag?.latencyMs?.p50 ?? 0}ms${ragRerank}`,
+    ),
+    card(
+      'DOCUMENTS (PDF/DOCX)',
+      `${docStats.count ?? 0} 份`,
+      docSub,
     ),
     card(
       'TOOLS & TAINT',
@@ -937,6 +1109,7 @@ function openMetrics() {
 
 const TAINT_LABELS = {
   vision_image: '图片/合同识图',
+  document_upload: 'PDF/DOCX 文档上传',
   web_lookup: '联网检索',
   rag_recall: '剧集回忆',
   external_tool: '外部工具',
@@ -1094,6 +1267,11 @@ els.input.addEventListener('keydown', (e) => {
 els.input.addEventListener('input', autoGrow);
 els.stopBtn.addEventListener('click', stopStreaming);
 els.micBtn.addEventListener('click', toggleRecording);
+els.docBtn?.addEventListener('click', () => els.docInput?.click());
+els.docInput?.addEventListener('change', (e) => {
+  const file = e.currentTarget?.files?.[0];
+  if (file) uploadContractFile(file);
+});
 els.newCaseBtn.addEventListener('click', createCase);
 els.exportBtn.addEventListener('click', exportCase);
 els.drawerToggle.addEventListener('click', () => (els.sidebar.classList.contains('is-open') ? closeDrawer() : openDrawer()));

@@ -45,3 +45,19 @@ export {
 } from './http-transport.js';
 
 export { parseCliArgs, runCli, type ParsedCliArgs } from './cli.js';
+
+export {
+  DEFAULT_RERANK_MODEL,
+  DEFAULT_RERANK_TIMEOUT_MS,
+  DEFAULT_RERANK_TOP_N,
+  DEFAULT_RERANK_WEIGHT,
+  FORBIDDEN_RERANK_DOC_TYPES,
+  blendCanonRerankScore,
+  rerankCanonCandidates,
+  resolveRerankConfig,
+  type CanonRerankCandidate,
+  type CanonRerankOutcome,
+  type RerankConfig,
+  type RerankConfigInput,
+  type RerankFallbackReason,
+} from './rerank-client.js';

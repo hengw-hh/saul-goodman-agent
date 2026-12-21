@@ -15,6 +15,7 @@ export type ApprovalStatus =
 
 export type TaintSource =
   | 'vision_image'
+  | 'document_upload'
   | 'web_lookup'
   | 'rag_recall'
   | 'external_tool'
@@ -223,6 +224,7 @@ function rowToRecord(row: RawApprovalRow): ApprovalRecord {
     ownerRequired: true,
     taintSource: (
       row.taint_source === 'vision_image' ||
+      row.taint_source === 'document_upload' ||
       row.taint_source === 'web_lookup' ||
       row.taint_source === 'rag_recall' ||
       row.taint_source === 'compaction_summary'

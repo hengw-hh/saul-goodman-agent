@@ -126,6 +126,11 @@ export function resolveConfig(options = {}) {
         : env.SAUL_APPROVAL_REQUIRE_TOKEN === '1',
     resumeApproval:
       typeof options.resumeApproval === 'function' ? options.resumeApproval : defaultResumeApproval,
+    parseDocument:
+      typeof options.parseDocument === 'function' ? options.parseDocument : defaultParseDocument,
+    docMaxBytes: clampInt(options.docMaxBytes ?? env.SAUL_DOC_MAX_BYTES, DOC_MAX_BYTES, 256 * 1024, 20 * 1024 * 1024),
+    docMaxPages: clampInt(options.docMaxPages ?? env.SAUL_DOC_MAX_PAGES, 50, 1, 100),
+    docParseTimeoutMs: clampInt(options.docParseTimeoutMs ?? env.SAUL_DOC_PARSE_TIMEOUT_MS, 15_000, 1_000, 30_000),
     now: typeof options.now === 'function' ? options.now : () => Date.now(),
     /** 9Router key for voice; server-side only, never returned to the browser. */
     getNineRouterKey() {
@@ -678,6 +683,166 @@ async function handleTts(req, res, config) {
   res.end(audio);
 }
 
+export const DOC_MAX_BYTES = 10 * 1024 * 1024;
+export const DOC_DIGEST_MAX_CHARS = 6_000;
+export const MAX_CONCURRENT_DOC_PARSES = 4;
+const ALLOWED_DOC_CONTENT_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/octet-stream',
+]);
+
+function clampInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeDocDisplayName(raw) {
+  let decoded = String(raw ?? 'document');
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    /* keep raw */
+  }
+  const base = decoded.replace(/\\/gu, '/').split('/').pop() || 'document';
+  const clean = base.replace(/[\u0000-\u001f\u007f<>:"|?*]/gu, '_').trim();
+  return (clean || 'document').slice(0, 80);
+}
+
+async function defaultParseDocument(input) {
+  const modUrl = pathToFileURL(join(REPO_ROOT, 'plugins', 'saul', 'dist', 'document-runtime.js')).href;
+  const mod = await import(modUrl);
+  if (typeof mod.parseAndChunkContractBuffer !== 'function') {
+    const err = new Error('document_runtime_unavailable');
+    err.code = 'ERR_DOC_RUNTIME_UNAVAILABLE';
+    throw err;
+  }
+  return await mod.parseAndChunkContractBuffer(input);
+}
+
+function sanitizeDocumentResponse(raw, fallbackName) {
+  const status = String(raw?.status ?? 'corrupted');
+  const format = ['pdf', 'docx', 'unsupported'].includes(raw?.format) ? raw.format : 'unsupported';
+  const displayName = sanitizeDocDisplayName(raw?.displayName ?? fallbackName);
+  const chunks = Array.isArray(raw?.chunks) ? raw.chunks : [];
+  const chunkCount = Number.isInteger(raw?.chunkCount) ? raw.chunkCount : chunks.length;
+  const outline = Array.isArray(raw?.outline)
+    ? raw.outline.slice(0, 30).map((s) => String(s).slice(0, 120))
+    : [];
+  const riskTagsSummary = Array.isArray(raw?.riskTagsSummary)
+    ? raw.riskTagsSummary.slice(0, 12).map((s) => String(s).slice(0, 48))
+    : [];
+  const turnDigest = typeof raw?.turnDigest === 'string' ? raw.turnDigest.slice(0, DOC_DIGEST_MAX_CHARS) : '';
+  return {
+    ok: Boolean(raw?.ok),
+    status,
+    format,
+    displayName,
+    docHash: typeof raw?.docHash === 'string' ? raw.docHash.slice(0, 12) : '',
+    pageCount: Number.isFinite(Number(raw?.pageCount)) ? Math.max(0, Math.round(Number(raw.pageCount))) : 0,
+    truncatedPages: Boolean(raw?.truncatedPages),
+    chunkCount: Math.max(0, Math.round(Number(chunkCount) || 0)),
+    selectedChunkCount: Number.isFinite(Number(raw?.selectedChunkCount))
+      ? Math.max(0, Math.round(Number(raw.selectedChunkCount)))
+      : 0,
+    truncatedChunks: Boolean(raw?.truncatedChunks),
+    outline,
+    riskTagsSummary,
+    turnDigest,
+    userMessageZh: typeof raw?.userMessageZh === 'string' ? raw.userMessageZh.slice(0, 400) : '',
+    userMessageEn: typeof raw?.userMessageEn === 'string' ? raw.userMessageEn.slice(0, 400) : '',
+  };
+}
+
+async function handleDocumentParse(req, res, config) {
+  if (!isSameOrigin(req)) {
+    return sendError(res, 403, 'cross_origin_forbidden', '跨站请求被拒绝：文档解析接口仅限本机同源调用。');
+  }
+  const headerToken = usable(String(req.headers['x-saul-gateway-token'] ?? ''));
+  const token = headerToken ?? config.getToken();
+  if (!token) {
+    return sendError(res, 503, 'gateway_token_missing', '尚未配置 OpenClaw Gateway Token：请先初始化或填写自定义 Token。');
+  }
+
+  const contentType = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_DOC_CONTENT_TYPES.has(contentType)) {
+    return sendError(res, 415, 'unsupported_format', '仅支持上传 PDF (.pdf) 或 Word (.docx) 文档。');
+  }
+
+  const declaredLen = req.headers['content-length'];
+  if (declaredLen !== undefined) {
+    const len = Number(declaredLen);
+    if (Number.isFinite(len) && len > config.docMaxBytes) {
+      return sendError(res, 413, 'payload_too_large', `文档超过上限（${Math.round(config.docMaxBytes / (1024 * 1024))} MiB）。`);
+    }
+  }
+
+  if (config._activeDocParses >= MAX_CONCURRENT_DOC_PARSES) {
+    return sendError(res, 503, 'too_many_requests', '文档解析通道繁忙，请稍后再试。');
+  }
+
+  // Acquire concurrency slot synchronously BEFORE awaiting readRawBody to eliminate TOCTOU race.
+  config._activeDocParses += 1;
+  const secrets = [token, config.getNineRouterKey()].filter(Boolean);
+  try {
+    let buffer;
+    try {
+      buffer = await readRawBody(req, config.docMaxBytes);
+    } catch (err) {
+      if (err?.status === 413) {
+        return sendError(res, 413, 'payload_too_large', `文档超过上限（${Math.round(config.docMaxBytes / (1024 * 1024))} MiB）。`);
+      }
+      return sendError(res, 400, 'read_error', '读取上传文档失败。');
+    }
+
+    if (buffer.length === 0) {
+      return sendError(res, 400, 'empty_body', '上传文件为空。');
+    }
+
+    const filename = sanitizeDocDisplayName(req.headers['x-saul-filename'] ?? 'document');
+    const rawResult = await config.parseDocument({
+      buffer,
+      filename,
+      mimeType: contentType,
+      maxBytes: config.docMaxBytes,
+      maxPages: config.docMaxPages,
+      timeoutMs: config.docParseTimeoutMs,
+      digestMaxChars: DOC_DIGEST_MAX_CHARS,
+    });
+    const body = sanitizeDocumentResponse(rawResult, filename);
+    body.userMessageZh = redact(body.userMessageZh, secrets);
+    body.userMessageEn = redact(body.userMessageEn, secrets);
+    body.turnDigest = redact(body.turnDigest, secrets);
+    body.outline = body.outline.map((item) => redact(item, secrets));
+
+    let httpStatus = 200;
+    if (body.status === 'too_large') httpStatus = 413;
+    else if (body.status === 'unsupported_format') httpStatus = 415;
+    else if (body.status === 'corrupted') httpStatus = 422;
+    else if (body.status === 'timeout') httpStatus = 504;
+
+    return send(res, httpStatus, body);
+  } catch (err) {
+    const code =
+      err?.code === 'ERR_MODULE_NOT_FOUND' || err?.code === 'ERR_DOC_RUNTIME_UNAVAILABLE'
+        ? 'document_runtime_unavailable'
+        : 'document_parse_error';
+    const status = code === 'document_runtime_unavailable' ? 503 : 500;
+    return sendError(
+      res,
+      status,
+      code,
+      code === 'document_runtime_unavailable'
+        ? '文档解析运行时尚未构建，请先运行 pnpm build。'
+        : '文档解析失败，请稍后重试。',
+      { detail: redact(err?.message ?? err, secrets) },
+    );
+  } finally {
+    config._activeDocParses = Math.max(0, config._activeDocParses - 1);
+  }
+}
+
 /* ---------------- read-only observability metrics ---------------- */
 
 function summarizeNumbers(values) {
@@ -707,8 +872,22 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
       count: 0,
       hitRate: 0,
       ftsUsedRate: 0,
+      rerankEligibleCount: 0,
+      rerankUsedCount: 0,
+      rerankUsedRate: 0,
+      rerankLatencyMs: summarizeNumbers([]),
       top1Score: summarizeNumbers([]),
       scoreBuckets: { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 },
+      latencyMs: summarizeNumbers([]),
+    },
+    documents: {
+      count: 0,
+      okCount: 0,
+      scannedCount: 0,
+      degradedCount: 0,
+      errorCount: 0,
+      byStatus: {},
+      pageCountAvg: 0,
       latencyMs: summarizeNumbers([]),
     },
     tools: { total: 0, okRate: 0, taintBlocked: 0, byTool: {} },
@@ -770,9 +949,20 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
     let turnOk = 0;
     const ragDurs = [];
     const ragScores = [];
+    const rerankDurs = [];
     let ragHits = 0;
     let ragFts = 0;
+    let rerankEligible = 0;
+    let rerankUsed = 0;
     const scoreBuckets = { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 };
+
+    const docDurs = [];
+    const docPages = [];
+    let docOk = 0;
+    let docScanned = 0;
+    let docDegraded = 0;
+    let docError = 0;
+    const docByStatus = {};
 
     let toolTotal = 0;
     let toolOk = 0;
@@ -838,6 +1028,13 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
         if (r.status === 'ok') turnOk++;
       } else if (r.kind === 'rag_recall') {
         ragDurs.push(dur);
+        if (attrs.rerankEligible === true) {
+          rerankEligible++;
+          if (attrs.rerankUsed === true) rerankUsed++;
+        }
+        if (typeof attrs.rerankLatencyMs === 'number' && Number.isFinite(attrs.rerankLatencyMs) && attrs.rerankLatencyMs >= 0) {
+          rerankDurs.push(attrs.rerankLatencyMs);
+        }
         if (Number(attrs.hitCount || 0) > 0) {
           ragHits++;
           if (attrs.ftsUsed === true) ragFts++;
@@ -925,6 +1122,22 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
         pruneCount++;
         const savedB = Number(attrs.savedBytes || 0);
         if (Number.isFinite(savedB) && savedB > 0) totalSavedBytes += savedB;
+      } else if (r.kind === 'document_parse') {
+        docDurs.push(dur);
+        const st = String(attrs.docStatus || r.status || 'unknown');
+        docByStatus[st] = (docByStatus[st] || 0) + 1;
+        if (st === 'ok') docOk++;
+        else if (st === 'scanned_pdf') {
+          docScanned++;
+          docDegraded++;
+        } else if (st === 'encrypted_pdf' || st === 'empty' || st === 'too_large' || st === 'timeout' || st === 'unsupported_format') {
+          docDegraded++;
+        } else {
+          docError++;
+        }
+        if (typeof attrs.pageCount === 'number' && Number.isFinite(attrs.pageCount) && attrs.pageCount >= 0) {
+          docPages.push(attrs.pageCount);
+        }
       }
     }
 
@@ -945,9 +1158,25 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
         count: ragDurs.length,
         hitRate: ragDurs.length ? Number((ragHits / ragDurs.length).toFixed(4)) : 0,
         ftsUsedRate: ragHits ? Number((ragFts / ragHits).toFixed(4)) : 0,
+        rerankEligibleCount: rerankEligible,
+        rerankUsedCount: rerankUsed,
+        rerankUsedRate: rerankEligible ? Number((rerankUsed / rerankEligible).toFixed(4)) : 0,
+        rerankLatencyMs: summarizeNumbers(rerankDurs),
         top1Score: summarizeNumbers(ragScores),
         scoreBuckets,
         latencyMs: summarizeNumbers(ragDurs),
+      },
+      documents: {
+        count: docDurs.length,
+        okCount: docOk,
+        scannedCount: docScanned,
+        degradedCount: docDegraded,
+        errorCount: docError,
+        byStatus: docByStatus,
+        pageCountAvg: docPages.length
+          ? Number((docPages.reduce((acc, v) => acc + v, 0) / docPages.length).toFixed(2))
+          : 0,
+        latencyMs: summarizeNumbers(docDurs),
       },
       tools: {
         total: toolTotal,
@@ -1359,6 +1588,7 @@ function handleRejectById(req, res, rawId, config) {
 export function createSaulWebServer(options = {}) {
   const config = resolveConfig(options);
   config._webTtftSamples = [];
+  config._activeDocParses = 0;
   const server = createHttpServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -1394,6 +1624,10 @@ export function createSaulWebServer(options = {}) {
       if (pathname === '/api/chat') {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only', {});
         return await handleChat(req, res, config);
+      }
+      if (pathname === '/api/documents/parse') {
+        if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
+        return await handleDocumentParse(req, res, config);
       }
       if (pathname === '/api/voice/config') {
         if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');

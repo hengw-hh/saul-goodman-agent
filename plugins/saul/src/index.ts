@@ -1,6 +1,7 @@
 import { definePluginEntry } from 'openclaw/plugin-sdk/core';
 import { registerSaulContextHygiene, type ContextHygieneConfig } from './context-hygiene.js';
 import { registerSaulDailyBriefing } from './daily-briefing.js';
+import { registerSaulDocumentIntake, type DocumentIntakeConfig } from './document-intake.js';
 import type { RagRuntimeConfig } from './rag-runtime.js';
 import { registerSaulRecall } from './recall.js';
 import { registerSaulRemember } from './remember.js';
@@ -33,6 +34,16 @@ interface SaulPluginRawConfig {
   toolResultPruneEnabled?: boolean;
   toolResultMaxChars?: number;
   compactTurnReminder?: boolean;
+  rerankEnabled?: boolean;
+  rerankBaseUrl?: string;
+  rerankApiKey?: string;
+  rerankModel?: string;
+  rerankTimeoutMs?: number;
+  rerankTopN?: number;
+  rerankWeight?: number;
+  documentMaxBytes?: number;
+  documentMaxPages?: number;
+  documentParseTimeoutMs?: number;
 }
 
 const saulPluginConfigSchema = {
@@ -61,6 +72,16 @@ const saulPluginConfigSchema = {
       toolResultPruneEnabled: { type: 'boolean' },
       toolResultMaxChars: { type: 'integer', minimum: 300, maximum: 2000 },
       compactTurnReminder: { type: 'boolean' },
+      rerankEnabled: { type: 'boolean' },
+      rerankBaseUrl: { type: 'string', minLength: 1 },
+      rerankApiKey: { type: 'string', minLength: 1 },
+      rerankModel: { type: 'string', minLength: 1 },
+      rerankTimeoutMs: { type: 'integer', minimum: 500, maximum: 5000 },
+      rerankTopN: { type: 'integer', minimum: 2, maximum: 12 },
+      rerankWeight: { type: 'number', minimum: 0, maximum: 1 },
+      documentMaxBytes: { type: 'integer', minimum: 262144, maximum: 20971520 },
+      documentMaxPages: { type: 'integer', minimum: 1, maximum: 100 },
+      documentParseTimeoutMs: { type: 'integer', minimum: 1000, maximum: 30000 },
     },
     additionalProperties: false,
   },
@@ -88,6 +109,20 @@ const entry = definePluginEntry({
         : {}),
       ...(rawConfig.embeddingBaseUrl ? { embeddingBaseUrl: rawConfig.embeddingBaseUrl } : {}),
       ...(rawConfig.embeddingModel ? { embeddingModel: rawConfig.embeddingModel } : {}),
+      ...(typeof rawConfig.rerankEnabled === 'boolean' ? { rerankEnabled: rawConfig.rerankEnabled } : {}),
+      ...(rawConfig.rerankBaseUrl ? { rerankBaseUrl: rawConfig.rerankBaseUrl } : {}),
+      ...(rawConfig.rerankApiKey ? { rerankApiKey: rawConfig.rerankApiKey } : {}),
+      ...(rawConfig.rerankModel ? { rerankModel: rawConfig.rerankModel } : {}),
+      ...(typeof rawConfig.rerankTimeoutMs === 'number' ? { rerankTimeoutMs: rawConfig.rerankTimeoutMs } : {}),
+      ...(typeof rawConfig.rerankTopN === 'number' ? { rerankTopN: rawConfig.rerankTopN } : {}),
+      ...(typeof rawConfig.rerankWeight === 'number' ? { rerankWeight: rawConfig.rerankWeight } : {}),
+    };
+    const documentConfig: DocumentIntakeConfig = {
+      ...(typeof rawConfig.documentMaxBytes === 'number' ? { maxBytes: rawConfig.documentMaxBytes } : {}),
+      ...(typeof rawConfig.documentMaxPages === 'number' ? { maxPages: rawConfig.documentMaxPages } : {}),
+      ...(typeof rawConfig.documentParseTimeoutMs === 'number'
+        ? { parseTimeoutMs: rawConfig.documentParseTimeoutMs }
+        : {}),
     };
     const voiceConfig: SaulVoiceConfig = {
       ...(typeof rawConfig.voiceEnabled === 'boolean' ? { voiceEnabled: rawConfig.voiceEnabled } : {}),
@@ -124,6 +159,7 @@ const entry = definePluginEntry({
       skipSystemPromptRule: true,
     });
     registerSaulVision(api);
+    registerSaulDocumentIntake(api, { config: documentConfig, telemetry });
     registerSaulRecall(api, { ragConfig, skipSystemPromptRule: true });
     registerSaulVoice(api, voiceConfig, { skipSystemPromptRule: true });
     registerSaulWebLookup(api, { skipSystemPromptRule: true });
@@ -136,6 +172,40 @@ export default entry;
 
 export { searchRagDatabase } from './rag-runtime.js';
 export { SaulRagMcpClient, resolveRagMcpConfig } from './rag-mcp-client.js';
+export {
+  blendCanonRerankScore,
+  DEFAULT_RERANK_MODEL,
+  DEFAULT_RERANK_TIMEOUT_MS,
+  DEFAULT_RERANK_TOP_N,
+  DEFAULT_RERANK_WEIGHT,
+  FORBIDDEN_RERANK_DOC_TYPES,
+  rerankCanonCandidates,
+  resolveRerankConfig,
+} from './rerank-client.js';
+export {
+  buildContractTurnDigest,
+  chunkContractPages,
+  createOversizeContractResult,
+  detectContractRiskTags,
+  detectDocumentFormat,
+  DOCUMENT_FENCE_CLOSE,
+  DOCUMENT_FENCE_OPEN,
+  inspectDocxZipBounds,
+  isLikelyScannedPdf,
+  MAX_DOCX_UNCOMPRESSED_BYTES,
+  MAX_EXTRACTED_CHARS,
+  parseAndChunkContractBuffer,
+  parseDocumentBuffer,
+  sanitizeDisplayFilename,
+} from './document-runtime.js';
+export {
+  extractInboundDocumentAttachments,
+  hasInboundDocumentContext,
+  PARSE_DOCUMENT_TOOL_NAME,
+  registerSaulDocumentIntake,
+  runParseDocumentTool,
+  validateAllowedMediaPath,
+} from './document-intake.js';
 export {
   TurnTrustRegistry,
   authorizeRemember,

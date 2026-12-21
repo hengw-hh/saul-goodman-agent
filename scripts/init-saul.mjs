@@ -125,7 +125,7 @@ export function makeOpenClawConfig(
     },
     tools: {
       profile: 'minimal',
-      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing'],
+      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing', 'saul_parse_document'],
       deny: ['tts', 'message'],
       media: {
         models: [
@@ -294,6 +294,14 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_VISION_API_KEY: '',
       SAUL_ASR_BRIDGE_KEY: randomFn(),
       SAUL_TTS_BRIDGE_KEY: randomFn(),
+      SAUL_RERANK_BRIDGE_ENABLED: '0',
+      SAUL_RERANK_BRIDGE_PORT: '20131',
+      SAUL_RERANK_BRIDGE_KEY: randomFn(),
+      SAUL_DASHSCOPE_RERANK_URL: 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks',
+      SAUL_RERANK_ENABLED: '0',
+      SAUL_RERANK_BASE_URL: 'http://nine-router:20131/v1/reranks',
+      SAUL_RERANK_MODEL: 'qwen3-rerank',
+      SAUL_RERANK_TIMEOUT_MS: '1800',
       SAUL_FISH_AUDIO_API_KEY: '',
       SAUL_TTS_FISH_VOICE_ID: '',
       SAUL_WHATSAPP_ENABLED: '0',

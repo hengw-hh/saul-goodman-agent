@@ -16,6 +16,9 @@ export interface ParsedCliArgs {
   token: string;
   embeddingBaseUrl?: string;
   embeddingModel?: string;
+  rerankEnabled?: boolean;
+  rerankBaseUrl?: string;
+  rerankModel?: string;
 }
 
 export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): ParsedCliArgs {
@@ -28,6 +31,12 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
   let token = env.SAUL_RAG_MCP_TOKEN || '';
   let embeddingBaseUrl = env.SAUL_EMBEDDING_BASE_URL;
   let embeddingModel = env.SAUL_EMBEDDING_MODEL;
+  let rerankEnabled: boolean | undefined =
+    env.SAUL_RERANK_ENABLED !== undefined
+      ? env.SAUL_RERANK_ENABLED === '1' || env.SAUL_RERANK_ENABLED.toLowerCase() === 'true'
+      : undefined;
+  let rerankBaseUrl = env.SAUL_RERANK_BASE_URL;
+  let rerankModel = env.SAUL_RERANK_MODEL;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -55,6 +64,14 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
       embeddingBaseUrl = argv[++i]!;
     } else if (arg === '--embedding-model' && argv[i + 1]) {
       embeddingModel = argv[++i]!;
+    } else if (arg === '--rerank-enabled') {
+      rerankEnabled = true;
+    } else if (arg === '--no-rerank') {
+      rerankEnabled = false;
+    } else if (arg === '--rerank-url' && argv[i + 1]) {
+      rerankBaseUrl = argv[++i]!;
+    } else if (arg === '--rerank-model' && argv[i + 1]) {
+      rerankModel = argv[++i]!;
     } else {
       throw new Error(`unknown_argument: ${arg}`);
     }
@@ -70,6 +87,9 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
     token,
     embeddingBaseUrl,
     embeddingModel,
+    ...(rerankEnabled !== undefined ? { rerankEnabled } : {}),
+    ...(rerankBaseUrl ? { rerankBaseUrl } : {}),
+    ...(rerankModel ? { rerankModel } : {}),
   };
 }
 
@@ -85,6 +105,9 @@ export async function runCli(argv: string[] = process.argv.slice(2), env: NodeJS
         '  --db <path>                  SQLite RAG database path (default: SAUL_RAG_DB_PATH or .local/rag/saul-rag.sqlite)',
         '  --scope-mode <mode>          canon_readonly (default) | scoped_full',
         '  --token <secret>             Bearer token for http mode (default: SAUL_RAG_MCP_TOKEN)',
+        '  --rerank-enabled             Enable cloud reranking strictly for public canon namespace',
+        '  --rerank-url <url>           Rerank endpoint base URL (default: SAUL_RERANK_BASE_URL)',
+        '  --rerank-model <model>       Rerank model name (default: qwen3-rerank)',
       ].join('\n') + '\n',
     );
     return;
@@ -94,6 +117,9 @@ export async function runCli(argv: string[] = process.argv.slice(2), env: NodeJS
     dbPath: args.dbPath,
     embeddingBaseUrl: args.embeddingBaseUrl,
     embeddingModel: args.embeddingModel,
+    ...(args.rerankEnabled !== undefined ? { rerankEnabled: args.rerankEnabled } : {}),
+    ...(args.rerankBaseUrl ? { rerankBaseUrl: args.rerankBaseUrl } : {}),
+    ...(args.rerankModel ? { rerankModel: args.rerankModel } : {}),
     env,
   });
 

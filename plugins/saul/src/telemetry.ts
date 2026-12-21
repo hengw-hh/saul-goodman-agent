@@ -8,6 +8,7 @@ import { chatKind, turnTrust, type TurnTrustRegistry } from './remember.js';
 export type TelemetrySpanKind =
   | 'turn'
   | 'rag_recall'
+  | 'document_parse'
   | 'tool_call'
   | 'tts_synth'
   | 'whatsapp_delivery'
@@ -73,6 +74,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'cacheWriteTokens',
   'cachedTokens',
   'chatKind',
+  'chunkCount',
   'circuitOpen',
   'compactedCount',
   'compactingCount',
@@ -80,6 +82,10 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'contextUtilization',
   'decisionChannel',
   'deduplicated',
+  'docBytes',
+  'docFormat',
+  'docHash',
+  'docStatus',
   'englishChars',
   'failureKind',
   'fallbackReason',
@@ -98,6 +104,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'originalBytes',
   'outputTokens',
   'ownerOnly',
+  'pageCount',
   'policy',
   'prefixChanged',
   'promptTokens',
@@ -106,9 +113,16 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'prunedBytes',
   'reason',
   'requestBytes',
+  'rerankCandidateCount',
+  'rerankEligible',
+  'rerankFallbackReason',
+  'rerankLatencyMs',
+  'rerankUsed',
+  'riskTagCount',
   'savedBytes',
   'savedTokens',
   'scope',
+  'selectedChunks',
   'source',
   'style',
   'systemPromptChars',
@@ -120,11 +134,13 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'toolName',
   'toolsChanged',
   'toolsHash',
+  'top1RerankScore',
   'top1Score',
   'top1TextScore',
   'top1VectorScore',
   'totalTokens',
   'truncated',
+  'truncatedPages',
   'ttfbMs',
   'ttftMs',
   'voiceMandatory',

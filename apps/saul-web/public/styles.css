@@ -903,6 +903,53 @@ code { font-family: var(--font-mono); }
 .composer #stopBtn { color: var(--red-deep); border-color: var(--red); }
 .composer.is-busy .btn--primary { animation: none; }
 .composer .btn--mic.is-recording { color: #fff; background: var(--red); border-color: var(--red); }
+.composer .btn--doc { font-size: 15px; padding: .55em .75em; }
+.doc-chip-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
+.doc-chip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 4px;
+  background: rgba(245, 197, 24, .18);
+  border: 1px solid rgba(43, 33, 25, .28);
+  border-left: 4px solid var(--yellow-deep);
+  color: var(--paper-ink);
+  font-size: 12.5px;
+}
+[data-theme="kraft"] .doc-chip { background: rgba(255, 250, 240, .72); border-left-color: var(--red); }
+.doc-chip--warn { background: #fde7c4; border-left-color: var(--red); color: #5f2d00; }
+.doc-chip--loading { opacity: .85; font-style: italic; }
+.doc-chip__main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.doc-chip__name { font-weight: 700; word-break: break-all; }
+.doc-chip__meta { font-size: 11px; color: var(--paper-muted); }
+.doc-chip__tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.doc-chip__note { width: 100%; margin: 2px 0 0; font-size: 12px; color: var(--red-deep); }
+.doc-chip__remove { flex: none; color: var(--paper-ink); }
+.msg__doc-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 4px 0 6px; }
+.doc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1a1408;
+  background: var(--yellow);
+}
+.doc-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--red-deep);
+  background: rgba(200, 29, 37, .12);
+  border: 1px solid rgba(200, 29, 37, .28);
+}
 .composer__fine { max-width: 880px; margin: 6px auto 0; font-size: 11px; color: var(--muted); text-align: center; }
 
 /* ---------------- dialog ---------------- */

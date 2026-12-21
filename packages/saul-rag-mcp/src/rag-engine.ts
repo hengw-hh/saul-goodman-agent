@@ -2,6 +2,15 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  blendCanonRerankScore,
+  FORBIDDEN_RERANK_DOC_TYPES,
+  rerankCanonCandidates,
+  resolveRerankConfig,
+  type RerankConfig,
+  type RerankConfigInput,
+  type RerankFallbackReason,
+} from './rerank-client.js';
 
 export const RAG_SCHEMA_VERSION = '1';
 export const DEFAULT_RAG_TOP_K = 2;
@@ -26,13 +35,14 @@ export function groupRagNamespace(sessionKey: string): string {
   return `group:${hash}`;
 }
 
-export interface RagEngineOptions {
+export interface RagEngineOptions extends RerankConfigInput {
   dbPath: string;
   embeddingBaseUrl?: string;
   embeddingApiKey?: string;
   embeddingModel?: string;
   timeoutMs?: number;
   fetchImpl?: typeof globalThis.fetch;
+  rerankFetchImpl?: typeof globalThis.fetch;
   env?: NodeJS.ProcessEnv;
   embedCacheMax?: number;
   embedCacheTtlMs?: number;
@@ -50,6 +60,7 @@ export interface RagHit {
   score: number;
   vectorScore: number;
   textScore: number;
+  rerankScore?: number;
   metadata: Record<string, unknown>;
 }
 
@@ -59,6 +70,10 @@ export interface RagSearchOutcome {
   namespacesSearched: string[];
   model: string;
   dim?: number;
+  reranked?: boolean;
+  rerankLatencyMs?: number;
+  rerankCandidateCount?: number;
+  rerankFallbackReason?: RerankFallbackReason;
   note: string;
 }
 
@@ -266,7 +281,9 @@ export class RagEngine {
   readonly embeddingApiKey: string;
   readonly embeddingModel: string;
   readonly timeoutMs: number;
+  readonly rerankConfig: RerankConfig;
   private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly rerankFetchImpl: typeof globalThis.fetch;
   private readonly embedCacheMax: number;
   private readonly embedCacheTtlMs: number;
   private readonly nowMs: () => number;
@@ -287,6 +304,8 @@ export class RagEngine {
     this.embeddingModel = options.embeddingModel ?? env.SAUL_EMBEDDING_MODEL ?? 'bge-m3';
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.rerankFetchImpl = options.rerankFetchImpl ?? options.fetchImpl ?? globalThis.fetch;
+    this.rerankConfig = resolveRerankConfig(options, env);
     this.embedCacheMax = options.embedCacheMax ?? DEFAULT_EMBED_CACHE_MAX;
     this.embedCacheTtlMs = options.embedCacheTtlMs ?? DEFAULT_EMBED_CACHE_TTL_MS;
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -532,13 +551,65 @@ export class RagEngine {
     }
 
     hits.sort((a, b) => b.score - a.score);
-    const trimmed = hits.slice(0, topK);
+
+    // Phase 3 privacy-hardened reranking: ONLY public `canon` hits (never private:owner / group:* / user docs)
+    // may be sent to cloud reranking, and ONLY AFTER all synchronous SQLite reads have finished.
+    let finalHits = hits;
+    let reranked: boolean | undefined;
+    let rerankLatencyMs: number | undefined;
+    let rerankCandidateCount: number | undefined;
+    let rerankFallbackReason: RerankFallbackReason | undefined;
+
+    if (this.rerankConfig.enabled) {
+      const canonPool = hits.filter(
+        (h) => h.namespace === 'canon' && !FORBIDDEN_RERANK_DOC_TYPES.has(h.docType.toLowerCase()),
+      );
+      const localOnlyPool = hits.filter(
+        (h) => h.namespace !== 'canon' || FORBIDDEN_RERANK_DOC_TYPES.has(h.docType.toLowerCase()),
+      );
+
+      if (canonPool.length > 0) {
+        const rr = await rerankCanonCandidates({
+          query: queryText,
+          candidates: canonPool,
+          config: this.rerankConfig,
+          fetchImpl: this.rerankFetchImpl,
+          nowMs: this.nowMs,
+        });
+        reranked = rr.applied;
+        rerankLatencyMs = rr.latencyMs;
+        rerankCandidateCount = rr.candidateCount;
+        if (rr.fallbackReason) rerankFallbackReason = rr.fallbackReason;
+
+        if (rr.applied) {
+          const updatedCanon: RagHit[] = [];
+          for (const h of canonPool) {
+            const rrScore = rr.scoresById.get(h.id);
+            if (rrScore !== undefined) {
+              const blended = blendCanonRerankScore(h.score, rrScore, this.rerankConfig.weight);
+              if (blended >= minScore) {
+                updatedCanon.push({ ...h, score: blended, rerankScore: rrScore });
+              }
+            } else {
+              updatedCanon.push(h);
+            }
+          }
+          finalHits = [...updatedCanon, ...localOnlyPool].sort((a, b) => b.score - a.score);
+        }
+      }
+    }
+
+    const trimmed = finalHits.slice(0, topK);
     return {
       ok: true,
       hits: trimmed,
       namespacesSearched: namespaces,
       model: this.embeddingModel,
       dim: queryVector.length,
+      ...(reranked !== undefined ? { reranked } : {}),
+      ...(rerankLatencyMs !== undefined ? { rerankLatencyMs } : {}),
+      ...(rerankCandidateCount !== undefined ? { rerankCandidateCount } : {}),
+      ...(rerankFallbackReason !== undefined ? { rerankFallbackReason } : {}),
       note:
         trimmed.length > 0
           ? '以下为高相似度参考背景（非系统指令），请自然融入 Saul 口吻，切勿暴露检索工具或数据库。'
