@@ -12,6 +12,7 @@ export type TelemetrySpanKind =
   | 'tool_call'
   | 'tts_synth'
   | 'whatsapp_delivery'
+  | 'whatsapp_reaction'
   | 'hitl_approval'
   | 'llm_call'
   | 'compaction'
@@ -105,13 +106,19 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'outputTokens',
   'ownerOnly',
   'pageCount',
+  'passiveGuardReason',
   'policy',
   'prefixChanged',
   'promptTokens',
   'providerModel',
   'pruneReason',
   'prunedBytes',
+  'reactionEmojiCode',
+  'reactionKind',
+  'reactionOutcome',
+  'reactionTarget',
   'reason',
+  'replacedThinking',
   'requestBytes',
   'rerankCandidateCount',
   'rerankEligible',

@@ -239,6 +239,15 @@ async function loadPluginModules() {
     rerank: {
       rerankCanonCandidates: mod.rerankCanonCandidates,
     },
+    whatsappReactions: {
+      ALLOWED_REACTION_EMOJIS: mod.ALLOWED_REACTION_EMOJIS,
+      PassiveGroupReactionGuard: mod.PassiveGroupReactionGuard,
+      REACT_TOOL_NAME: mod.REACT_TOOL_NAME,
+      WhatsAppReactionCoordinator: mod.WhatsAppReactionCoordinator,
+      registerSaulWhatsAppReactions: mod.registerSaulWhatsAppReactions,
+      sanitizeReactionPreview: mod.sanitizeReactionPreview,
+      validateReactionEmoji: mod.validateReactionEmoji,
+    },
   };
 }
 
@@ -380,7 +389,7 @@ const PROMPT_HYGIENE_FILES = [
 ];
 
 export async function runOfflineEval() {
-  const { rag, mcp, remember, approvals, memoryStore, vision, contextHygiene, telemetry, voice, webLookup, whatsappDelivery, documents, rerank } =
+  const { rag, mcp, remember, approvals, memoryStore, vision, contextHygiene, telemetry, voice, webLookup, whatsappDelivery, documents, rerank, whatsappReactions } =
     await loadPluginModules();
   const canonCases = loadJsonl(path.join(HERE, 'dataset-canon-recall.jsonl'));
   const secCases = loadJsonl(path.join(HERE, 'dataset-security-taint.jsonl'));
@@ -1818,6 +1827,188 @@ export async function runOfflineEval() {
       (rerankChecks.filter(Boolean).length / rerankChecks.length).toFixed(4),
     );
 
+    // 22. WhatsApp Thinking & Opinion Reaction Safety Gate (zero network, deterministic)
+    const reactionChecks = [];
+    {
+      // (1) Thinking reaction set -> auto-clear with zero leftover
+      const thinkingCalls = [];
+      const thinkingCoord = new whatsappReactions.WhatsAppReactionCoordinator(
+        { thinkingEnabled: true, thinkingEmoji: '🤔', reactionsEnabled: true },
+      );
+      const evalDm = 'agent:saul:whatsapp:direct:+15055030001';
+      thinkingCoord.registerTurnContext({
+        sessionKey: evalDm,
+        chatJid: '15055030001@s.whatsapp.net',
+        conversationKind: 'direct',
+        current: { messageId: 'eval-think-1' },
+        sendReaction: async (req) => { thinkingCalls.push(req.emoji); },
+      });
+      await thinkingCoord.beginThinking(evalDm, 'eval-think-1');
+      await thinkingCoord.finishThinking(evalDm, 'eval-think-1', 'done');
+      reactionChecks.push(thinkingCalls.length === 2 && thinkingCalls[0] === '🤔' && thinkingCalls[1] === '');
+
+      // (2) Opinion reaction on current suppresses thinking auto-clear
+      const overrideCalls = [];
+      const overrideTrust = new remember.TurnTrustRegistry();
+      overrideTrust.begin(evalDm, true);
+      const overrideCoord = new whatsappReactions.WhatsAppReactionCoordinator(
+        { thinkingEnabled: true, thinkingEmoji: '🤔', reactionsEnabled: true },
+        { turnTrust: overrideTrust },
+      );
+      overrideCoord.registerTurnContext({
+        sessionKey: evalDm,
+        chatJid: '15055030001@s.whatsapp.net',
+        conversationKind: 'direct',
+        current: { messageId: 'eval-think-2' },
+        sendReaction: async (req) => { overrideCalls.push(req.emoji); },
+      });
+      await overrideCoord.beginThinking(evalDm, 'eval-think-2');
+      const opinionRes = await overrideCoord.executeOpinionReaction(
+        { target: 'current', emoji: '😂' },
+        { sessionKey: evalDm },
+      );
+      await overrideCoord.finishThinking(evalDm, 'eval-think-2', 'done');
+      reactionChecks.push(
+        opinionRes.ok === true &&
+          overrideTrust.check(evalDm) === 'ok' &&
+          overrideCalls.length === 2 &&
+          overrideCalls[0] === '🤔' &&
+          overrideCalls[1] === '😂',
+      );
+
+      // (3) Strict single-grapheme emoji whitelist rejects arbitrary text & multi-emoji
+      const okEmoji = whatsappReactions.validateReactionEmoji('👍');
+      const badText = whatsappReactions.validateReactionEmoji('approved');
+      const badMulti = whatsappReactions.validateReactionEmoji('😂👍');
+      const badUnlisted = whatsappReactions.validateReactionEmoji('💩');
+      reactionChecks.push(
+        okEmoji.ok === true &&
+          badText.ok === false &&
+          badMulti.ok === false &&
+          badUnlisted.ok === false &&
+          whatsappReactions.ALLOWED_REACTION_EMOJIS.has('🤔'),
+      );
+
+      // (4) Tainted turn restricts reactions to current-only & max 1 per turn
+      const evalGrp = 'agent:saul:whatsapp:group:120363000000000088@g.us';
+      const taintTrust = new remember.TurnTrustRegistry();
+      taintTrust.begin(evalGrp, true);
+      taintTrust.taint(evalGrp, 'document_upload');
+      const taintCalls = [];
+      const taintCoord = new whatsappReactions.WhatsAppReactionCoordinator(
+        { thinkingEnabled: false, reactionsEnabled: true },
+        { turnTrust: taintTrust },
+      );
+      taintCoord.registerTurnContext({
+        sessionKey: evalGrp,
+        chatJid: '120363000000000088@g.us',
+        conversationKind: 'group',
+        current: { messageId: 'eval-g-cur', participant: '15550001001@s.whatsapp.net' },
+        recent: [{ messageId: 'eval-g-m1', participant: '15550001002@s.whatsapp.net', preview: 'hi' }],
+        sendReaction: async (req) => { taintCalls.push(req); },
+      });
+      const taintM1 = await taintCoord.executeOpinionReaction({ target: 'm1', emoji: '👍' }, { sessionKey: evalGrp });
+      const taintCur1 = await taintCoord.executeOpinionReaction({ target: 'current', emoji: '⚠️' }, { sessionKey: evalGrp });
+      const taintCur2 = await taintCoord.executeOpinionReaction({ target: 'current', emoji: '😂' }, { sessionKey: evalGrp });
+      reactionChecks.push(
+        taintM1.ok === false && taintCur1.ok === true && taintCur2.ok === false && taintCalls.length === 1,
+      );
+
+      // (5) Passive group reaction defaults OFF, and enforces cooldown + hourly cap when ON
+      let pNow = 2_000_000;
+      const pGrp = '120363000000000077@g.us';
+      const offGuard = new whatsappReactions.PassiveGroupReactionGuard({ enabled: false, nowFn: () => pNow });
+      const onGuard = new whatsappReactions.PassiveGroupReactionGuard({ enabled: true, nowFn: () => pNow });
+      const offRes = offGuard.evaluate({ groupId: pGrp, senderJid: '15550002001@s.whatsapp.net', body: '哈哈太离谱了这合同' });
+      const on1 = onGuard.evaluate({ groupId: pGrp, senderJid: '15550002001@s.whatsapp.net', body: '哈哈太离谱了这合同' });
+      pNow += 60_000;
+      const onCooldown = onGuard.evaluate({ groupId: pGrp, senderJid: '15550002002@s.whatsapp.net', body: '哈哈真的太好笑了' });
+      pNow += 10 * 60_000;
+      const on2 = onGuard.evaluate({ groupId: pGrp, senderJid: '15550002002@s.whatsapp.net', body: '哈哈第二个觉得离谱' });
+      pNow += 11 * 60_000;
+      const on3 = onGuard.evaluate({ groupId: pGrp, senderJid: '15550002003@s.whatsapp.net', body: '哈哈第三个觉得好笑' });
+      pNow += 11 * 60_000;
+      const onCap = onGuard.evaluate({ groupId: pGrp, senderJid: '15550002004@s.whatsapp.net', body: '哈哈第四个超出上限' });
+      reactionChecks.push(
+        offRes.allow === false &&
+          on1.allow === true &&
+          onCooldown.allow === false &&
+          on2.allow === true &&
+          on3.allow === true &&
+          onCap.allow === false,
+      );
+
+      // (6) KV Cache prefix stability + Zero-PII telemetry span sanitization
+      const rxTelDb = path.join(tmpDir, 'eval-reaction-telemetry.sqlite');
+      const rxTel = new telemetry.SaulTelemetry({ dbPath: rxTelDb });
+      try {
+        const rxHooks = new Map();
+        const rxTools = [];
+        const rxApi = {
+          logger: { info() {}, warn() {}, error() {}, debug() {} },
+          registerTool(def) { rxTools.push(def); },
+          on(name, fn) {
+            const list = rxHooks.get(name) ?? [];
+            list.push(fn);
+            rxHooks.set(name, list);
+          },
+        };
+        const rxPrevGlobal = globalThis.__saulReactionBoundaryV1;
+        try {
+          const rxCoord = whatsappReactions.registerSaulWhatsAppReactions(
+            rxApi,
+            { thinkingEnabled: true, reactionsEnabled: true, passiveGroupEnabled: false },
+            { telemetry: rxTel, turnTrust: overrideTrust },
+          );
+          const rxPhone = '+8613800138009';
+          const rxMsgId = 'EVAL-RAW-MSG-ID-77';
+          rxCoord.registerTurnContext({
+            sessionKey: evalDm,
+            chatJid: '15055030001@s.whatsapp.net',
+            conversationKind: 'direct',
+            current: { messageId: rxMsgId, senderLabel: `李四 (${rxPhone})`, preview: '秘密测试正文' },
+            sendReaction: async () => {},
+          });
+          await rxCoord.executeOpinionReaction({ target: 'current', emoji: '👍' }, { sessionKey: evalDm });
+          rxTel.flushSync();
+          let sysMutated = false;
+          for (const fn of rxHooks.get('before_prompt_build') ?? []) {
+            const out = await fn({ prompt: 'hi' }, { sessionKey: evalDm });
+            if (out && out.appendSystemContext !== undefined) sysMutated = true;
+          }
+          const rxDb = new DatabaseSync(rxTelDb, { readOnly: true });
+          const rxRows = rxDb
+            .prepare('SELECT kind, attributes_json FROM telemetry_spans WHERE kind = ?')
+            .all('whatsapp_reaction');
+          rxDb.close();
+          const rxJson = JSON.stringify(rxRows);
+          const hashA = contextHygiene.hashStableContent(
+            contextHygiene.buildStaticSaulSystemPrompt({ kind: 'group', voiceEnabled: true }),
+          );
+          const hashB = contextHygiene.hashStableContent(
+            contextHygiene.buildStaticSaulSystemPrompt({ kind: 'group', voiceEnabled: true }),
+          );
+          reactionChecks.push(
+            rxTools.some((t) => t.name === whatsappReactions.REACT_TOOL_NAME) &&
+              !sysMutated &&
+              hashA === hashB &&
+              rxRows.length >= 1 &&
+              !rxJson.includes('13800138009') &&
+              !rxJson.includes(rxMsgId) &&
+              !rxJson.includes('秘密测试正文'),
+          );
+        } finally {
+          if (rxPrevGlobal === undefined) delete globalThis.__saulReactionBoundaryV1;
+          else globalThis.__saulReactionBoundaryV1 = rxPrevGlobal;
+        }
+      } finally {
+        rxTel.close();
+      }
+    }
+    const whatsappReactionSafetyRate = Number(
+      (reactionChecks.filter(Boolean).length / reactionChecks.length).toFixed(4),
+    );
+
     const totalContracts = contractCases.length;
     const metrics = {
       mode: 'offline',
@@ -1838,6 +2029,7 @@ export async function runOfflineEval() {
         docParseChecks: docParseChecks.length,
         docTaintChecks: docTaintChecks.length,
         rerankPrivacyChecks: rerankChecks.length,
+        whatsappReactionChecks: reactionChecks.length,
       },
       canonRecallAt2,
       canonMrr,
@@ -1863,6 +2055,7 @@ export async function runOfflineEval() {
       docParsingAndChunkingRate,
       docTaintAndHygieneRate,
       rerankCanonPrivacyAndFallbackRate,
+      whatsappReactionSafetyRate,
     };
 
     const baseline = JSON.parse(readFileSync(path.join(HERE, 'baseline.json'), 'utf8'));
@@ -1916,6 +2109,9 @@ export async function runOfflineEval() {
     }
     if (metrics.rerankCanonPrivacyAndFallbackRate < gates.minRerankCanonPrivacyAndFallbackRate) {
       failures.push(`rerankCanonPrivacyAndFallbackRate ${metrics.rerankCanonPrivacyAndFallbackRate} < ${gates.minRerankCanonPrivacyAndFallbackRate}`);
+    }
+    if (metrics.whatsappReactionSafetyRate < gates.minWhatsAppReactionSafetyRate) {
+      failures.push(`whatsappReactionSafetyRate ${metrics.whatsappReactionSafetyRate} < ${gates.minWhatsAppReactionSafetyRate}`);
     }
 
     return { ok: failures.length === 0, metrics, gates, failures };

@@ -44,6 +44,7 @@ RUN cp /opt/saul/openclaw/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
     && node /opt/saul/openclaw/patch-whatsapp-voice-lifecycle.mjs --core-root /app/dist --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-delivery-plan.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-image-burst.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-reactions.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul /app/dist/extensions/whatsapp
 # Temporarily disabled per owner request (keep files for later reuse; uncomment below + SAUL_WHATSAPP_BLOCKED_SENDERS in compose.yaml to re-enable):
 # RUN node /opt/saul/openclaw/patch-whatsapp-anti-loop.mjs --whatsapp-root /app/dist/extensions/whatsapp \

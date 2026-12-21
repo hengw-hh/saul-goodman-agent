@@ -28,6 +28,69 @@ function createWhatsAppReplyPlan(params) {
     params.context?.Body ??
     '';
   const sessionKeyValue = String(sessionKey ?? '');
+  const chatJid = params.transport?.chatJid ?? params.inbound?.conversation?.id ?? '';
+  const conversationKind =
+    params.transport?.conversationKind === 'group' ||
+    params.inbound?.conversation?.kind === 'group' ||
+    String(chatJid).endsWith('@g.us')
+      ? 'group'
+      : 'direct';
+  const isGroup = conversationKind === 'group';
+  const reactionBoundary = globalThis.__saulReactionBoundaryV1;
+  const groupHistoryEntries =
+    isGroup && params.groupHistories && typeof params.groupHistories.get === 'function'
+      ? params.groupHistories.get(params.groupHistoryKey) ?? []
+      : [];
+  const recentTargets = [];
+  for (const entry of groupHistoryEntries.slice(-8)) {
+    const entryId = entry?.id ? String(entry.id).trim() : '';
+    if (!entryId) continue;
+    recentTargets.push({
+      messageId: entryId,
+      ...(entry.senderJid ? { participant: entry.senderJid } : {}),
+      fromMe: false,
+      ...(entry.sender ? { senderLabel: String(entry.sender) } : {}),
+      ...(entry.body ? { preview: String(entry.body) } : {}),
+    });
+  }
+  const rawQuote = params.inbound?.supplemental?.quote;
+  const quoteId = rawQuote?.id ?? params.inbound?.reply?.replyToId;
+  let quotedTarget;
+  if (quoteId) {
+    const qId = String(quoteId).trim();
+    const fromHistory = groupHistoryEntries.find((e) => e?.id === qId);
+    const fromCache =
+      reactionBoundary && typeof reactionBoundary.lookupMessageMeta === 'function'
+        ? reactionBoundary.lookupMessageMeta(chatJid, qId)
+        : undefined;
+    const participant = isGroup ? fromHistory?.senderJid ?? fromCache?.participant : undefined;
+    quotedTarget = {
+      messageId: qId,
+      ...(participant ? { participant } : {}),
+      fromMe: fromCache?.fromMe === true,
+      ...(rawQuote?.sender ?? fromHistory?.sender ?? fromCache?.senderLabel
+        ? { senderLabel: String(rawQuote?.sender ?? fromHistory?.sender ?? fromCache?.senderLabel) }
+        : {}),
+      ...(rawQuote?.body ?? fromHistory?.body ?? fromCache?.preview
+        ? { preview: String(rawQuote?.body ?? fromHistory?.body ?? fromCache?.preview) }
+        : {}),
+    };
+  }
+  const sendReaction =
+    typeof sendReactionWhatsApp === 'function' && chatJid
+      ? async (req) => {
+          const targetId = String(req?.messageId ?? '').trim();
+          if (!targetId) return;
+          const participant = isGroup && req?.participant ? req.participant : undefined;
+          await sendReactionWhatsApp(chatJid, targetId, String(req?.emoji ?? ''), {
+            verbose: false,
+            fromMe: req?.fromMe === true,
+            ...(participant ? { participant } : {}),
+            accountId: params.route.accountId,
+            cfg: params.cfg,
+          });
+        }
+      : async () => undefined;
   let typingStop;
   let voiceLease;
   const sendComposing = params.transport.sendComposing ?? params.context?.sendComposing ?? (() => Promise.resolve());
@@ -55,7 +118,25 @@ function createWhatsAppReplyPlan(params) {
     else typingStop ??= startSaulWhatsAppTypingIndicator(sendComposing);
   };
   const stop = () => { typingStop?.(); typingStop = undefined; closeSaulVoiceReplyLeaseForTurn(sessionKeyValue, messageId); };
-  const plan = boundary.createWhatsAppPlan({ sessionKey, accountId: params.route.accountId, conversationId: params.inbound?.conversation?.id, messageId, inboundVoice, inboundText, start, stop, sendText, sendVoice });
+  const plan = boundary.createWhatsAppPlan({
+    sessionKey,
+    accountId: params.route.accountId,
+    conversationId: params.inbound?.conversation?.id,
+    conversationKind,
+    chatJid,
+    senderJid: params.transport?.senderJid,
+    senderLabel: params.inbound?.sender?.name ?? params.context?.SenderName,
+    messageId,
+    inboundVoice,
+    inboundText,
+    ...(quotedTarget ? { quotedTarget } : {}),
+    ...(recentTargets.length > 0 ? { recentTargets } : {}),
+    ...(sendReaction ? { sendReaction } : {}),
+    start,
+    stop,
+    sendText,
+    sendVoice,
+  });
   const dispatcherOptions = { ...params.replyPipeline, ...plan.dispatcherOptions };
   const replyOptions = {
     ...plan.replyOptions,

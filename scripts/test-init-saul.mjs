@@ -36,6 +36,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
     'saul_web_lookup',
     'saul_daily_briefing',
     'saul_parse_document',
+    'saul_react',
   ]);
   assert.deepEqual(cfg.tools.deny, ['tts', 'message']);
   assert.equal(cfg.tools.media.audio.enabled, true);
@@ -60,6 +61,10 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.plugins.entries.saul.config.ragMinVectorScore, 0.47);
   assert.equal(cfg.plugins.entries.saul.config.voiceEnabled, true);
   assert.equal(cfg.plugins.entries.saul.config.whatsappVoicePolicy, 'adaptive');
+  assert.equal(cfg.plugins.entries.saul.config.whatsappThinkingReactionEnabled, true);
+  assert.equal(cfg.plugins.entries.saul.config.whatsappThinkingReactionEmoji, '🤔');
+  assert.equal(cfg.plugins.entries.saul.config.whatsappReactionsEnabled, true);
+  assert.equal(cfg.plugins.entries.saul.config.whatsappPassiveGroupReactionEnabled, false);
   assert.deepEqual(cfg.gateway.controlUi.allowedOrigins, [
     'http://127.0.0.1:18799',
     'http://localhost:18799',
@@ -78,6 +83,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(waCfg.channels.whatsapp.groupPolicy, 'open');
   assert.equal(waCfg.channels.whatsapp.historyLimit, 50);
   assert.equal(waCfg.channels.whatsapp.groups['*'].requireMention, true);
+  assert.equal(waCfg.messages.ackReactionScope, 'off');
   assert.deepEqual(waCfg.messages.groupChat.mentionPatterns, [...DEFAULT_GROUP_MENTION_PATTERNS]);
   assert.equal(waCfg.messages.groupChat.historyLimit, 50);
   assert.equal(waCfg.channels.whatsapp.selfChatMode, false);
@@ -116,6 +122,9 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /SAUL_RERANK_MODEL=qwen3-rerank/);
     assert.match(env, /SAUL_TTS_FISH_VOICE_ID=\n/);
     assert.match(env, /SAUL_WHATSAPP_VOICE_POLICY=adaptive/);
+    assert.match(env, /SAUL_WHATSAPP_THINKING_REACTION=🤔/);
+    assert.match(env, /SAUL_WHATSAPP_REACTIONS_ENABLED=1/);
+    assert.match(env, /SAUL_WHATSAPP_PASSIVE_GROUP_REACTION=0/);
     assert.match(env, /SAUL_VISION_MODEL=qwen3-vl-plus/);
 
     const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');

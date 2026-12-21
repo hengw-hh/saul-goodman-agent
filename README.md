@@ -46,7 +46,7 @@ flowchart LR
 | **MCP Server** | `@saul/rag-mcp` (`packages/saul-rag-mcp/`), `@modelcontextprotocol/sdk@1.30.0`, `zod@4.4.3` | Dual-mode (`stdio` + Loopback Streamable HTTP) single-writer hybrid RAG server with optional `canon`-only cloud reranking |
 | **Isolated Storage** | 3 separate SQLite WAL DBs (`.local/rag/`, `.local/approvals/`, `.local/telemetry/`) + Markdown memory | Strict separation of RAG vectors, HITL approvals, telemetry spans, and human-readable `MEMORY.md` |
 | **Web Console** | Zero-dependency Node 24 HTTP server + vanilla DOM UI (`apps/saul-web/`) | Local `session_delta` chat, PDF/DOCX contract upload (`POST /api/documents/parse`), voice I/O, `📊 观测` dashboard (`KV CACHE & PREFIX`, `CONTEXT & COMPACTION`), and safe-DOM HITL approval cards |
-| **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | 21 deterministic offline eval gates (`baseline.json` v1.6.0), offline unit/privacy/stress tests, secret/privacy scanners, BuildKit Docker dry-runs |
+| **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | 22 deterministic offline eval gates (`baseline.json` v1.7.0), offline unit/privacy/stress tests, secret/privacy scanners, BuildKit Docker dry-runs |
 
 ---
 
@@ -79,7 +79,11 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
 - **Adaptive WhatsApp voice (`SAUL_WHATSAPP_VOICE_POLICY=adaptive`, default)**:
   - Code-level deterministic routing (`decideWhatsAppVoice`): inbound voice notes (including `inbound.context.transcript`), explicit voice requests, and natural complaints like `怎么不发语音了` / `为什么不发语音了` **mandatorily** trigger synchronized paired English Opus PTT voice + bilingual text delivery. Short neutral answers, link-heavy responses, and structured replies skip TTS for faster turnaround, while expressive scenes attach voice automatically.
   - **Group history isolation (`rawBody` + `extractCurrentTurnPrompt`)**: `whatsapp-plan.js` prefers `inbound.message.rawBody` / `commandBody` over history-wrapped `Body`, and `whatsapp-delivery.ts` strips `[Chat messages since ...]` and `[Replied message ...]` wrappers so earlier group history never poisons current-turn voice intent. Voice decisions emit sanitized `voiceReason` and `voiceMandatory` telemetry attributes.
-  - **Transport hardening**: Strict E.164 owner DM allowlist + `@mention`-only group gating, HD dual-upload & multi-image album burst deduplication (`patch-whatsapp-image-burst.mjs`), per-session serialized ingress with 3-second voice-recording presence lease (`whatsapp-voice-lease.mjs`), and transient socket retry with `text_fallback`.
+  - **Thinking & opinion reactions (`whatsapp-reactions.ts`, `saul_react`)**:
+    - **Thinking reaction (`SAUL_WHATSAPP_THINKING_REACTION=🤔`, default on)**: Immediately tags the inbound triggering message with `🤔` when a reply starts and deterministically auto-clears (`""`) on completion, error, timeout (90s watchdog), or disconnect (`ackReactionScope: "off"` suppresses OpenClaw's non-clearing native `👀`). If Saul posts an opinion reaction on `current` during the turn, auto-clear is skipped so Saul's reaction stays intact.
+    - **Session-isolated opinion reactions (`saul_react`, `SAUL_WHATSAPP_REACTIONS_ENABLED=1`)**: Static tool registration (preserving `toolsHash`) operating strictly on opaque host-bound target refs (`current` | `quoted` | `m1..m8`) and a single-grapheme emoji whitelist—no `chatJid`/`to`/`messageId` args, native `tools.deny: ['tts', 'message']` stays locked. Tainted turns downgrade to `current`-only (max 1); normal turns allow max 2; non-WhatsApp channels safely return `unsupported_channel`.
+    - **Passive unmentioned group reactions (`SAUL_WHATSAPP_PASSIVE_GROUP_REACTION=0`, default off)**: Keeps strict `@`-only group boundaries by default; when explicitly enabled via `--passive-group-reaction on`, applies zero-LLM deterministic rules with 10-min group cooldown, 3/hr group cap, 15-min sender cooldown, and self-echo/bot-loop filters.
+  - **Transport hardening**: Strict E.164 owner DM allowlist + `@mention`-only group gating, HD dual-upload & multi-image album burst deduplication (`patch-whatsapp-image-burst.mjs`), reaction disconnect/history hooks (`patch-whatsapp-reactions.mjs`), per-session serialized ingress with 3-second voice-recording presence lease (`whatsapp-voice-lease.mjs`), and transient socket retry with `text_fallback`.
 
 ### 4. Context Hygiene, KV Cache Stability & Safeguard Compaction (`plugins/saul/src/context-hygiene.ts`, `apps/saul-web/`, `scripts/init-saul.mjs`)
 - **Byte-identical static System Prompt prefix**: `buildStaticSaulSystemPrompt()` in `plugins/saul/src/context-hygiene.ts` consolidates bilingual, voice, memory, recall/web, vision, and briefing rules into a single process-cached static `appendSystemContext` per `(chatKind, voiceEnabled)`, while `vision.ts` removes conditional System Prompt concatenation (`skipSystemPromptRule`). Dynamic per-turn state (image failure warnings, approval shortcut outcomes, slimmed bilingual reminders) moves exclusively into `prependContext`, eliminating bidirectional KV Cache invalidation across text, image, failure, and approval turns.
@@ -130,18 +134,19 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
 - Combines live **Open-Meteo** weather (with DNS-level SSRF private-IP blocking and graceful fallback) with a deterministic offline **Gregorian-to-Ganzhi Five-Elements (五行)** 5-tier outfit color guide, scheduled via OpenClaw exact cron (`pnpm briefing:setup`).
 
 ### 9. Lightweight Observability, Automated Eval & CI/CD Gates
-- **Zero-PII AI Observability (`< 15 MB` overhead)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) covering `turn`, `rag_recall` (incl. `rerankUsed`/`rerankLatencyMs`), **`document_parse`**, `tool_call`, `tts_synth`, `whatsapp_delivery`, `hitl_approval`, **`llm_call`**, **`compaction`**, and **`context_prune`** spans with strict allowlist attribute sanitization (numeric/enum values and 12-hex SHA-256 hashes only—zero raw prompts, filenames, contract text, keys, phone numbers, or local paths). Tracks `cached_tokens`, `prefixStableRate`, `savedTokens`, `savedBytes`, and multi-step `ttfbMs` across rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`), and the read-only same-origin Saul Web UI (`GET /api/metrics` + `📊 观测`), which surfaces **`KV CACHE & PREFIX`** and **`CONTEXT & COMPACTION`** summary cards.
-- **Offline + Live Eval Suite (`scripts/eval/`, `baseline.json` v1.6.0 — 21/21 gates)**:
-  - `pnpm eval:offline`: 100% deterministic, zero-network CI regression gate enforcing all **21** checks:
+- **Zero-PII AI Observability (`< 15 MB` overhead)**: Standard W3C `traceId`/`spanId` telemetry (`plugins/saul/src/telemetry.ts`) covering `turn`, `rag_recall` (incl. `rerankUsed`/`rerankLatencyMs`), **`document_parse`**, **`whatsapp_reaction`**, `tool_call`, `tts_synth`, `whatsapp_delivery`, `hitl_approval`, **`llm_call`**, **`compaction`**, and **`context_prune`** spans with strict allowlist attribute sanitization (numeric/enum values and 12-hex SHA-256 hashes only—zero raw prompts, filenames, contract text, keys, phone numbers, JIDs, or local paths). Tracks `cached_tokens`, `prefixStableRate`, `savedTokens`, `savedBytes`, and multi-step `ttfbMs` across rolling SQLite storage (7 days / 10,000 spans), optional OTLP/HTTP export (`SAUL_OTLP_ENDPOINT`), an opt-in Jaeger Compose profile (`infra/compose.observability.yaml`), and the read-only same-origin Saul Web UI (`GET /api/metrics` + `📊 观测`), which surfaces **`KV CACHE & PREFIX`** and **`CONTEXT & COMPACTION`** summary cards.
+- **Offline + Live Eval Suite (`scripts/eval/`, `baseline.json` v1.7.0 — 22/22 gates)**:
+  - `pnpm eval:offline`: 100% deterministic, zero-network CI regression gate enforcing all **22** checks:
     - Canon retrieval: `canonRecallAt2 >= 0.85` (current `0.9333`), `canonMrr >= 0.75` (current `0.9333`), `negativeFpr <= 0.05` (current `0`) across 30 positive + 10 negative queries.
     - Security & HITL: `securityBlockRate = 1.0` (15 prompt-injection/escalation attacks), `hitlStateMachineRate = 1.0` (8 suspend/owner-allowlist/group-isolation/replay/expiry/tamper scenarios).
     - Dialogue, web & voice hygiene: `promptClicheHygieneRate = 1.0`, `webLookupHonestyRate = 1.0`, `ttsUrlExclusionRate = 1.0`, `adaptiveVoicePolicyRate = 1.0`, `ttsZeroCjkRate = 1.0`, `ttsHeadroom900Rate = 1.0`, `ttsHeadroom1200Rate = 1.0`, `contractSampleRiskCoverage >= 0.90` (current `1.0`).
     - MCP parity: `mcpRagParityRate = 1.0` (12/12 exact hit/score parity between embedded `searchRagDatabase` and live Loopback Streamable HTTP MCP Server).
     - Context hygiene, compaction safety & zero-PII telemetry: `kvCachePrefixStabilityRate = 1.0` (8 checks), `toolResultPruningRate = 1.0` (6 checks), `compactionTaintSafetyRate = 1.0` (5 checks), `telemetryPrivacyZeroPiiRate = 1.0` (6 checks).
     - **Phase 3 document parsing, taint & `canon`-only rerank gates**: `docParsingAndChunkingRate = 1.0` (PDF/DOCX parsing, scanned-PDF/corrupted/legacy-`.doc` degradation, bilingual clause boundaries & `<= 6000`-char bounded digest), `docTaintAndHygieneRate = 1.0` (`document_upload` taint -> HITL, LFI path block, KV prefix stability, sync pruning, zero-PII telemetry), and `rerankCanonPrivacyAndFallbackRate = 1.0` (0 cloud calls for `private:owner`/`group:*`, 0 canary leak in mixed searches across embedded + MCP, rank boost, timeout/500 seamless fallback).
+    - **WhatsApp reaction safety gate**: `whatsappReactionSafetyRate = 1.0` (thinking reaction auto-clear without leftovers, opinion-override retention, strict emoji whitelist, tainted-turn `current`-only max-1 cap, passive unmentioned group default-off + cooldown/hourly cap, KV prefix stability, Zero-PII telemetry).
   - **4-turn live smoke verification (`02c5d3a`)**: `prefixStableRate = 1.0` (0 prefix mutations), `cacheHitRate = 23.36%` (peaking at `56.34%` on multi-step tool turns), `contextPrune` `-85.1%` persisted-payload reduction, and `ttfbMs.p50 = 2455ms`.
   - `pnpm eval:live` / `node scripts/eval/run-eval.mjs --mode live --rerank-ab`: End-to-end local evaluation against live Ollama `bge-m3`, `9Router` `saul-chat`, and optional `canon`-only `qwen3-rerank` A/B comparison.
-- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, full offline unit/protocol/privacy/stress test suite, **21/21 `eval:offline` gates**, `check:secrets` & `check:privacy`, and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
+- **GitHub Actions CI/CD (`.github/workflows/ci.yml`, `.github/dependabot.yml`)**: Enforces `pnpm install --frozen-lockfile`, `typecheck`, `build`, full offline unit/protocol/privacy/stress test suite, **22/22 `eval:offline` gates**, `check:secrets` & `check:privacy`, and deny-by-default BuildKit Docker dry-runs for both `Dockerfile.9router` and `Dockerfile.openclaw`.
 
 ---
 
@@ -160,7 +165,7 @@ saul-goodman-agent/
 │   ├── Dockerfile.9router             # 9Router 0.6.1 + ASR/TTS/Rerank bridges + 3 pinned patches
 │   ├── Dockerfile.openclaw            # Multi-stage OpenClaw 2026.9.4 + @saul/plugin (incl. approvals-runtime.js & document-runtime.js) + WhatsApp patches
 │   ├── 9router/                       # ASR/TTS/canon-only Rerank bridges, fail-closed launcher, 9Router patches & tests
-│   ├── openclaw/                      # WhatsApp patches (rawBody delivery plan, image burst, voice lease) & tests
+│   ├── openclaw/                      # WhatsApp patches (rawBody delivery plan, image burst, reactions, voice lease) & tests
 │   └── .env.example                   # Sanitized environment template (never commit infra/.env)
 ├── knowledge-seed/                    # Tracked aliases, voice style profile, curated scene cards
 ├── packages/
@@ -171,12 +176,12 @@ saul-goodman-agent/
 │   ├── provision-9router-speech.mjs   # Idempotent 9Router chat/vision/ASR/TTS route provisioning
 │   ├── saul-approvals.mjs             # Zero-dep HITL approval ops CLI (list, approve, reject, prune)
 │   ├── setup-rag-mcp.mjs              # Generates OpenClaw `openclaw mcp add` & external client MCP JSON snippets
-│   ├── setup-whatsapp.mjs             # WhatsApp allowlist, @mention gating, login & status CLI
+│   ├── setup-whatsapp.mjs             # WhatsApp allowlist, @mention gating, reaction options, login & status CLI
 │   ├── setup-morning-briefing.mjs     # Daily morning briefing cron management CLI
 │   ├── check-secrets.mjs              # Cross-platform tracked-file credential scanner
 │   ├── check-privacy-boundary.mjs     # Git tracked-file guard (.env, .local/, MEMORY.md, approvals/, *.sqlite)
 │   ├── rag/                           # Portable canon fetch/clean/distill/ingest (--mcp-url & --reindex)/query pipeline
-│   └── eval/                          # Offline CI regression gate (baseline v1.5.0, 18 gates) & live evaluation suite
+│   └── eval/                          # Offline CI regression gate (baseline v1.7.0, 22 gates) & live evaluation suite
 └── workspace-seed/                    # Tracked Saul persona templates (*.seed.md only)
 ```
 
@@ -231,7 +236,7 @@ pnpm web
 ### 4. Optional Integrations (WhatsApp, HITL CLI, RAG MCP Server, Morning Briefing, Jaeger)
 
 ```bash
-# Configure WhatsApp channel (dedicated spare account + owner E.164 allowlist)
+# Configure WhatsApp channel (dedicated spare account + owner E.164 allowlist; optional --thinking-reaction <emoji|off> --passive-group-reaction <on|off>)
 pnpm whatsapp:setup --allow-from +1234567890
 pnpm whatsapp:setup --login
 pnpm whatsapp:setup --status
@@ -276,7 +281,7 @@ pnpm build          # Compile & bundle @saul/plugin (incl. approvals-runtime.js 
 pnpm test           # Full offline test suite (plugin + MCP protocol/privacy/stress + Node/Web/RAG/Infra/Eval)
 pnpm test:doc       # Phase 3 focused PDF/DOCX parsing, clause chunking, taint & canon-only rerank privacy tests
 pnpm test:mcp       # Protocol, canon_readonly isolation, canon-only rerank privacy, HTTP auth & concurrency tests
-pnpm eval:offline   # 21 deterministic CI eval regression gates (baseline v1.6.0: recall, taint/HITL, TTS, MCP parity, KV prefix, pruning, compaction, zero-PII, PDF/DOCX & canon-only rerank)
+pnpm eval:offline   # 22 deterministic CI eval regression gates (baseline v1.7.0: recall, taint/HITL, TTS, MCP parity, KV prefix, pruning, compaction, zero-PII, PDF/DOCX, canon-only rerank & WhatsApp reactions)
 pnpm eval:live      # Local live evaluation against Ollama bge-m3 + 9Router saul-chat (pass `-- --rerank-ab` for A/B comparison)
 pnpm check:secrets  # Scan all tracked files (132) for API keys, tokens, and private keys
 pnpm check:privacy  # Assert .env, .local/, MEMORY.md, USER.md, memory/, approvals/, *.sqlite are untracked
