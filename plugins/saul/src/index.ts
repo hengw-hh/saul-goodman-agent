@@ -226,6 +226,7 @@ export {
   sanitizeDisplayFilename,
 } from './document-runtime.js';
 export {
+  DEFAULT_ALLOWED_MEDIA_DIRS,
   extractInboundDocumentAttachments,
   hasInboundDocumentContext,
   PARSE_DOCUMENT_TOOL_NAME,
