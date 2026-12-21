@@ -125,7 +125,7 @@ export function makeOpenClawConfig(
     },
     tools: {
       profile: 'minimal',
-      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing', 'saul_parse_document'],
+      alsoAllow: ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing', 'saul_parse_document', 'saul_react'],
       deny: ['tts', 'message'],
       media: {
         models: [
@@ -177,6 +177,10 @@ export function makeOpenClawConfig(
             ttsModel: 'saul-tts',
             ttsVoice: 'saul-v1',
             whatsappVoicePolicy: voicePolicy,
+            whatsappThinkingReactionEnabled: true,
+            whatsappThinkingReactionEmoji: '🤔',
+            whatsappReactionsEnabled: true,
+            whatsappPassiveGroupReactionEnabled: false,
             approvalDbPath: '/home/node/.openclaw/approvals/saul-approvals.sqlite',
             approvalTtlMs: 900000,
           },
@@ -187,6 +191,7 @@ export function makeOpenClawConfig(
     ...(enableWhatsApp
       ? {
           messages: {
+            ackReactionScope: 'off',
             groupChat: {
               mentionPatterns: [...DEFAULT_GROUP_MENTION_PATTERNS],
               historyLimit: 50,
@@ -307,6 +312,9 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_WHATSAPP_ENABLED: '0',
       SAUL_WHATSAPP_ALLOW_FROM: '',
       SAUL_WHATSAPP_VOICE_POLICY: 'adaptive',
+      SAUL_WHATSAPP_THINKING_REACTION: '🤔',
+      SAUL_WHATSAPP_REACTIONS_ENABLED: '1',
+      SAUL_WHATSAPP_PASSIVE_GROUP_REACTION: '0',
       SAUL_WHATSAPP_BLOCKED_SENDERS: '',
       SAUL_APPROVAL_TTL_MS: '900000',
     };

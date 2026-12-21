@@ -12,6 +12,17 @@ export const DEFAULT_GROUP_MENTION_PATTERNS = Object.freeze([
 const DEFAULT_GROUP_HISTORY_LIMIT = 50;
 const VALID_GROUP_POLICIES = new Set(['open', 'allowlist', 'disabled']);
 const VALID_VOICE_POLICIES = new Set(['adaptive', 'always', 'on_demand', 'voice_only', 'off']);
+const VALID_PASSIVE_GROUP_MODES = new Set(['on', 'off']);
+export const ALLOWED_THINKING_REACTION_EMOJIS = Object.freeze(
+  new Set([
+    '🤔', '👀', '⏳', '👍', '👎', '😂', '🤣', '😅', '🔥', '💯', '👏', '🙌', '🤝', '🫡',
+    '⚖️', '💼', '📄', '⚠️', '🚨', '😱', '🤯', '🙄', '😏', '😬', '❤️', '🎉', '✅', '❌', '🙏',
+  ]),
+);
+
+function isValidThinkingReaction(raw) {
+  return typeof raw === 'string' && (raw === 'off' || ALLOWED_THINKING_REACTION_EMOJIS.has(raw));
+}
 
 export function normalizeE164(raw) {
   if (typeof raw !== 'string' || !/^\+[1-9]\d{6,14}$/u.test(raw)) throw Error('invalid_e164_number');
@@ -34,6 +45,12 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
   }
   if (opts.voicePolicy !== undefined && !VALID_VOICE_POLICIES.has(opts.voicePolicy)) {
     throw Error('invalid_voice_policy');
+  }
+  if (opts.thinkingReaction !== undefined && !isValidThinkingReaction(opts.thinkingReaction)) {
+    throw Error('invalid_thinking_reaction');
+  }
+  if (opts.passiveGroupReaction !== undefined && !VALID_PASSIVE_GROUP_MODES.has(opts.passiveGroupReaction)) {
+    throw Error('invalid_passive_group_reaction');
   }
 
   config.channels ??= {};
@@ -75,6 +92,7 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
 
   config.messages ??= {};
   if (config.messages && typeof config.messages === 'object' && !Array.isArray(config.messages)) {
+    config.messages.ackReactionScope = 'off';
     config.messages.groupChat ??= {};
     if (config.messages.groupChat && typeof config.messages.groupChat === 'object' && !Array.isArray(config.messages.groupChat)) {
       const desiredPatterns = Array.isArray(opts.mentionPatterns)
@@ -97,14 +115,43 @@ export async function applyWhatsAppConfigToFile(configPath, opts = {}) {
   const allow = Array.isArray(config.plugins.allow) ? config.plugins.allow : [];
   config.plugins.allow = [...new Set([...allow, 'whatsapp'])];
 
-  if (opts.voicePolicy !== undefined || config.plugins.entries?.saul?.config) {
+  if (
+    opts.voicePolicy !== undefined ||
+    opts.thinkingReaction !== undefined ||
+    opts.passiveGroupReaction !== undefined ||
+    config.plugins.entries?.saul?.config
+  ) {
     config.plugins.entries ??= {};
     config.plugins.entries.saul ??= { enabled: true, config: {} };
     config.plugins.entries.saul.config ??= {};
+    const saulConfig = config.plugins.entries.saul.config;
     if (opts.voicePolicy !== undefined) {
-      config.plugins.entries.saul.config.whatsappVoicePolicy = opts.voicePolicy;
-    } else if (!config.plugins.entries.saul.config.whatsappVoicePolicy) {
-      config.plugins.entries.saul.config.whatsappVoicePolicy = 'adaptive';
+      saulConfig.whatsappVoicePolicy = opts.voicePolicy;
+    } else if (!saulConfig.whatsappVoicePolicy) {
+      saulConfig.whatsappVoicePolicy = 'adaptive';
+    }
+    if (opts.thinkingReaction === 'off') {
+      saulConfig.whatsappThinkingReactionEnabled = false;
+    } else if (opts.thinkingReaction !== undefined) {
+      saulConfig.whatsappThinkingReactionEnabled = true;
+      saulConfig.whatsappThinkingReactionEmoji = opts.thinkingReaction;
+    } else {
+      if (typeof saulConfig.whatsappThinkingReactionEnabled !== 'boolean') {
+        saulConfig.whatsappThinkingReactionEnabled = true;
+      }
+      if (typeof saulConfig.whatsappThinkingReactionEmoji !== 'string' || !saulConfig.whatsappThinkingReactionEmoji.trim()) {
+        saulConfig.whatsappThinkingReactionEmoji = '🤔';
+      }
+    }
+    if (typeof saulConfig.whatsappReactionsEnabled !== 'boolean') {
+      saulConfig.whatsappReactionsEnabled = true;
+    }
+    if (opts.passiveGroupReaction === 'on') {
+      saulConfig.whatsappPassiveGroupReactionEnabled = true;
+    } else if (opts.passiveGroupReaction === 'off') {
+      saulConfig.whatsappPassiveGroupReactionEnabled = false;
+    } else if (typeof saulConfig.whatsappPassiveGroupReactionEnabled !== 'boolean') {
+      saulConfig.whatsappPassiveGroupReactionEnabled = false;
     }
   }
 
@@ -134,6 +181,16 @@ function parseArgs(argv) {
     } else if (arg === '--voice-policy') {
       o.voicePolicy = argv[++i];
       if (!o.voicePolicy || !VALID_VOICE_POLICIES.has(o.voicePolicy)) throw Error('invalid_voice_policy');
+    } else if (arg === '--thinking-reaction') {
+      o.thinkingReaction = argv[++i];
+      if (!o.thinkingReaction || !isValidThinkingReaction(o.thinkingReaction)) {
+        throw Error('invalid_thinking_reaction');
+      }
+    } else if (arg === '--passive-group-reaction') {
+      o.passiveGroupReaction = argv[++i];
+      if (!o.passiveGroupReaction || !VALID_PASSIVE_GROUP_MODES.has(o.passiveGroupReaction)) {
+        throw Error('invalid_passive_group_reaction');
+      }
     } else if (arg === '--disable') {
       o.disable = true;
     } else if (arg === '--login') {
@@ -160,13 +217,20 @@ function runDocker(args) {
 export async function main(argv = process.argv.slice(2)) {
   const o = parseArgs(argv);
   const shouldWrite =
-    o.allowFrom !== undefined || o.disable || o.groupPolicy !== undefined || o.voicePolicy !== undefined;
+    o.allowFrom !== undefined ||
+    o.disable ||
+    o.groupPolicy !== undefined ||
+    o.voicePolicy !== undefined ||
+    o.thinkingReaction !== undefined ||
+    o.passiveGroupReaction !== undefined;
   if (shouldWrite) {
     await applyWhatsAppConfigToFile(o.config ?? DEFAULT_CONFIG, {
       allowFrom: o.allowFrom,
       disable: o.disable,
       groupPolicy: o.groupPolicy,
       voicePolicy: o.voicePolicy,
+      thinkingReaction: o.thinkingReaction,
+      passiveGroupReaction: o.passiveGroupReaction,
     });
   }
   if (o.login) runDocker(['exec', '-it', 'saul-goodman-openclaw-1', 'node', 'dist/index.js', 'channels', 'login', '--channel', 'whatsapp']);

@@ -12,6 +12,11 @@ import {
   type SaulVoiceConfig,
   type SaulWhatsAppVoicePolicy,
 } from './voice.js';
+import type {
+  WhatsAppReactionCoordinator,
+  WhatsAppReactionSender,
+  WhatsAppReactionTargetMeta,
+} from './whatsapp-reactions.js';
 
 export const DELIVERY_BOUNDARY_GLOBAL = '__saulDeliveryBoundaryV1';
 
@@ -55,9 +60,16 @@ export interface WhatsAppDeliveryPort {
   sessionKey: string;
   accountId: string;
   conversationId: string;
+  conversationKind?: 'direct' | 'group';
+  chatJid?: string;
+  senderJid?: string;
+  senderLabel?: string;
   messageId: string;
   inboundVoice: boolean;
   inboundText?: string;
+  quotedTarget?: WhatsAppReactionTargetMeta;
+  recentTargets?: WhatsAppReactionTargetMeta[];
+  sendReaction?: WhatsAppReactionSender;
   sendText(text: string): Promise<WhatsAppDeliveryReceipt>;
   sendVoice(audio: { audio: Buffer; mimeType: string; waveform?: Uint8Array }): Promise<WhatsAppDeliveryReceipt>;
   start(): void;
@@ -71,6 +83,7 @@ export interface SaulWhatsAppDeliveryDeps {
   maxSpeechChars?: number;
   apiConfig?: Record<string, unknown>;
   env?: NodeJS.ProcessEnv;
+  reactionCoordinator?: WhatsAppReactionCoordinator;
 }
 
 const INBOUND_VOICE_MARKER_RE =
@@ -252,6 +265,7 @@ export function createSaulWhatsAppDeliveryBoundary(
 ): SaulWhatsAppDeliveryBoundary {
   const synthesizeFn = deps.synthesizeFn ?? synthesizeSaulSpeech;
   const waveformFn = deps.waveformFn ?? opusWaveform;
+  const reactionCoordinator = deps.reactionCoordinator;
   const latestPromptBySession = new Map<string, { text: string; at: number }>();
   const settledTurns = new Map<string, { at: number }>();
 
@@ -270,6 +284,33 @@ export function createSaulWhatsAppDeliveryBoundary(
       let visible = false;
       const deliveryKey = `${port.sessionKey}:${port.messageId}`;
       const promptHint = port.inboundText?.trim() || latestPromptBySession.get(port.sessionKey)?.text || '';
+      const resolvedKind: 'direct' | 'group' =
+        port.conversationKind ?? (chatKind(port.sessionKey) === 'group' ? 'group' : 'direct');
+      const resolvedChatJid = (port.chatJid ?? port.conversationId ?? '').trim();
+
+      if (reactionCoordinator && resolvedChatJid && port.messageId) {
+        reactionCoordinator.registerTurnContext({
+          sessionKey: port.sessionKey,
+          chatJid: resolvedChatJid,
+          conversationKind: resolvedKind,
+          current: {
+            messageId: port.messageId,
+            ...(resolvedKind === 'group' && port.senderJid ? { participant: port.senderJid } : {}),
+            fromMe: false,
+            ...(port.senderLabel ? { senderLabel: port.senderLabel } : {}),
+            preview: extractCurrentTurnPrompt(promptHint),
+          },
+          ...(port.quotedTarget ? { quoted: port.quotedTarget } : {}),
+          ...(port.recentTargets ? { recent: port.recentTargets } : {}),
+          ...(port.sendReaction ? { sendReaction: port.sendReaction } : {}),
+        });
+      }
+
+      const finishThinkingSafe = (outcome: 'done' | 'error') => {
+        if (reactionCoordinator && port.messageId) {
+          void reactionCoordinator.finishThinking(port.sessionKey, port.messageId, outcome).catch(() => undefined);
+        }
+      };
 
       const deliverFinalText = async (rawReply: string): Promise<{ visibleReplySent: boolean }> => {
         const deliveryStarted = Date.now();
@@ -386,8 +427,10 @@ export function createSaulWhatsAppDeliveryBoundary(
         try {
           await sendPairedText();
           visible = true;
+          finishThinkingSafe('done');
         } catch (err) {
           if (!visible) settledTurns.delete(deliveryKey);
+          finishThinkingSafe('error');
           saulTelemetry.recordSpan({
             kind: 'whatsapp_delivery',
             name: 'saul.whatsapp_delivery',
@@ -448,9 +491,15 @@ export function createSaulWhatsAppDeliveryBoundary(
 
       return {
         dispatcherOptions: {
-          onReplyStart: () => port.start(),
+          onReplyStart: () => {
+            port.start();
+            if (reactionCoordinator && port.messageId) {
+              void reactionCoordinator.beginThinking(port.sessionKey, port.messageId).catch(() => undefined);
+            }
+          },
           onSettled: () => {
             port.stop();
+            finishThinkingSafe(visible ? 'done' : 'error');
             return { visibleReplySent: visible };
           },
         },
@@ -464,13 +513,19 @@ export function createSaulWhatsAppDeliveryBoundary(
             if (!text) return { visibleReplySent: visible };
             return await deliverFinalText(text);
           },
-          onError: () => api.logger.warn('saul_whatsapp delivery boundary failed closed'),
+          onError: () => {
+            finishThinkingSafe('error');
+            api.logger.warn('saul_whatsapp delivery boundary failed closed');
+          },
         },
         replyOptions: {
           disableBlockStreaming: true,
         },
-        finalize: (result?: { observedReplyDelivery?: boolean }) =>
-          visible || result?.observedReplyDelivery === true,
+        finalize: (result?: { observedReplyDelivery?: boolean }) => {
+          const delivered = visible || result?.observedReplyDelivery === true;
+          finishThinkingSafe(delivered ? 'done' : 'error');
+          return delivered;
+        },
       };
     },
   };

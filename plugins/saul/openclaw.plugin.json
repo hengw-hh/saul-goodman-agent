@@ -81,6 +81,20 @@
           "off"
         ]
       },
+      "whatsappThinkingReactionEnabled": {
+        "type": "boolean"
+      },
+      "whatsappThinkingReactionEmoji": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16
+      },
+      "whatsappReactionsEnabled": {
+        "type": "boolean"
+      },
+      "whatsappPassiveGroupReactionEnabled": {
+        "type": "boolean"
+      },
       "telemetryDbPath": {
         "type": "string",
         "minLength": 1
@@ -168,7 +182,8 @@
       "saul_recall",
       "saul_web_lookup",
       "saul_daily_briefing",
-      "saul_parse_document"
+      "saul_parse_document",
+      "saul_react"
     ]
   }
 }

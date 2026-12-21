@@ -10,6 +10,10 @@ import { registerSaulVoice, type SaulVoiceConfig, type SaulWhatsAppVoicePolicy }
 import { registerSaulVision } from './vision.js';
 import { registerSaulWebLookup } from './web-lookup.js';
 import { registerSaulWhatsAppDelivery } from './whatsapp-delivery.js';
+import {
+  registerSaulWhatsAppReactions,
+  type SaulWhatsAppReactionConfig,
+} from './whatsapp-reactions.js';
 
 interface SaulPluginRawConfig {
   timezoneOffsetHours?: number;
@@ -27,6 +31,10 @@ interface SaulPluginRawConfig {
   ttsModel?: string;
   ttsVoice?: string;
   whatsappVoicePolicy?: SaulWhatsAppVoicePolicy;
+  whatsappThinkingReactionEnabled?: boolean;
+  whatsappThinkingReactionEmoji?: string;
+  whatsappReactionsEnabled?: boolean;
+  whatsappPassiveGroupReactionEnabled?: boolean;
   telemetryDbPath?: string;
   otlpEndpoint?: string;
   approvalDbPath?: string;
@@ -65,6 +73,10 @@ const saulPluginConfigSchema = {
       ttsModel: { type: 'string', minLength: 1 },
       ttsVoice: { type: 'string', minLength: 1 },
       whatsappVoicePolicy: { type: 'string', enum: ['adaptive', 'always', 'on_demand', 'voice_only', 'off'] },
+      whatsappThinkingReactionEnabled: { type: 'boolean' },
+      whatsappThinkingReactionEmoji: { type: 'string', minLength: 1, maxLength: 16 },
+      whatsappReactionsEnabled: { type: 'boolean' },
+      whatsappPassiveGroupReactionEnabled: { type: 'boolean' },
       telemetryDbPath: { type: 'string', minLength: 1 },
       otlpEndpoint: { type: 'string', minLength: 1 },
       approvalDbPath: { type: 'string', minLength: 1 },
@@ -131,6 +143,20 @@ const entry = definePluginEntry({
       ...(rawConfig.ttsVoice ? { ttsVoice: rawConfig.ttsVoice } : {}),
       ...(rawConfig.whatsappVoicePolicy ? { whatsappVoicePolicy: rawConfig.whatsappVoicePolicy } : {}),
     };
+    const reactionConfig: SaulWhatsAppReactionConfig = {
+      ...(typeof rawConfig.whatsappThinkingReactionEnabled === 'boolean'
+        ? { thinkingEnabled: rawConfig.whatsappThinkingReactionEnabled }
+        : {}),
+      ...(rawConfig.whatsappThinkingReactionEmoji
+        ? { thinkingEmoji: rawConfig.whatsappThinkingReactionEmoji }
+        : {}),
+      ...(typeof rawConfig.whatsappReactionsEnabled === 'boolean'
+        ? { reactionsEnabled: rawConfig.whatsappReactionsEnabled }
+        : {}),
+      ...(typeof rawConfig.whatsappPassiveGroupReactionEnabled === 'boolean'
+        ? { passiveGroupEnabled: rawConfig.whatsappPassiveGroupReactionEnabled }
+        : {}),
+    };
     const hygieneConfig: ContextHygieneConfig = {
       ...(typeof rawConfig.voiceEnabled === 'boolean' ? { voiceEnabled: rawConfig.voiceEnabled } : {}),
       ...(typeof rawConfig.toolResultPruneEnabled === 'boolean'
@@ -164,7 +190,8 @@ const entry = definePluginEntry({
     registerSaulVoice(api, voiceConfig, { skipSystemPromptRule: true });
     registerSaulWebLookup(api, { skipSystemPromptRule: true });
     registerSaulDailyBriefing(api, { timezoneOffsetHours, skipSystemPromptRule: true });
-    registerSaulWhatsAppDelivery(api, voiceConfig);
+    const reactionCoordinator = registerSaulWhatsAppReactions(api, reactionConfig, { telemetry });
+    registerSaulWhatsAppDelivery(api, voiceConfig, { reactionCoordinator });
   },
 });
 
@@ -248,6 +275,27 @@ export {
   resolveWhatsAppVoicePolicy,
   shouldAttachWhatsAppVoice,
 } from './whatsapp-delivery.js';
+export {
+  ALLOWED_REACTION_EMOJIS,
+  DEFAULT_THINKING_REACTION_EMOJI,
+  emojiToAsciiCode,
+  MAX_REACTIONS_PER_TURN,
+  MAX_REACTIONS_TAINTED_TURN,
+  PASSIVE_GROUP_COOLDOWN_MS,
+  PASSIVE_GROUP_HOURLY_CAP,
+  PASSIVE_SENDER_COOLDOWN_MS,
+  PassiveGroupReactionGuard,
+  REACT_TOOL_NAME,
+  REACTION_BOUNDARY_GLOBAL,
+  REACTION_SEND_TIMEOUT_MS,
+  registerSaulWhatsAppReactions,
+  resolveEffectiveReactionConfig,
+  sanitizeReactionPreview,
+  sanitizeSenderDisplay,
+  THINKING_REACTION_TTL_MS,
+  validateReactionEmoji,
+  WhatsAppReactionCoordinator,
+} from './whatsapp-reactions.js';
 export {
   buildStaticSaulSystemPrompt,
   COMPACT_TURN_BILINGUAL_REMINDER,

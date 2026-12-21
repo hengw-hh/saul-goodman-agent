@@ -11,6 +11,7 @@ import { patchCoreSource,patchWhatsAppSource,patchWhatsAppIngressQueueSource,pat
 import { patchDeliveryPlanSource,MARKER as PLAN_MARKER } from './patch-whatsapp-delivery-plan.mjs';
 import { patch as patchAntiLoop, MARKER as ANTI_LOOP_MARKER } from './patch-whatsapp-anti-loop.mjs';
 import { MARKER as IMAGE_BURST_MARKER, patchWhatsAppImageBurstSource } from './patch-whatsapp-image-burst.mjs';
+import * as reactionsPatch from './patch-whatsapp-reactions.mjs';
 import { createWhatsAppGroupAntiLoopGuard } from './whatsapp-group-anti-loop.mjs';
 const liveSource=['//#region extensions/whatsapp/src/session.runtime.ts',"import { fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from 'baileys';",'const x={fetchLatestBaileysVersion: () => fetchLatestBaileysVersion};','export { fetchLatestBaileysVersion as r };'].join('\n');
 const reconnectSource=['function resolveReconnectPolicy(){','\t\t...DEFAULT_RECONNECT_POLICY,','\t\t...overrideConfig','}','if (normalized.isLoggedOut) return { done: true };','if (this.isNonRetryableStatus(normalized.statusCode)) return { done: true };','if (this.reconnectPolicy.maxAttempts > 0 && this.reconnectAttempts >= this.reconnectPolicy.maxAttempts) return { done: true };'].join('\n');
@@ -331,4 +332,153 @@ test('image-burst patch is idempotent, fails closed on anchor drift, and dedupli
   assert.equal(helpers.saulIsPairedCompanionMessage(explicitHd), true);
   assert.equal(helpers.saulPayloadMediaList({ media: { path: '/a.jpg' } }).length, 1);
   assert.equal(helpers.saulPayloadMediaList({ mediaList: [{ path: '/a.jpg' }, { path: '/b.jpg' }] }).length, 2);
+});
+
+test('reactions patch is idempotent, fails closed on anchor drift, and wires disconnect + group history hooks', () => {
+  const patchReactions = reactionsPatch.patchWhatsAppReactionsSource ?? reactionsPatch.patch;
+  assert.equal(typeof patchReactions, 'function', 'patch-whatsapp-reactions.mjs must export patch function');
+  const marker = reactionsPatch.MARKER ?? 'saul-whatsapp-reactions-v1';
+
+  const sampleMonitor = [
+    'function skipGroupMessageAndStoreHistory(params, verboseMessage, body) {',
+    '\tparams.logVerbose(verboseMessage);',
+    '\trecordPendingGroupHistoryEntry({',
+    '\t\tmsg: params.msg,',
+    '\t\tbody,',
+    '\t\tgroupHistories: params.groupHistories,',
+    '\t\tgroupHistoryKey: params.groupHistoryKey,',
+    '\t\tgroupHistoryLimit: params.groupHistoryLimit',
+    '\t});',
+    '\treturn { shouldProcess: false };',
+    '}',
+    '\t\t\tif (update.connection === "close") {',
+    '\t\t\t\tcloseListener();',
+    '\t\t\t}',
+  ].join('\n');
+
+  const patched = patchReactions(sampleMonitor);
+  assert.ok(patched.includes(marker));
+  assert.ok(patched.includes('__saulReactionBoundaryV1?.onDisconnect?.()'));
+  assert.ok(patched.includes('saulReactionBoundary.onGroupHistoryEntry('));
+  assert.equal(patchReactions(patched), patched);
+  assert.throws(() => patchReactions('function unrelated() {}'), /anchor_drift/);
+});
+
+test('whatsapp-plan forwards reaction adapter, quotedTarget, and recentTargets and degrades safely without sendReactionWhatsApp', async () => {
+  const src = await readFile(new URL('./whatsapp-plan.js', import.meta.url), 'utf8');
+  const capturedPorts = [];
+  const prevBoundary = globalThis.__saulDeliveryBoundaryV1;
+  globalThis.__saulDeliveryBoundaryV1 = {
+    version: 1,
+    createWhatsAppPlan(port) {
+      capturedPorts.push(port);
+      return {
+        dispatcherOptions: {},
+        delivery: {},
+        replyOptions: {},
+        finalize: () => true,
+      };
+    },
+  };
+
+  const makeCreatePlan = (sendReactionImpl) => {
+    const factory = new Function(
+      'buildQuotedMessageOptions',
+      'listWhatsAppSendResultMessageIds',
+      'markdownToWhatsAppChunks',
+      'resolveTextChunkLimit',
+      'resolveMarkdownTableMode$1',
+      'resolveChunkMode',
+      'prepareWhatsAppOutboundMedia',
+      'startSaulVoiceReplyLease',
+      'startSaulWhatsAppTypingIndicator',
+      'closeSaulVoiceReplyLeaseForTurn',
+      'sendReactionWhatsApp',
+      `${src}\nreturn createWhatsAppReplyPlan;`,
+    );
+    return factory(
+      () => ({}),
+      () => ['id-1'],
+      (text) => [text],
+      () => 4000,
+      () => 'bullets',
+      () => 'length',
+      async (m) => ({ buffer: m.buffer, mimetype: m.contentType }),
+      () => ({}),
+      () => () => {},
+      () => {},
+      sendReactionImpl,
+    );
+  };
+
+  try {
+    const sentReactions = [];
+    const createWithReact = makeCreatePlan(async (...args) => {
+      sentReactions.push(args);
+    });
+    const groupHistories = new Map([
+      [
+        'group-1@g.us',
+        [
+          { id: 'h-1', sender: 'Alice', body: 'hi', senderJid: '15551110001@s.whatsapp.net' },
+          { id: 'h-2', sender: 'Bob', body: 'yo', senderJid: '15552220002@s.whatsapp.net' },
+        ],
+      ],
+    ]);
+    createWithReact({
+      cfg: {},
+      route: { sessionKey: 'agent:main:whatsapp:group:group-1@g.us', accountId: 'default' },
+      transport: {
+        chatJid: '120363000000000001@g.us',
+        senderJid: '15553330003@s.whatsapp.net',
+        conversationKind: 'group',
+        reply: async () => ({ providerAccepted: true }),
+        sendMedia: async () => ({ providerAccepted: true }),
+      },
+      inbound: {
+        event: { id: 'cur-1' },
+        conversation: { id: 'group-1@g.us', kind: 'group' },
+        supplemental: { quote: { id: 'h-1', body: 'hi' } },
+      },
+      groupHistories,
+      groupHistoryKey: 'group-1@g.us',
+      replyPipeline: {},
+    });
+
+    const grpPort = capturedPorts[0];
+    assert.equal(grpPort.conversationKind, 'group');
+    assert.equal(typeof grpPort.sendReaction, 'function');
+    assert.equal(grpPort.quotedTarget?.messageId, 'h-1');
+    assert.ok(Array.isArray(grpPort.recentTargets) && grpPort.recentTargets.length === 2);
+    await grpPort.sendReaction({
+      messageId: 'h-2',
+      emoji: '😂',
+      fromMe: false,
+      participant: '15552220002@s.whatsapp.net',
+    });
+    assert.equal(sentReactions.length, 1);
+    assert.equal(sentReactions[0][0], '120363000000000001@g.us');
+    assert.equal(sentReactions[0][1], 'h-2');
+    assert.equal(sentReactions[0][2], '😂');
+
+    // Legacy sandbox without sendReactionWhatsApp degrades cleanly to no-op
+    const createNoReact = makeCreatePlan(undefined);
+    createNoReact({
+      cfg: {},
+      route: { sessionKey: 'agent:main:whatsapp:direct:+15055034455', accountId: 'default' },
+      transport: {
+        chatJid: '15055034455@s.whatsapp.net',
+        senderJid: '15055034455@s.whatsapp.net',
+        reply: async () => ({ providerAccepted: true }),
+        sendMedia: async () => ({ providerAccepted: true }),
+      },
+      inbound: { event: { id: 'dm-1' } },
+      replyPipeline: {},
+    });
+    await assert.doesNotReject(() =>
+      capturedPorts[1].sendReaction({ messageId: 'dm-1', emoji: '🤔' }),
+    );
+  } finally {
+    globalThis.__saulDeliveryBoundaryV1 = prevBoundary;
+  }
 });
