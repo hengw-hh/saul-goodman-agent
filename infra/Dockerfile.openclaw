@@ -28,6 +28,8 @@ COPY --from=builder /src/plugins/saul/dist/index.js /app/dist/extensions/saul/di
 COPY --from=builder /src/plugins/saul/dist/index.js.map /app/dist/extensions/saul/dist/index.js.map
 COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js /app/dist/extensions/saul/dist/approvals-runtime.js
 COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js.map /app/dist/extensions/saul/dist/approvals-runtime.js.map
+COPY --from=builder /src/plugins/saul/dist/document-runtime.js /app/dist/extensions/saul/dist/document-runtime.js
+COPY --from=builder /src/plugins/saul/dist/document-runtime.js.map /app/dist/extensions/saul/dist/document-runtime.js.map
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills

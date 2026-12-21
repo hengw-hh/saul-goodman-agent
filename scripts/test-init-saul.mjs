@@ -30,7 +30,13 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   });
   assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
   assert.equal(cfg.tools.profile, 'minimal');
-  assert.deepEqual(cfg.tools.alsoAllow, ['saul_remember', 'saul_recall', 'saul_web_lookup', 'saul_daily_briefing']);
+  assert.deepEqual(cfg.tools.alsoAllow, [
+    'saul_remember',
+    'saul_recall',
+    'saul_web_lookup',
+    'saul_daily_briefing',
+    'saul_parse_document',
+  ]);
   assert.deepEqual(cfg.tools.deny, ['tts', 'message']);
   assert.equal(cfg.tools.media.audio.enabled, true);
   assert.equal(cfg.tools.media.audio.maxBytes, 6291456);
@@ -103,6 +109,11 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /SAUL_EMBEDDING_MODEL=bge-m3/);
     assert.match(env, /SAUL_ASR_BRIDGE_KEY=secret-6/);
     assert.match(env, /SAUL_TTS_BRIDGE_KEY=secret-7/);
+    assert.match(env, /SAUL_RERANK_BRIDGE_ENABLED=0/);
+    assert.match(env, /SAUL_RERANK_BRIDGE_PORT=20131/);
+    assert.match(env, /SAUL_RERANK_BRIDGE_KEY=secret-8/);
+    assert.match(env, /SAUL_RERANK_ENABLED=0/);
+    assert.match(env, /SAUL_RERANK_MODEL=qwen3-rerank/);
     assert.match(env, /SAUL_TTS_FISH_VOICE_ID=\n/);
     assert.match(env, /SAUL_WHATSAPP_VOICE_POLICY=adaptive/);
     assert.match(env, /SAUL_VISION_MODEL=qwen3-vl-plus/);

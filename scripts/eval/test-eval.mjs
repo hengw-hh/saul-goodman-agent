@@ -33,4 +33,8 @@ test('runOfflineEval passes all baseline regression gates deterministically with
   assert.equal(result.metrics.toolResultPruningRate, 1);
   assert.equal(result.metrics.compactionTaintSafetyRate, 1);
   assert.equal(result.metrics.telemetryPrivacyZeroPiiRate, 1);
+  assert.equal(result.metrics.docParsingAndChunkingRate, 1);
+  assert.equal(result.metrics.docTaintAndHygieneRate, 1);
+  assert.equal(result.metrics.rerankCanonPrivacyAndFallbackRate, 1);
+  assert.equal(Object.keys(result.gates).length, 21);
 });

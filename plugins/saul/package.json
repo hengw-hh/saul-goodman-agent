@@ -10,9 +10,13 @@
     "package.json"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --external:openclaw --external:openclaw/* --external:node:sqlite --outfile=dist/index.js --sourcemap && esbuild src/approvals-runtime.ts --bundle --platform=node --format=esm --external:node:sqlite --outfile=dist/approvals-runtime.js --sourcemap",
+    "build": "tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --banner:js=\"import { createRequire as __saulCreateRequire } from 'node:module'; const require = __saulCreateRequire(import.meta.url);\" --external:openclaw --external:openclaw/* --external:node:sqlite --outfile=dist/index.js --sourcemap && esbuild src/approvals-runtime.ts --bundle --platform=node --format=esm --external:node:sqlite --outfile=dist/approvals-runtime.js --sourcemap && esbuild src/document-runtime.ts --bundle --platform=node --format=esm --banner:js=\"import { createRequire as __saulCreateRequire } from 'node:module'; const require = __saulCreateRequire(import.meta.url);\" --outfile=dist/document-runtime.js --sourcemap",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test tests/**/*.test.ts"
+  },
+  "dependencies": {
+    "mammoth": "1.13.1",
+    "unpdf": "3.1.0"
   },
   "peerDependencies": {
     "openclaw": ">=2026.5.17"

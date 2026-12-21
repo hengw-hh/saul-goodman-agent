@@ -153,10 +153,13 @@
       <form class="composer" id="composer" autocomplete="off">
         <div class="composer__paper">
           <label class="composer__label mono" for="input">CLIENT STATEMENT · 客户陈述</label>
+          <div class="doc-chip-bar" id="docChipBar" aria-live="polite" hidden></div>
           <textarea id="input" rows="2" maxlength="8000" placeholder="“说吧，你遇到什么麻烦了？” —— Enter 发送，Shift+Enter 换行"></textarea>
           <div class="composer__bar">
             <span class="composer__hint mono" id="composerHint">Attorney–client privilege applies*</span>
             <div class="composer__actions">
+              <input id="docInput" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+              <button class="btn btn--ghost btn--doc" id="docBtn" type="button" title="上传合同文档（PDF / DOCX，≤ 10 MiB）" aria-label="上传合同文档">📎</button>
               <button class="btn btn--ghost btn--mic" id="micBtn" type="button" title="语音输入（最长 60 秒）" aria-label="语音输入">🎤</button>
               <button class="btn btn--ghost" id="stopBtn" type="button" hidden><span aria-hidden="true">■</span> 停止</button>
               <button class="btn btn--primary" id="sendBtn" type="submit"><span>Better Call Saul</span> <span aria-hidden="true">➜</span></button>

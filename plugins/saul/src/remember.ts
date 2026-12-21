@@ -95,7 +95,7 @@ export function isTrustedUserOrigin(context: {
 
 /** Tools whose outputs may carry untrusted third-party text; a turn that used one cannot write memory directly. */
 const UNTRUSTED_RESULT_TOOLS =
-  /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_|saul_recall$|saul_web_lookup$)/u;
+  /^(?:web_|browser|sessions_|exec$|bash$|process$|read$|pdf$|image$|canvas$|nodes$|memory_|saul_recall$|saul_web_lookup$|saul_parse_document$)/u;
 
 const TRUST_TTL_MS = 30 * 60 * 1000;
 const TRUST_MAX = 256;
@@ -254,6 +254,7 @@ const guardMessages: Record<GuardRefusal, string> = {
 
 const TAINT_SOURCE_LABELS: Record<TaintSource, string> = {
   vision_image: '图片/合同识图',
+  document_upload: 'PDF/DOCX 文档上传',
   web_lookup: '联网检索',
   rag_recall: '剧集/冷记忆检索',
   external_tool: '外部工具',
@@ -1097,7 +1098,9 @@ export function registerSaulRemember(
           ? 'web_lookup'
           : event.toolName === 'saul_recall'
             ? 'rag_recall'
-            : 'external_tool';
+            : event.toolName === 'saul_parse_document'
+              ? 'document_upload'
+              : 'external_tool';
       registry.taint(sessionKey, source);
     }
   });

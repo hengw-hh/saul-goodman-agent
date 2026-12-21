@@ -9,6 +9,7 @@ services:
     init: true
     ports:
       - "127.0.0.1:${NINE_ROUTER_PORT:-20138}:20128"
+      - "127.0.0.1:${SAUL_RERANK_BRIDGE_PORT:-20131}:20131"
     environment:
       NODE_ENV: production
       HOSTNAME: 0.0.0.0
@@ -31,6 +32,12 @@ services:
       SAUL_CHAT_FALLBACK_MODEL: ${SAUL_CHAT_FALLBACK_MODEL:-gemini-3.6-flash,gemini-3.5-flash-lite}
       SAUL_ASR_BRIDGE_ENABLED: ${SAUL_ASR_BRIDGE_ENABLED:-0}
       SAUL_TTS_BRIDGE_ENABLED: ${SAUL_TTS_BRIDGE_ENABLED:-0}
+      SAUL_RERANK_BRIDGE_ENABLED: ${SAUL_RERANK_BRIDGE_ENABLED:-0}
+      SAUL_RERANK_BRIDGE_PORT: ${SAUL_RERANK_BRIDGE_PORT:-20131}
+      SAUL_RERANK_BRIDGE_KEY: ${SAUL_RERANK_BRIDGE_KEY:-}
+      SAUL_RERANK_MODEL: ${SAUL_RERANK_MODEL:-qwen3-rerank}
+      SAUL_RERANK_TIMEOUT_MS: ${SAUL_RERANK_TIMEOUT_MS:-1800}
+      SAUL_DASHSCOPE_RERANK_URL: ${SAUL_DASHSCOPE_RERANK_URL:-https://dashscope.aliyuncs.com/compatible-api/v1/reranks}
       SAUL_ASR_MODEL: ${SAUL_ASR_MODEL:-qwen-audio-3.0-asr-flash}
       SAUL_DASHSCOPE_ASR_URL: ${SAUL_DASHSCOPE_ASR_URL:-https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation}
       SAUL_DASHSCOPE_API_KEY: ${SAUL_DASHSCOPE_API_KEY:-}
@@ -75,6 +82,15 @@ services:
       SAUL_EMBEDDING_BASE_URL: ${SAUL_EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
       SAUL_EMBEDDING_API_KEY: ${SAUL_EMBEDDING_API_KEY:-ollama}
       SAUL_EMBEDDING_MODEL: ${SAUL_EMBEDDING_MODEL:-bge-m3}
+      # Canon-only cloud rerank via nine-router isolated bridge (NEVER pass SAUL_DASHSCOPE_API_KEY here).
+      SAUL_RERANK_ENABLED: ${SAUL_RERANK_ENABLED:-0}
+      SAUL_RERANK_BASE_URL: ${SAUL_RERANK_BASE_URL:-http://nine-router:20131/v1/reranks}
+      SAUL_RERANK_API_KEY: ${SAUL_RERANK_BRIDGE_KEY:-}
+      SAUL_RERANK_MODEL: ${SAUL_RERANK_MODEL:-qwen3-rerank}
+      SAUL_RERANK_TIMEOUT_MS: ${SAUL_RERANK_TIMEOUT_MS:-1800}
+      SAUL_DOC_MAX_BYTES: ${SAUL_DOC_MAX_BYTES:-10485760}
+      SAUL_DOC_MAX_PAGES: ${SAUL_DOC_MAX_PAGES:-50}
+      SAUL_DOC_PARSE_TIMEOUT_MS: ${SAUL_DOC_PARSE_TIMEOUT_MS:-15000}
       SAUL_WHATSAPP_VOICE_POLICY: ${SAUL_WHATSAPP_VOICE_POLICY:-adaptive}
       # Temporarily disabled alongside patch-whatsapp-anti-loop.mjs; uncomment when re-enabling multi-agent anti-loop:
       # SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}

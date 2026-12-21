@@ -104,6 +104,7 @@ export async function runRecall(
 
   if (outcome.ok) {
     const top1 = outcome.hits[0];
+    const rerankEligible = namespaces.includes('canon');
     saulTelemetry.recordSpan({
       kind: 'rag_recall',
       name: RECALL_TOOL_NAME,
@@ -117,11 +118,17 @@ export async function runRecall(
         chatKind: kind,
         namespaceCount: namespaces.length,
         hitCount: outcome.hits.length,
+        rerankEligible,
+        ...(outcome.reranked !== undefined ? { rerankUsed: outcome.reranked } : {}),
+        ...(outcome.rerankCandidateCount !== undefined ? { rerankCandidateCount: outcome.rerankCandidateCount } : {}),
+        ...(outcome.rerankLatencyMs !== undefined ? { rerankLatencyMs: outcome.rerankLatencyMs } : {}),
+        ...(outcome.rerankFallbackReason ? { rerankFallbackReason: outcome.rerankFallbackReason } : {}),
         ...(top1
           ? {
               top1Score: top1.score,
               top1VectorScore: top1.vectorScore,
               top1TextScore: top1.textScore,
+              ...(typeof top1.rerankScore === 'number' ? { top1RerankScore: top1.rerankScore } : {}),
               ftsUsed: top1.textScore > 0,
             }
           : {}),
@@ -130,7 +137,7 @@ export async function runRecall(
     api.logger.info(
       `saul_recall ok source=${source} ns=${namespaces.join(',')} hits=${outcome.hits.length}${
         top1 ? ` topScore=${top1.score}` : ''
-      }`,
+      }${outcome.reranked ? ` reranked=1(${outcome.rerankLatencyMs ?? 0}ms)` : ''}`,
     );
   } else {
     saulTelemetry.recordSpan({
