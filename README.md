@@ -41,7 +41,7 @@ flowchart LR
 | Layer | Technology | Role |
 | --- | --- | --- |
 | **Runtime & Packaging** | Node.js 24 (`node:sqlite`, `node:http`, `fetch`), TypeScript 5.9, `esbuild`, `pnpm@11.19.0` workspaces | Zero C++ native compilation across Windows host & Linux Docker containers |
-| **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`), `unpdf`, `mammoth` | Native tools, pure-JS PDF/DOCX contract parsing & clause-aware chunking, static KV-cache prefix hygiene (`context-hygiene.ts`), sync `tool_result_persist` pruning, safeguard compaction, `TurnTrust` -> HITL, adaptive WhatsApp delivery |
+| **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`), `unpdf@3.1.0`, `mammoth@1.13.1` | Native tools, pure-JS PDF/DOCX contract parsing & clause-aware chunking, static KV-cache prefix hygiene (`context-hygiene.ts`), sync `tool_result_persist` pruning, safeguard compaction, `TurnTrust` -> HITL, adaptive WhatsApp delivery |
 | **Model & Speech Gateway** | 9Router `0.6.1` (`infra/9router/`), `FFmpeg` | Upstream API key isolation, fallback routing, `cached_tokens` usage passthrough, native ASR/TTS bridges & `canon`-only `qwen3-rerank` isolation bridge (`rerank-bridge.mjs`) |
 | **MCP Server** | `@saul/rag-mcp` (`packages/saul-rag-mcp/`), `@modelcontextprotocol/sdk@1.30.0`, `zod@4.4.3` | Dual-mode (`stdio` + Loopback Streamable HTTP) single-writer hybrid RAG server with optional `canon`-only cloud reranking |
 | **Isolated Storage** | 3 separate SQLite WAL DBs (`.local/rag/`, `.local/approvals/`, `.local/telemetry/`) + Markdown memory | Strict separation of RAG vectors, HITL approvals, telemetry spans, and human-readable `MEMORY.md` |
@@ -283,7 +283,7 @@ pnpm test:doc       # Phase 3 focused PDF/DOCX parsing, clause chunking, taint &
 pnpm test:mcp       # Protocol, canon_readonly isolation, canon-only rerank privacy, HTTP auth & concurrency tests
 pnpm eval:offline   # 22 deterministic CI eval regression gates (baseline v1.7.0: recall, taint/HITL, TTS, MCP parity, KV prefix, pruning, compaction, zero-PII, PDF/DOCX, canon-only rerank & WhatsApp reactions)
 pnpm eval:live      # Local live evaluation against Ollama bge-m3 + 9Router saul-chat (pass `-- --rerank-ab` for A/B comparison)
-pnpm check:secrets  # Scan all tracked files (132) for API keys, tokens, and private keys
+pnpm check:secrets  # Scan all tracked files for API keys, tokens, and private keys
 pnpm check:privacy  # Assert .env, .local/, MEMORY.md, USER.md, memory/, approvals/, *.sqlite are untracked
 ```
 
