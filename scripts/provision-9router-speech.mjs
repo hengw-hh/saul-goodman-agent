@@ -91,7 +91,7 @@ async function ensureProvider(baseUrl, authHeaders, { provider, name, apiKey, pr
   return { action: 'created', id: created.id ?? created.connection?.id ?? 'ok', provider, name };
 }
 
-async function ensureCombo(baseUrl, authHeaders, { name, models }, fetchImpl) {
+async function ensureCombo(baseUrl, authHeaders, { name, models, kind = 'fallback' }, fetchImpl) {
   const listRes = await fetchImpl(`${baseUrl}/api/combos`, { headers: authHeaders });
   if (!listRes.ok) throw new Error(`9router_list_combos_failed:${listRes.status}`);
   const data = await listRes.json();
@@ -99,6 +99,7 @@ async function ensureCombo(baseUrl, authHeaders, { name, models }, fetchImpl) {
   const existing = list.find((item) => item.name === name);
   if (existing) {
     const same =
+      (existing.kind === undefined || existing.kind === kind) &&
       Array.isArray(existing.models) &&
       existing.models.length === models.length &&
       existing.models.every((m, idx) => m === models[idx]);
@@ -106,7 +107,7 @@ async function ensureCombo(baseUrl, authHeaders, { name, models }, fetchImpl) {
     const putRes = await fetchImpl(`${baseUrl}/api/combos/${encodeURIComponent(existing.id)}`, {
       method: 'PUT',
       headers: authHeaders,
-      body: JSON.stringify({ name, models }),
+      body: JSON.stringify({ name, kind, models }),
     });
     if (!putRes.ok) throw new Error(`9router_update_combo_failed:${name}:${putRes.status}`);
     return { action: 'updated', id: existing.id, name, models };
@@ -114,7 +115,7 @@ async function ensureCombo(baseUrl, authHeaders, { name, models }, fetchImpl) {
   const createRes = await fetchImpl(`${baseUrl}/api/combos`, {
     method: 'POST',
     headers: authHeaders,
-    body: JSON.stringify({ name, models }),
+    body: JSON.stringify({ name, kind, models }),
   });
   if (!createRes.ok) throw new Error(`9router_create_combo_failed:${name}:${createRes.status}`);
   const created = await createRes.json();
@@ -148,15 +149,28 @@ async function ensureAlias(baseUrl, authHeaders, { alias, model }, fetchImpl) {
 
 const DEFAULT_CHAT_MODEL = 'gemini-3.8-flash';
 const DEFAULT_CHAT_FALLBACK_MODELS = 'gemini-3.6-flash,gemini-3.5-flash-lite';
+const DEFAULT_DEEPSEEK_MODEL = 'deepseek/deepseek-chat';
+const DISABLED_FALLBACK_RE = /^(?:none|off|false|disabled)$/iu;
 
-export function parseChatFallbackModels(rawFallback) {
+export function normalizeProviderModel(rawModel, defaultProvider = 'gemini') {
+  const clean = usable(rawModel);
+  if (!clean || /\s/u.test(clean)) return undefined;
+  const slash = clean.indexOf('/');
+  if (slash > 0 && slash < clean.length - 1) {
+    return `${clean.slice(0, slash).toLowerCase()}/${clean.slice(slash + 1)}`;
+  }
+  if (slash >= 0) return undefined;
+  return `${defaultProvider}/${clean}`;
+}
+
+export function parseChatFallbackModels(rawFallback, defaultProvider = 'gemini') {
   const raw = usable(rawFallback);
-  if (raw && /^(?:none|off|false|disabled)$/iu.test(raw)) return [];
+  if (raw && DISABLED_FALLBACK_RE.test(raw)) return [];
   const source = raw || DEFAULT_CHAT_FALLBACK_MODELS;
   const models = [];
   for (const part of source.split(',')) {
-    const clean = usable(part).replace(/^gemini\//iu, '');
-    if (clean && !models.includes(clean)) models.push(clean);
+    const normalized = normalizeProviderModel(part, defaultProvider);
+    if (normalized && !models.includes(normalized)) models.push(normalized);
   }
   return models;
 }
@@ -183,10 +197,34 @@ export async function provisionSpeech({
   summary.securityEnforced = sec.enforced;
 
   // 0. Primary Chat provider (`saul-chat` -> Google AI Studio native `gemini` using x-goog-api-key header, never ?key=).
+  // Optional cross-provider DeepSeek fallback (`SAUL_DEEPSEEK_API_KEY`) appends `deepseek/deepseek-chat` after Gemini tiers.
   const googleKey = usable(env.SAUL_GOOGLE_API_KEY);
+  const deepseekKey = usable(env.SAUL_DEEPSEEK_API_KEY);
+  const deepseekModel = normalizeProviderModel(env.SAUL_DEEPSEEK_MODEL || DEFAULT_DEEPSEEK_MODEL, 'deepseek');
+  if (deepseekKey) {
+    summary.providers.push(
+      await ensureProvider(
+        baseUrl,
+        authHeaders,
+        {
+          provider: 'deepseek',
+          name: 'Saul DeepSeek',
+          apiKey: deepseekKey,
+        },
+        fetchImpl,
+      ),
+    );
+  }
+
   const chatProvider = usable(env.SAUL_CHAT_PROVIDER) || 'gemini';
   const chatModel = usable(env.SAUL_CHAT_MODEL) || DEFAULT_CHAT_MODEL;
-  const chatFallbacks = parseChatFallbackModels(env.SAUL_CHAT_FALLBACK_MODEL);
+  const rawChatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL);
+  const fallbackDisabled = Boolean(rawChatFallback && DISABLED_FALLBACK_RE.test(rawChatFallback));
+  const chatFallbacks = parseChatFallbackModels(rawChatFallback, chatProvider);
+  if (deepseekKey && !fallbackDisabled && deepseekModel && !chatFallbacks.includes(deepseekModel)) {
+    chatFallbacks.push(deepseekModel);
+  }
+
   if (googleKey && chatProvider === 'gemini') {
     summary.providers.push(
       await ensureProvider(
@@ -200,12 +238,13 @@ export async function provisionSpeech({
         fetchImpl,
       ),
     );
-    const comboModels = [...new Set([`gemini/${chatModel}`, ...chatFallbacks.map((m) => `gemini/${m}`)])];
+    const primaryModel = normalizeProviderModel(chatModel, 'gemini') || `gemini/${DEFAULT_CHAT_MODEL}`;
+    const comboModels = [...new Set([primaryModel, ...chatFallbacks])];
     summary.combos.push(
-      await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', models: comboModels }, fetchImpl),
+      await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', kind: 'fallback', models: comboModels }, fetchImpl),
     );
     summary.aliases.push(
-      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: `gemini/${chatModel}` }, fetchImpl),
+      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: primaryModel }, fetchImpl),
     );
   } else if (!googleKey && chatProvider === 'gemini') {
     summary.skipped.push('saul-chat (SAUL_GOOGLE_API_KEY missing)');

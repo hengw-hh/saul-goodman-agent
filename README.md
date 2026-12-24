@@ -62,7 +62,7 @@ All model routes sit behind logical 9Router aliases or OpenAI-compatible endpoin
 
 | Capability | Logical Alias / Route | Default Model / Engine | Notes |
 | --- | --- | --- | --- |
-| Primary Chat | `saul-chat` | `gemini/gemini-3.8-flash` -> fallback `gemini/gemini-3.6-flash` -> `gemini/gemini-3.5-flash-lite` | Two-tier independent-backend exception fallback (avoids co-scheduling same-upstream aliases); set `SAUL_CHAT_FALLBACK_MODEL=none` or `off` to disable |
+| Primary Chat | `saul-chat` | `gemini/gemini-3.8-flash` -> `gemini/gemini-3.6-flash` -> `gemini/gemini-3.5-flash-lite` -> optional `deepseek/deepseek-chat` | Independent-backend exception fallback (auto-appends DeepSeek when `SAUL_DEEPSEEK_API_KEY` is set in `infra/.env`; supports explicit `provider/model` entries in `SAUL_CHAT_FALLBACK_MODEL`; set `none`/`off` to disable) |
 | Vision (Image / Contract Review) | `saul-vision` | DashScope `qwen3-vl-plus` | Grounded text/clause extraction; turns auto-tainted (`vision_image`) |
 | Speech-to-Text (ASR) | `saul-asr` | DashScope `qwen-audio-3.0-asr-flash` | Multipart bridge + LRU cache + 8-way concurrency cap |
 | Expressive Voice (TTS) | `saul-tts` (`saul-v1`) | Fish Audio S3 (`s3-pro-free` -> `s3-pro` -> `speech-1.6`) | Pure English audio + ASR-verified S3 acting cues |

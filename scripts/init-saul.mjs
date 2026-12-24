@@ -282,6 +282,8 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_CHAT_PROVIDER: 'gemini',
       SAUL_CHAT_MODEL: 'gemini-3.8-flash',
       SAUL_CHAT_FALLBACK_MODEL: 'gemini-3.6-flash,gemini-3.5-flash-lite',
+      SAUL_DEEPSEEK_API_KEY: '',
+      SAUL_DEEPSEEK_MODEL: 'deepseek-chat',
       TIMEZONE: 'Asia/Shanghai',
       SAUL_EMBEDDING_BASE_URL: 'http://host.docker.internal:11434/v1',
       SAUL_EMBEDDING_API_KEY: 'ollama',

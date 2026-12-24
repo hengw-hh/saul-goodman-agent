@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseEnv, provisionSpeech } from './provision-9router-speech.mjs';
+import { normalizeProviderModel, parseChatFallbackModels, parseEnv, provisionSpeech } from './provision-9router-speech.mjs';
 
 test('parseEnv parses dotenv safely without expanding secrets', () => {
   const parsed = parseEnv('# comment\nA=123\nB="hello world"\nEMPTY=\n');
@@ -187,4 +187,119 @@ test('provisionSpeech honors an explicit SAUL_CHAT_FALLBACK_MODEL env override c
   assert.equal(pinned.combos[0].action, 'updated');
   assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash']);
   assert.equal(aliases['saul-chat'], 'gemini/gemini-3.8-flash');
+});
+
+test('normalizeProviderModel and parseChatFallbackModels support bare Gemini names and cross-provider models', () => {
+  assert.equal(normalizeProviderModel('gemini-3.6-flash'), 'gemini/gemini-3.6-flash');
+  assert.equal(normalizeProviderModel('deepseek/deepseek-chat'), 'deepseek/deepseek-chat');
+  assert.equal(normalizeProviderModel('DeepSeek/deepseek-chat'), 'deepseek/deepseek-chat');
+  assert.equal(normalizeProviderModel('bad model id'), undefined);
+  assert.deepEqual(parseChatFallbackModels('gemini-3.6-flash, deepseek/deepseek-chat'), [
+    'gemini/gemini-3.6-flash',
+    'deepseek/deepseek-chat',
+  ]);
+  assert.deepEqual(parseChatFallbackModels('none'), []);
+});
+
+test('provisionSpeech registers DeepSeek provider and appends 4th-tier cross-provider fallback idempotently without leaking secrets', async () => {
+  const providers = [];
+  const combos = [{ id: 'combo-chat-1', name: 'saul-chat', models: ['gemini/gemini-3.8-flash'] }];
+  const aliases = {};
+  const logs = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/auth/login') {
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'set-cookie': 'nine_session=abc; Path=/; HttpOnly' },
+      });
+    }
+    if (path === '/api/settings' && init.method === 'PATCH') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (path === '/api/combos' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ combos }), { status: 200 });
+    }
+    if (path === '/api/combos/combo-chat-1' && init.method === 'PUT') {
+      combos[0] = { ...combos[0], ...JSON.parse(init.body) };
+      return new Response(JSON.stringify(combos[0]), { status: 200 });
+    }
+    if (path === '/api/providers' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ connections: providers }), { status: 200 });
+    }
+    if (path === '/api/providers' && init.method === 'POST') {
+      const rec = { id: `id-${providers.length + 1}`, ...JSON.parse(init.body) };
+      providers.push(rec);
+      return new Response(JSON.stringify(rec), { status: 201 });
+    }
+    if (path === '/api/models/alias' && init.method === 'PUT') {
+      const body = JSON.parse(init.body);
+      aliases[body.alias] = body.model;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const fakeGoogleKey = ['AQ', 'test-google-key-ds-0123456789'].join('.');
+  const fakeDeepSeekKey = ['sk', 'test-deepseek-secret-0123456789'].join('-');
+  const envOverrides = {
+    NINE_ROUTER_INITIAL_PASSWORD: 'admin-password-secret',
+    SAUL_GOOGLE_API_KEY: fakeGoogleKey,
+    SAUL_DEEPSEEK_API_KEY: fakeDeepSeekKey,
+  };
+
+  const first = await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides,
+    fetchImpl: mockFetch,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(first.combos[0].action, 'updated');
+  assert.equal(combos[0].kind, 'fallback');
+  assert.deepEqual(combos[0].models, [
+    'gemini/gemini-3.8-flash',
+    'gemini/gemini-3.6-flash',
+    'gemini/gemini-3.5-flash-lite',
+    'deepseek/deepseek-chat',
+  ]);
+  assert.equal(providers.some((p) => p.provider === 'deepseek' && p.name === 'Saul DeepSeek'), true);
+
+  const second = await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides,
+    fetchImpl: mockFetch,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(second.combos[0].action, 'kept');
+  assert.equal(second.providers.every((p) => p.action === 'kept'), true);
+
+  // Explicit 2-tier cross-provider override works without duplicating DeepSeek.
+  await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides: {
+      ...envOverrides,
+      SAUL_CHAT_FALLBACK_MODEL: 'deepseek/deepseek-chat',
+    },
+    fetchImpl: mockFetch,
+    log: (m) => logs.push(m),
+  });
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash', 'deepseek/deepseek-chat']);
+
+  // Explicit "none" disables fallback including DeepSeek.
+  await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides: {
+      ...envOverrides,
+      SAUL_CHAT_FALLBACK_MODEL: 'none',
+    },
+    fetchImpl: mockFetch,
+    log: (m) => logs.push(m),
+  });
+  assert.deepEqual(combos[0].models, ['gemini/gemini-3.8-flash']);
+
+  for (const line of logs) {
+    assert.equal(line.includes(fakeDeepSeekKey), false);
+    assert.equal(line.includes(fakeGoogleKey), false);
+  }
 });
