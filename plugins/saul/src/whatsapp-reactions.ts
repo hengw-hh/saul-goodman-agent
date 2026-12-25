@@ -239,6 +239,47 @@ export function emojiToAsciiCode(emoji: string): string {
   return parts.join('_').slice(0, 32) || 'unknown';
 }
 
+const CELEBRATION_MOOD_RE =
+  /(?:恭喜|太棒了|太好了|成功了|赢了|胜诉|中标|拿到\s*offer|升职|加薪|签约成功|好消息|congrats!?|awesome|we\s+won|nailed\s+it)/iu;
+const GRATITUDE_MOOD_RE =
+  /(?:谢谢|多谢|感谢|辛苦了|帮大忙|太感谢|thanks|thank\s+you|appreciate\s+it|cheers)/iu;
+const RISK_WARNING_MOOD_RE =
+  /(?:霸王条款|违约金|陷阱|套路|坑|风险|警惕|千万别|不要签|别签|诈骗|敲诈|违法|刑事|contract\s+trap|red\s+flag|scam|illegal|penalty|warning)/iu;
+const HUMOR_MOOD_RE =
+  /(?:哈哈|笑死|搞笑|离谱|太逗|幽默|段子|吐槽|lmao|hilarious|funny|ridiculous|haha)/iu;
+
+const SPEECH_STYLE_MOOD_EMOJI: Readonly<Record<string, string>> = {
+  courtroom: '⚖️',
+  indignant: '🚨',
+  pitch: '🔥',
+  witty: '😏',
+  whisper: '👀',
+  empathetic: '🤝',
+  serious: '💼',
+  default: '👍',
+};
+
+/**
+ * Deterministically pick an allowlisted Saul mood emoji to replace the thinking hourglass
+ * upon successful reply completion (zero extra LLM round-trip latency).
+ */
+export function selectSaulCompletionMoodEmoji(params: {
+  userPrompt?: string;
+  replyText?: string;
+  speechStyle?: string;
+}): string {
+  const prompt = String(params.userPrompt ?? '').trim();
+  const reply = String(params.replyText ?? '').trim();
+  const combined = `${prompt}\n${reply}`;
+  if (CELEBRATION_MOOD_RE.test(prompt)) return '🎉';
+  if (GRATITUDE_MOOD_RE.test(prompt) && !RISK_WARNING_MOOD_RE.test(combined)) return '🫡';
+  if (RISK_WARNING_MOOD_RE.test(combined)) return '⚠️';
+  if (HUMOR_MOOD_RE.test(prompt)) return '😂';
+  const styleKey = String(params.speechStyle ?? 'default').trim().toLowerCase();
+  const mapped = SPEECH_STYLE_MOOD_EMOJI[styleKey] ?? '👍';
+  return ALLOWED_REACTION_EMOJIS.has(mapped) ? mapped : '👍';
+}
+
 export function validateReactionEmoji(
   raw: unknown,
   opts: { allowEmpty?: boolean } = {},
@@ -958,8 +999,9 @@ export class WhatsAppReactionCoordinator {
     sessionKey: string,
     messageId: string,
     outcome: 'done' | 'error' | 'timeout' | 'disconnect',
+    opts: { replaceEmoji?: string } = {},
   ): Promise<{
-    status: 'cleared' | 'skipped_override' | 'skipped_inactive' | 'timeout' | 'transport_failed';
+    status: 'cleared' | 'replaced' | 'skipped_override' | 'skipped_inactive' | 'timeout' | 'transport_failed';
   }> {
     const cleanSession = String(sessionKey ?? '').trim();
     const cleanId = String(messageId ?? '').trim();
@@ -1009,11 +1051,63 @@ export class WhatsAppReactionCoordinator {
       return Promise.resolve({ status: 'skipped_inactive' });
     }
 
+    const replacementCheck =
+      outcome === 'done' && this.effectiveConfig.reactionsEnabled && typeof opts.replaceEmoji === 'string' && opts.replaceEmoji.trim()
+        ? validateReactionEmoji(opts.replaceEmoji)
+        : null;
+    const replacementEmoji =
+      replacementCheck?.ok && replacementCheck.emoji !== this.effectiveConfig.thinkingEmoji
+        ? replacementCheck
+        : null;
+
     if (activeState.phase === 'queued') {
       activeState.cancelledBeforeSend = true;
       activeState.phase = 'cleared';
       if (this.thinkingStates.get(activeKey) === activeState) this.thinkingStates.delete(activeKey);
-      return Promise.resolve({ status: 'cleared' });
+      if (!replacementEmoji) {
+        return Promise.resolve({ status: 'cleared' });
+      }
+      return this.enqueueOp(activeKey, async () => {
+        const started = this.nowFn();
+        try {
+          await runWithTimeout(
+            () =>
+              activeState.sendReaction({
+                messageId: activeState.messageId,
+                emoji: replacementEmoji.emoji,
+                fromMe: activeState.fromMe,
+                ...(activeState.participant ? { participant: activeState.participant } : {}),
+              }),
+            this.sendTimeoutMs,
+          );
+          if (turn) turn.opinionReplacedTrigger = true;
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'ok',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: 'completion_mood',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: true,
+          });
+          return { status: 'replaced' as const };
+        } catch (err) {
+          const isTimeout = err instanceof ReactionTimeoutError;
+          this.logger?.warn(`saul_whatsapp completion_mood_failed outcome=${isTimeout ? 'timeout' : 'transport_failed'}`);
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'fallback',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: isTimeout ? 'timeout' : 'transport_failed',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: false,
+          });
+          return { status: isTimeout ? ('timeout' as const) : ('transport_failed' as const) };
+        }
+      });
     }
 
     if (outcome === 'disconnect') {
@@ -1044,17 +1138,32 @@ export class WhatsAppReactionCoordinator {
       if (this.thinkingStates.get(activeKey) === activeState) this.thinkingStates.delete(activeKey);
 
       const started = this.nowFn();
+      const targetEmoji = replacementEmoji ? replacementEmoji.emoji : '';
       try {
         await runWithTimeout(
           () =>
             activeState.sendReaction({
               messageId: activeState.messageId,
-              emoji: '',
+              emoji: targetEmoji,
               fromMe: activeState.fromMe,
               ...(activeState.participant ? { participant: activeState.participant } : {}),
             }),
           this.sendTimeoutMs,
         );
+        if (replacementEmoji) {
+          if (turn) turn.opinionReplacedTrigger = true;
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'ok',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: 'completion_mood',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: true,
+          });
+          return { status: 'replaced' as const };
+        }
         this.recordReactionSpan({
           sessionKey: cleanSession,
           status: 'ok',
@@ -1073,10 +1182,10 @@ export class WhatsAppReactionCoordinator {
           sessionKey: cleanSession,
           status: 'fallback',
           durationMs: this.nowFn() - started,
-          reactionKind: 'thinking_clear',
+          reactionKind: replacementEmoji ? 'opinion' : 'thinking_clear',
           reactionTarget: 'current',
           reactionOutcome: isTimeout ? 'timeout' : 'transport_failed',
-          reactionEmojiCode: 'clear',
+          reactionEmojiCode: replacementEmoji ? replacementEmoji.code : 'clear',
           replacedThinking: false,
         });
         return { status: isTimeout ? ('timeout' as const) : ('transport_failed' as const) };

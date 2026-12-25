@@ -10,6 +10,7 @@ import { SaulTelemetry } from '../src/telemetry.js';
 import {
   ALLOWED_REACTION_EMOJIS,
   DEFAULT_THINKING_REACTION_EMOJI,
+  selectSaulCompletionMoodEmoji,
   MAX_REACTIONS_PER_TURN,
   MAX_REACTIONS_TAINTED_TURN,
   PassiveGroupReactionGuard,
@@ -232,6 +233,56 @@ test('opinion reaction on current replaces thinking reaction and suppresses auto
     calls.map((c) => c.emoji),
     ['🤔', '😂'],
     'auto-clear must be skipped when opinion reaction replaced thinking reaction',
+  );
+});
+
+test('selectSaulCompletionMoodEmoji and finishThinking replace hourglass with mood emoji on done and clear on error', async () => {
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '拿到了offer太棒了！' }), '🎉');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '谢谢你帮大忙了' }), '🫡');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '这份合同有高额违约金陷阱' }), '⚠️');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '哈哈笑死我了' }), '😂');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'courtroom' }), '⚖️');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'pitch' }), '🔥');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'default' }), '👍');
+
+  const calls: RecordedCall[] = [];
+  const dmSession = 'agent:main:whatsapp:direct:+15550003333';
+  const coord = new WhatsAppReactionCoordinator({ thinkingEnabled: true, reactionsEnabled: true });
+  coord.registerTurnContext({
+    sessionKey: dmSession,
+    chatJid: '15550003333@s.whatsapp.net',
+    conversationKind: 'direct',
+    current: { messageId: 'msg-mood-ok' },
+    sendReaction: async (req) => {
+      calls.push(req);
+    },
+  });
+
+  await coord.beginThinking(dmSession, 'msg-mood-ok');
+  const res = await coord.finishThinking(dmSession, 'msg-mood-ok', 'done', { replaceEmoji: '🔥' });
+  assert.equal(res.status, 'replaced');
+  assert.deepEqual(
+    calls.map((c) => c.emoji),
+    ['🤔', '🔥'],
+  );
+
+  // Error turns must still clear to empty even if replaceEmoji is passed
+  const errCalls: RecordedCall[] = [];
+  coord.registerTurnContext({
+    sessionKey: dmSession,
+    chatJid: '15550003333@s.whatsapp.net',
+    conversationKind: 'direct',
+    current: { messageId: 'msg-mood-err' },
+    sendReaction: async (req) => {
+      errCalls.push(req);
+    },
+  });
+  await coord.beginThinking(dmSession, 'msg-mood-err');
+  const errRes = await coord.finishThinking(dmSession, 'msg-mood-err', 'error', { replaceEmoji: '🔥' });
+  assert.equal(errRes.status, 'cleared');
+  assert.deepEqual(
+    errCalls.map((c) => c.emoji),
+    ['🤔', ''],
   );
 });
 

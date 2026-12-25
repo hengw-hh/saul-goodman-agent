@@ -12,6 +12,7 @@ import {
   shouldAttachWhatsAppVoice,
   type WhatsAppDeliveryPort,
 } from '../src/whatsapp-delivery.js';
+import { WhatsAppReactionCoordinator } from '../src/whatsapp-reactions.js';
 
 function makeFakeOggOpus(): Buffer {
   const buf = Buffer.alloc(64);
@@ -543,4 +544,60 @@ test('WhatsApp delivery keeps voice and text synchronized (never sends text befo
   const res = await plan.delivery.deliver({ text: '**English:**\nPaired reply.\n\n**中文：**\n同步送达。' }, { kind: 'final' });
   assert.equal(res.visibleReplySent, true);
   assert.deepEqual(events, ['tts_start', 'tts_done', 'send_voice', 'send_text_1', 'send_text_2']);
+});
+
+test('WhatsApp delivery re-pulses typing after thinking hourglass and swaps hourglass to completion mood emoji', async () => {
+  const events: string[] = [];
+  const reactions: string[] = [];
+  const coordinator = new WhatsAppReactionCoordinator({ thinkingEnabled: true, reactionsEnabled: true });
+  const boundary = createSaulWhatsAppDeliveryBoundary(
+    { logger: { info: () => {}, warn: () => {}, error: () => {} } },
+    { voiceEnabled: false },
+    { voicePolicy: 'off', reactionCoordinator: coordinator },
+  );
+
+  const plan = boundary.createWhatsAppPlan({
+    sessionKey: 'agent:main:whatsapp:direct:+15055034455',
+    accountId: 'default',
+    conversationId: '15055034455@s.whatsapp.net',
+    chatJid: '15055034455@s.whatsapp.net',
+    messageId: 'msg-hourglass-mood',
+    inboundVoice: false,
+    inboundText: '房东合同里写了高额违约金陷阱怎么办',
+    sendReaction: async (req) => {
+      reactions.push(req.emoji);
+      events.push(`react:${req.emoji || 'clear'}`);
+    },
+    pulseTyping: () => {
+      events.push('pulse_typing');
+    },
+    sendVoice: async () => ({ messageId: 'v-unused' }),
+    sendText: async () => {
+      events.push('send_text');
+      return { messageId: 't-ok' };
+    },
+    start: () => {
+      events.push('start_typing');
+    },
+    stop: () => {
+      events.push('stop_typing');
+    },
+  });
+
+  plan.dispatcherOptions.onReplyStart();
+  await new Promise((r) => setTimeout(r, 20));
+  const delivered = await plan.delivery.deliver(
+    { text: '**中文：**\n别签这种霸王条款。\n\n**English:**\nNever sign a predatory penalty trap.' },
+    { kind: 'final' },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  plan.dispatcherOptions.onSettled();
+
+  assert.equal(delivered.visibleReplySent, true);
+  assert.deepEqual(reactions, ['🤔', '⚠️']);
+  assert.equal(events[0], 'start_typing');
+  assert.equal(events[1], 'react:🤔');
+  assert.equal(events[2], 'pulse_typing');
+  assert.equal(events[3], 'send_text');
+  assert.equal(events[4], 'react:⚠️');
 });
