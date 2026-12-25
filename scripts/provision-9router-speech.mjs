@@ -150,6 +150,11 @@ async function ensureAlias(baseUrl, authHeaders, { alias, model }, fetchImpl) {
 const DEFAULT_CHAT_MODEL = 'gemini-3.8-flash';
 const DEFAULT_CHAT_FALLBACK_MODELS = 'gemini-3.6-flash,gemini-3.5-flash-lite';
 const DEFAULT_DEEPSEEK_MODEL = 'deepseek/deepseek-chat';
+const DEFAULT_GEMINI_FALLBACK_FOR_DEEPSEEK = [
+  'gemini/gemini-3.8-flash',
+  'gemini/gemini-3.6-flash',
+  'gemini/gemini-3.5-flash-lite',
+];
 const DISABLED_FALLBACK_RE = /^(?:none|off|false|disabled)$/iu;
 
 export function normalizeProviderModel(rawModel, defaultProvider = 'gemini') {
@@ -196,11 +201,15 @@ export async function provisionSpeech({
   const sec = await ensureSecuritySettings(baseUrl, authHeaders, fetchImpl);
   summary.securityEnforced = sec.enforced;
 
-  // 0. Primary Chat provider (`saul-chat` -> Google AI Studio native `gemini` using x-goog-api-key header, never ?key=).
-  // Optional cross-provider DeepSeek fallback (`SAUL_DEEPSEEK_API_KEY`) appends `deepseek/deepseek-chat` after Gemini tiers.
+  // 0. Primary Chat provider (`saul-chat`): supports either `gemini` (Google AI Studio) or `deepseek`
+  // as primary, with ordered cross-provider fallback (never prints secrets or uses ?key= URLs).
   const googleKey = usable(env.SAUL_GOOGLE_API_KEY);
   const deepseekKey = usable(env.SAUL_DEEPSEEK_API_KEY);
   const deepseekModel = normalizeProviderModel(env.SAUL_DEEPSEEK_MODEL || DEFAULT_DEEPSEEK_MODEL, 'deepseek');
+  const chatProvider = (usable(env.SAUL_CHAT_PROVIDER) || 'gemini').toLowerCase();
+  const rawChatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL);
+  const fallbackDisabled = Boolean(rawChatFallback && DISABLED_FALLBACK_RE.test(rawChatFallback));
+
   if (deepseekKey) {
     summary.providers.push(
       await ensureProvider(
@@ -216,16 +225,7 @@ export async function provisionSpeech({
     );
   }
 
-  const chatProvider = usable(env.SAUL_CHAT_PROVIDER) || 'gemini';
-  const chatModel = usable(env.SAUL_CHAT_MODEL) || DEFAULT_CHAT_MODEL;
-  const rawChatFallback = usable(env.SAUL_CHAT_FALLBACK_MODEL);
-  const fallbackDisabled = Boolean(rawChatFallback && DISABLED_FALLBACK_RE.test(rawChatFallback));
-  const chatFallbacks = parseChatFallbackModels(rawChatFallback, chatProvider);
-  if (deepseekKey && !fallbackDisabled && deepseekModel && !chatFallbacks.includes(deepseekModel)) {
-    chatFallbacks.push(deepseekModel);
-  }
-
-  if (googleKey && chatProvider === 'gemini') {
+  if (googleKey) {
     summary.providers.push(
       await ensureProvider(
         baseUrl,
@@ -238,16 +238,48 @@ export async function provisionSpeech({
         fetchImpl,
       ),
     );
-    const primaryModel = normalizeProviderModel(chatModel, 'gemini') || `gemini/${DEFAULT_CHAT_MODEL}`;
-    const comboModels = [...new Set([primaryModel, ...chatFallbacks])];
-    summary.combos.push(
-      await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', kind: 'fallback', models: comboModels }, fetchImpl),
-    );
-    summary.aliases.push(
-      await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: primaryModel }, fetchImpl),
-    );
-  } else if (!googleKey && chatProvider === 'gemini') {
-    summary.skipped.push('saul-chat (SAUL_GOOGLE_API_KEY missing)');
+  }
+
+  if (chatProvider === 'deepseek') {
+    if (deepseekKey) {
+      const primaryModel =
+        normalizeProviderModel(usable(env.SAUL_CHAT_MODEL) || deepseekModel || DEFAULT_DEEPSEEK_MODEL, 'deepseek') ||
+        DEFAULT_DEEPSEEK_MODEL;
+      const chatFallbacks = fallbackDisabled
+        ? []
+        : rawChatFallback
+          ? parseChatFallbackModels(rawChatFallback, 'gemini')
+          : googleKey
+            ? [...DEFAULT_GEMINI_FALLBACK_FOR_DEEPSEEK]
+            : [];
+      const comboModels = [...new Set([primaryModel, ...chatFallbacks])];
+      summary.combos.push(
+        await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', kind: 'fallback', models: comboModels }, fetchImpl),
+      );
+      summary.aliases.push(
+        await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: primaryModel }, fetchImpl),
+      );
+    } else {
+      summary.skipped.push('saul-chat (SAUL_DEEPSEEK_API_KEY missing)');
+    }
+  } else if (chatProvider === 'gemini') {
+    if (googleKey) {
+      const chatModel = usable(env.SAUL_CHAT_MODEL) || DEFAULT_CHAT_MODEL;
+      const chatFallbacks = parseChatFallbackModels(rawChatFallback, 'gemini');
+      if (deepseekKey && !fallbackDisabled && deepseekModel && !chatFallbacks.includes(deepseekModel)) {
+        chatFallbacks.push(deepseekModel);
+      }
+      const primaryModel = normalizeProviderModel(chatModel, 'gemini') || `gemini/${DEFAULT_CHAT_MODEL}`;
+      const comboModels = [...new Set([primaryModel, ...chatFallbacks])];
+      summary.combos.push(
+        await ensureCombo(baseUrl, authHeaders, { name: 'saul-chat', kind: 'fallback', models: comboModels }, fetchImpl),
+      );
+      summary.aliases.push(
+        await ensureAlias(baseUrl, authHeaders, { alias: 'saul-chat', model: primaryModel }, fetchImpl),
+      );
+    } else {
+      summary.skipped.push('saul-chat (SAUL_GOOGLE_API_KEY missing)');
+    }
   }
 
   // 1. Self-hosted ASR bridge (`saul-asr` -> 127.0.0.1:20129 inside 9Router container).

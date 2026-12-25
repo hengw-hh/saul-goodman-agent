@@ -8,6 +8,9 @@ import {
   createTtsServer,
   CLOUD_MODELS,
   CLOUD_OPUS_BITRATE,
+  FREE_CLOUD_BUDGET_MS,
+  FREE_CLOUD_COOLDOWN_MS,
+  FREE_CLOUD_FAILURE_THRESHOLD,
   MAX_TEXT,
   stripInlineTags,
 } from './tts-bridge.mjs';
@@ -58,12 +61,23 @@ test('Opus output gain uses RFC 7845 header and preserves encoded audio', () => 
   assert.equal(stripInlineTags('<|laugh|>[aside]Hello'), 'Hello');
 });
 
-test('free cloud circuit opens on timeout, allows one probe after cooldown and backs off', () => {
+test('free cloud circuit requires consecutive failures before opening, allows one probe after 30s-scale cooldown and backs off', () => {
+  assert.equal(FREE_CLOUD_BUDGET_MS, 45_000);
+  assert.equal(FREE_CLOUD_COOLDOWN_MS, 30_000);
+  assert.equal(FREE_CLOUD_FAILURE_THRESHOLD, 3);
   let now = 0;
   const freeModel = 'fish-audio/s3-pro-free';
-  const c = createFreeCloudCircuit({ nowFn: () => now, cooldownMs: 10, maxCooldownMs: 30 });
-  const a = c.beginAttempt(freeModel);
-  c.recordFailure(freeModel, { timedOut: true, isProbe: a.isProbe });
+  const c = createFreeCloudCircuit({ nowFn: () => now, cooldownMs: 10, maxCooldownMs: 30, failureThreshold: 3 });
+  // Single timeout does not immediately trip the circuit into paid fallback.
+  const a1 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a1.isProbe });
+  assert.equal(c.status().open, false);
+  const a2 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a2.isProbe });
+  assert.equal(c.status().open, false);
+  // 3rd consecutive failure opens the circuit.
+  const a3 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a3.isProbe });
   assert.equal(c.status().open, true);
   assert.equal(c.beginAttempt(freeModel).allowed, false);
   now = 11;
@@ -233,6 +247,35 @@ test('buildS3ExpressivePayload injects verified S3 cues only for S3 models and s
     assert.equal(bodiesByModel['s3-pro-free'].text, '[indignant, sharp] Are you kidding me?!');
     assert.equal(bodiesByModel['speech-1.6'].text, 'Are you kidding me?!');
     assert.equal(bodiesByModel['speech-1.6'].temperature, undefined);
+  } finally {
+    await x.close();
+  }
+});
+
+test('TTS coalesces concurrent identical in-flight requests into a single upstream synthesis', async () => {
+  let upstreamCalls = 0;
+  let releaseUpstream;
+  const gate = new Promise((r) => {
+    releaseUpstream = r;
+  });
+  const x = await fixture({
+    fetchFn: async () => {
+      upstreamCalls++;
+      await gate;
+      return new Response(ogg(), { status: 200, headers: { 'content-type': 'audio/ogg' } });
+    },
+  });
+  try {
+    const p1 = speech(x.url, { input: 'Put that in writing, pal.' });
+    const p2 = speech(x.url, { input: 'Put that in writing, pal.' });
+    await new Promise((r) => setTimeout(r, 25));
+    releaseUpstream();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(upstreamCalls, 1);
+    const caches = [r1.headers.get('x-saul-tts-cache'), r2.headers.get('x-saul-tts-cache')].sort();
+    assert.deepEqual(caches, ['hit', 'miss']);
   } finally {
     await x.close();
   }

@@ -32,14 +32,15 @@ export const CLOUD_CONCURRENCY = 2;
 export const MAX_TTS_QUEUE = 6;
 export const MAX_TTS_CACHE = 64;
 export const TTS_CACHE_TTL_MS = 15 * 60_000;
+export const FREE_CLOUD_BUDGET_MS = 45_000;
 export const CLOUD_BUDGET_MS = 25_000;
-export const DEFAULT_DEADLINE_MS = 65_000;
+export const DEFAULT_DEADLINE_MS = 75_000;
 export const MAX_TEXT = 1200;
 export const MAX_BODY = 8192;
 export const MAX_AUDIO = 12 * 1024 * 1024;
-export const FREE_CLOUD_COOLDOWN_MS = 5 * 60_000;
-export const FREE_CLOUD_MAX_COOLDOWN_MS = 15 * 60_000;
-export const FREE_CLOUD_FAILURE_THRESHOLD = 2;
+export const FREE_CLOUD_COOLDOWN_MS = 30_000;
+export const FREE_CLOUD_MAX_COOLDOWN_MS = 120_000;
+export const FREE_CLOUD_FAILURE_THRESHOLD = 3;
 export const STYLES = new Set([
   'default',
   'pitch',
@@ -266,11 +267,11 @@ export function createFreeCloudCircuit({
     step = 0;
     probe = false;
   }
-  function recordFailure(model, { timedOut = false, isProbe = false } = {}) {
+  function recordFailure(model, { isProbe = false } = {}) {
     if (!isTracked(model)) return;
     if (isProbe) probe = false;
     failures++;
-    if (timedOut || failures >= failureThreshold) {
+    if (isProbe || failures >= failureThreshold) {
       until = nowFn() + Math.min(maxCooldownMs, cooldownMs * 2 ** step);
       step++;
       trips++;
@@ -397,6 +398,7 @@ export function createTtsServer({
   }
   const activeModels = Array.isArray(cloudModels) && cloudModels.length > 0 ? [...cloudModels] : [...DEFAULT_CLOUD_MODELS];
   const audioCache = new Map();
+  const inFlight = new Map();
   let active = 0;
   const queue = [];
   const latencies = [];
@@ -569,82 +571,108 @@ export function createTtsServer({
       });
     }
 
-    const deadline = Date.now() + Math.min(deadlineMs, DEFAULT_DEADLINE_MS);
-    let release;
-    try {
-      release = await acquire();
-    } catch {
-      return send(503, failure());
-    }
-    try {
-      for (let i = 0; i < activeModels.length; i++) {
-        const model = activeModels[i];
-        const attempt = circuit.beginAttempt(model);
-        if (!attempt.allowed) continue;
-        const remaining = Math.min(CLOUD_BUDGET_MS, deadline - Date.now());
-        if (remaining <= 0) {
-          circuit.releaseProbe(attempt.isProbe);
-          break;
-        }
-        try {
-          const fishModel = model.replace(/^fish-audio\//, '');
-          const isS3 = fishModel.startsWith('s3');
-          const s3Payload = isS3 ? buildS3ExpressivePayload(text, style) : null;
-          const r = await fetchFn(url, {
-            method: 'POST',
-            redirect: 'error',
-            signal: AbortSignal.timeout(remaining),
-            headers: {
-              authorization: `Bearer ${fishKey}`,
-              'content-type': 'application/json',
-              model: fishModel,
-              accept: 'audio/ogg, audio/*',
-            },
-            body: JSON.stringify({
-              text: s3Payload ? s3Payload.text : text,
-              reference_id: voiceId,
-              format,
-              latency: 'balanced',
-              ...(format === 'opus' ? { opus_bitrate: CLOUD_OPUS_BITRATE } : {}),
-              ...(s3Payload ? { temperature: s3Payload.temperature, top_p: s3Payload.top_p } : {}),
-              style: styleInstruction(style),
-            }),
-          });
-          if (!r.ok) {
-            circuit.recordFailure(model, { isProbe: attempt.isProbe });
-            continue;
-          }
-          let audio = await readAudio(r);
-          if (audio.length < 32) {
-            circuit.recordFailure(model, { isProbe: attempt.isProbe });
-            continue;
-          }
-          const type = (r.headers.get('content-type') || '').toLowerCase();
-          const inFmt = type.includes('mpeg') || type.includes('mp3') ? 'mp3' : type.includes('wav') ? 'wav' : 'opus';
-          if (format === 'opus' && inFmt === 'opus') {
-            audio =
-              applyOpusHeaderGain(audio, CLOUD_GAIN_DB) ||
-              (await convertAudio(audio, inFmt, format, { spawnFn, deadline, gainDb: CLOUD_GAIN_DB }));
-          } else {
-            audio = await convertAudio(audio, inFmt, format, { spawnFn, deadline, gainDb: CLOUD_GAIN_DB });
-          }
-          circuit.recordSuccess(model);
-          writeCache(cacheKey, { audio, model });
-          return send(200, audio, MIME[format], {
-            'x-saul-tts-provider': model,
-            'x-saul-tts-cache': 'miss',
-            'x-saul-tts-circuit': circuit.status().open ? 'open' : 'closed',
-          });
-        } catch (e) {
-          circuit.recordFailure(model, {
-            timedOut: e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.message === 'timeout',
-            isProbe: attempt.isProbe,
-          });
-        }
+    const existingJob = inFlight.get(cacheKey);
+    if (existingJob) {
+      const shared = await existingJob;
+      if (shared) {
+        return send(200, shared.audio, MIME[format], {
+          'x-saul-tts-provider': shared.model,
+          'x-saul-tts-cache': 'hit',
+          'x-saul-tts-coalesced': '1',
+          'x-saul-tts-circuit': circuit.status().open ? 'open' : 'closed',
+        });
       }
       return send(503, failure());
+    }
+
+    const synthesizeJob = (async () => {
+      const deadline = Date.now() + Math.min(deadlineMs, DEFAULT_DEADLINE_MS);
+      let release;
+      try {
+        release = await acquire();
+      } catch {
+        return null;
+      }
+      try {
+        for (let i = 0; i < activeModels.length; i++) {
+          const model = activeModels[i];
+          const attempt = circuit.beginAttempt(model);
+          if (!attempt.allowed) continue;
+          const modelBudgetMs = model === 'fish-audio/s3-pro-free' ? FREE_CLOUD_BUDGET_MS : CLOUD_BUDGET_MS;
+          const remaining = Math.min(modelBudgetMs, deadline - Date.now());
+          if (remaining <= 0) {
+            circuit.releaseProbe(attempt.isProbe);
+            break;
+          }
+          try {
+            const fishModel = model.replace(/^fish-audio\//, '');
+            const isS3 = fishModel.startsWith('s3');
+            const s3Payload = isS3 ? buildS3ExpressivePayload(text, style) : null;
+            const r = await fetchFn(url, {
+              method: 'POST',
+              redirect: 'error',
+              signal: AbortSignal.timeout(remaining),
+              headers: {
+                authorization: `Bearer ${fishKey}`,
+                'content-type': 'application/json',
+                model: fishModel,
+                accept: 'audio/ogg, audio/*',
+              },
+              body: JSON.stringify({
+                text: s3Payload ? s3Payload.text : text,
+                reference_id: voiceId,
+                format,
+                latency: 'balanced',
+                ...(format === 'opus' ? { opus_bitrate: CLOUD_OPUS_BITRATE } : {}),
+                ...(s3Payload ? { temperature: s3Payload.temperature, top_p: s3Payload.top_p } : {}),
+                style: styleInstruction(style),
+              }),
+            });
+            if (!r.ok) {
+              circuit.recordFailure(model, { isProbe: attempt.isProbe });
+              continue;
+            }
+            let audio = await readAudio(r);
+            if (audio.length < 32) {
+              circuit.recordFailure(model, { isProbe: attempt.isProbe });
+              continue;
+            }
+            const type = (r.headers.get('content-type') || '').toLowerCase();
+            const inFmt = type.includes('mpeg') || type.includes('mp3') ? 'mp3' : type.includes('wav') ? 'wav' : 'opus';
+            if (format === 'opus' && inFmt === 'opus') {
+              audio =
+                applyOpusHeaderGain(audio, CLOUD_GAIN_DB) ||
+                (await convertAudio(audio, inFmt, format, { spawnFn, deadline, gainDb: CLOUD_GAIN_DB }));
+            } else {
+              audio = await convertAudio(audio, inFmt, format, { spawnFn, deadline, gainDb: CLOUD_GAIN_DB });
+            }
+            circuit.recordSuccess(model);
+            writeCache(cacheKey, { audio, model });
+            return { audio, model };
+          } catch (e) {
+            circuit.recordFailure(model, {
+              timedOut: e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.message === 'timeout',
+              isProbe: attempt.isProbe,
+            });
+          }
+        }
+        return null;
+      } finally {
+        release?.();
+      }
+    })();
+
+    inFlight.set(cacheKey, synthesizeJob);
+    try {
+      const outcome = await synthesizeJob;
+      if (!outcome) return send(503, failure());
+      return send(200, outcome.audio, MIME[format], {
+        'x-saul-tts-provider': outcome.model,
+        'x-saul-tts-cache': 'miss',
+        'x-saul-tts-circuit': circuit.status().open ? 'open' : 'closed',
+      });
     } finally {
-      release?.();
+      inFlight.delete(cacheKey);
     }
   });
 }
