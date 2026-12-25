@@ -237,3 +237,32 @@ test('buildS3ExpressivePayload injects verified S3 cues only for S3 models and s
     await x.close();
   }
 });
+
+test('TTS coalesces concurrent identical in-flight requests into a single upstream synthesis', async () => {
+  let upstreamCalls = 0;
+  let releaseUpstream;
+  const gate = new Promise((r) => {
+    releaseUpstream = r;
+  });
+  const x = await fixture({
+    fetchFn: async () => {
+      upstreamCalls++;
+      await gate;
+      return new Response(ogg(), { status: 200, headers: { 'content-type': 'audio/ogg' } });
+    },
+  });
+  try {
+    const p1 = speech(x.url, { input: 'Put that in writing, pal.' });
+    const p2 = speech(x.url, { input: 'Put that in writing, pal.' });
+    await new Promise((r) => setTimeout(r, 25));
+    releaseUpstream();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(upstreamCalls, 1);
+    const caches = [r1.headers.get('x-saul-tts-cache'), r2.headers.get('x-saul-tts-cache')].sort();
+    assert.deepEqual(caches, ['hit', 'miss']);
+  } finally {
+    await x.close();
+  }
+});

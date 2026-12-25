@@ -303,3 +303,76 @@ test('provisionSpeech registers DeepSeek provider and appends 4th-tier cross-pro
     assert.equal(line.includes(fakeGoogleKey), false);
   }
 });
+
+test('provisionSpeech supports SAUL_CHAT_PROVIDER=deepseek primary with automatic Gemini 3-tier fallback', async () => {
+  const providers = [];
+  const combos = [{ id: 'combo-chat-1', name: 'saul-chat', models: ['gemini/gemini-3.8-flash'] }];
+  const aliases = {};
+  const logs = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/auth/login') {
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'set-cookie': 'nine_session=abc; Path=/; HttpOnly' },
+      });
+    }
+    if (path === '/api/settings' && init.method === 'PATCH') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (path === '/api/combos' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ combos }), { status: 200 });
+    }
+    if (path === '/api/combos/combo-chat-1' && init.method === 'PUT') {
+      combos[0] = { ...combos[0], ...JSON.parse(init.body) };
+      return new Response(JSON.stringify(combos[0]), { status: 200 });
+    }
+    if (path === '/api/providers' && (!init.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ connections: providers }), { status: 200 });
+    }
+    if (path === '/api/providers' && init.method === 'POST') {
+      const rec = { id: `id-${providers.length + 1}`, ...JSON.parse(init.body) };
+      providers.push(rec);
+      return new Response(JSON.stringify(rec), { status: 201 });
+    }
+    if (path === '/api/models/alias' && init.method === 'PUT') {
+      const body = JSON.parse(init.body);
+      aliases[body.alias] = body.model;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const fakeGoogleKey = ['AQ', 'test-google-key-fb-0123456789'].join('.');
+  const fakeDeepSeekKey = ['sk', 'test-deepseek-primary-0123456789'].join('-');
+  const res = await provisionSpeech({
+    envPath: '/nonexistent/.env',
+    envOverrides: {
+      NINE_ROUTER_INITIAL_PASSWORD: 'admin-password-secret',
+      SAUL_CHAT_PROVIDER: 'deepseek',
+      SAUL_CHAT_MODEL: 'deepseek-chat',
+      SAUL_DEEPSEEK_API_KEY: fakeDeepSeekKey,
+      SAUL_GOOGLE_API_KEY: fakeGoogleKey,
+    },
+    fetchImpl: mockFetch,
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(res.combos[0].action, 'updated');
+  assert.equal(combos[0].kind, 'fallback');
+  assert.deepEqual(combos[0].models, [
+    'deepseek/deepseek-chat',
+    'gemini/gemini-3.8-flash',
+    'gemini/gemini-3.6-flash',
+    'gemini/gemini-3.5-flash-lite',
+  ]);
+  assert.equal(aliases['saul-chat'], 'deepseek/deepseek-chat');
+  assert.equal(providers.some((p) => p.provider === 'deepseek'), true);
+  assert.equal(providers.some((p) => p.provider === 'gemini'), true);
+
+  for (const line of logs) {
+    assert.equal(line.includes(fakeDeepSeekKey), false);
+    assert.equal(line.includes(fakeGoogleKey), false);
+  }
+});

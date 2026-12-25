@@ -679,7 +679,19 @@ async function handleTts(req, res, config) {
     chunks.push(chunk);
   }
   const audio = Buffer.concat(chunks);
-  res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': ctype, 'Content-Length': audio.length, 'Cache-Control': 'no-store', 'X-Saul-Tts-Lang': 'en' });
+  const extraTtsHeaders = {};
+  for (const h of ['x-saul-tts-provider', 'x-saul-tts-cache', 'x-saul-tts-circuit']) {
+    const val = r.headers.get(h);
+    if (val) extraTtsHeaders[h] = val;
+  }
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'Content-Type': ctype,
+    'Content-Length': audio.length,
+    'Cache-Control': 'no-store',
+    'X-Saul-Tts-Lang': 'en',
+    ...extraTtsHeaders,
+  });
   res.end(audio);
 }
 

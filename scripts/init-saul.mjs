@@ -102,8 +102,8 @@ export function makeOpenClawConfig(
               name: model,
               reasoning: false,
               input: ['text'],
-              contextWindow: 128000,
-              maxTokens: 8192,
+              contextWindow: 64000,
+              maxTokens: 4096,
             },
             {
               id: 'saul-vision',
