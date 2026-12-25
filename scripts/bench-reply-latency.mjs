@@ -61,6 +61,7 @@ async function runChatTurn(prompt, sessionKey) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       sessionKey,
+      historyMode: 'session_delta',
       messages: [{ role: 'user', content: prompt }],
     }),
   });
@@ -99,7 +100,7 @@ async function runChatTurn(prompt, sessionKey) {
           chunks++;
           if (ttftMs === null) ttftMs = performance.now() - t0;
           fullReply += delta;
-          if (enDoneMs === null && /\*\*中文[：:]\*\*/u.test(fullReply)) {
+          if (enDoneMs === null && /\*\*English[：:]\*\*/iu.test(fullReply)) {
             enDoneMs = performance.now() - t0;
           }
         }
@@ -108,9 +109,19 @@ async function runChatTurn(prompt, sessionKey) {
   }
 
   const totalMs = performance.now() - t0;
-  const zhSplit = fullReply.split(/\*\*中文[：:]\*\*/u);
-  const enPart = (zhSplit[0] || '').replace(/\*\*English[：:]\*\*/iu, '').trim();
-  const zhPart = (zhSplit[1] || '').trim();
+  const zhIdx = fullReply.search(/\*\*中文[：:]\*\*/u);
+  const enIdx = fullReply.search(/\*\*English[：:]\*\*/iu);
+  let zhPart = '';
+  let enPart = '';
+  if (zhIdx >= 0 && enIdx >= 0) {
+    if (zhIdx < enIdx) {
+      zhPart = fullReply.slice(zhIdx, enIdx).replace(/^\*\*中文[：:]\*\*/u, '').trim();
+      enPart = fullReply.slice(enIdx).replace(/^\*\*English[：:]\*\*/iu, '').trim();
+    } else {
+      enPart = fullReply.slice(enIdx, zhIdx).replace(/^\*\*English[：:]\*\*/iu, '').trim();
+      zhPart = fullReply.slice(zhIdx).replace(/^\*\*中文[：:]\*\*/u, '').trim();
+    }
+  }
   return {
     ok: Boolean(enPart && zhPart),
     status: res.status,
@@ -141,6 +152,8 @@ async function runTts(replyText) {
   return {
     ok: res.ok && oggValid,
     status: res.status,
+    provider: res.headers.get('x-saul-tts-provider') || 'unknown',
+    cache: res.headers.get('x-saul-tts-cache') || 'unknown',
     ttfbMs: Math.round(ttfbMs),
     totalMs: Math.round(totalMs),
     audioBytes: buf.length,

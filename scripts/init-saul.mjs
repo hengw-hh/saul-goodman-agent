@@ -102,7 +102,7 @@ export function makeOpenClawConfig(
               name: model,
               reasoning: false,
               input: ['text'],
-              contextWindow: 128000,
+              contextWindow: 64000,
               maxTokens: 8192,
             },
             {

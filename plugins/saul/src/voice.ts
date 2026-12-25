@@ -7,7 +7,7 @@ export const SAUL_DEFAULT_VOICE = 'saul-v1';
 export const MAX_SPEECH_TEXT_CHARS = 1200;
 export const WHATSAPP_MAX_SPEECH_CHARS = 900;
 export const MAX_SPEECH_AUDIO_BYTES = 12 * 1024 * 1024;
-export const DEFAULT_SPEECH_TIMEOUT_MS = 65_000;
+export const DEFAULT_SPEECH_TIMEOUT_MS = 75_000;
 
 export type SaulSpeechStyle =
   | 'default'
