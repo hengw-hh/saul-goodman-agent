@@ -118,6 +118,7 @@ function createWhatsAppReplyPlan(params) {
     else typingStop ??= startSaulWhatsAppTypingIndicator(sendComposing);
   };
   const stop = () => { typingStop?.(); typingStop = undefined; closeSaulVoiceReplyLeaseForTurn(sessionKeyValue, messageId); };
+  const pulseTyping = () => { void Promise.resolve().then(sendComposing).catch(() => {}); };
   const plan = boundary.createWhatsAppPlan({
     sessionKey,
     accountId: params.route.accountId,
@@ -132,6 +133,7 @@ function createWhatsAppReplyPlan(params) {
     ...(quotedTarget ? { quotedTarget } : {}),
     ...(recentTargets.length > 0 ? { recentTargets } : {}),
     ...(sendReaction ? { sendReaction } : {}),
+    pulseTyping,
     start,
     stop,
     sendText,

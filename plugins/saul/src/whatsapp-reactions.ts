@@ -239,6 +239,118 @@ export function emojiToAsciiCode(emoji: string): string {
   return parts.join('_').slice(0, 32) || 'unknown';
 }
 
+const SHOCK_MOOD_RE =
+  /(?:卧槽|天呐|天哪|震惊|居然|疯了|不会吧|可怕|吓人|噩梦|离大谱|傻眼|no\s+way|unbelievable|insane|mind\s*blown|nightmare|yikes|whoa|what\s+on\s+earth)/iu;
+const OUTRAGE_MOOD_RE =
+  /(?:霸王条款|敲诈|诈骗|骗子|黑心|凭什么|太狠|流氓|欠钱不还|吸血|白嫖|坑人|scam|extortion|highway\s+robbery|outrageous|rip-?off|predatory|unacceptable)/iu;
+const EYEROLL_MOOD_RE =
+  /(?:无语|烦死|讨厌|扯淡|废话|又来了|真服了|头大|尴尬|糟心|难绷|太坑|离谱|ugh|annoying|nonsense|awkward|cringe|headache|give\s+me\s+a\s+break|seriously\?)/iu;
+const CELEBRATION_MOOD_RE =
+  /(?:恭喜|太棒了|太好了|成功了|赢了|胜诉|中标|拿到\s*offer|升职|加薪|签约成功|好消息|发财|搞定|过了|congrats!?|awesome|we\s+won|nailed\s+it|jackpot|boom)/iu;
+const RISK_WARNING_MOOD_RE =
+  /(?:违约金|违约|陷阱|套路|风险|警惕|千万别|不要签|别签|违法|刑事|踩坑|小心|留心|contract\s+trap|red\s+flag|illegal|penalty|warning|careful|watch\s+out)/iu;
+const LEGAL_MOOD_RE =
+  /(?:合同|条款|起诉|仲裁|证据|律师|维权|法院|小额诉讼|法条|协议|contract|clause|lawsuit|legal|evidence|court|attorney|lease|agreement)/iu;
+const HUMOR_MOOD_RE =
+  /(?:哈哈|笑死|搞笑|太逗|幽默|段子|吐槽|开玩笑|笑死我|逗乐|哈哈哈哈|lmao|rofl|hilarious|funny|haha|lol|joke|chuckle)/iu;
+const TIRED_MOOD_RE =
+  /(?:累死|好累|太累|加班|困死|好困|忙死|撑不住|摸鱼|摆烂|社畜|头秃|难顶|哎|唉|exhausted|tired|overtime|burned\s+out|rough\s+day|long\s+day|whew)/iu;
+const WARMTH_MOOD_RE =
+  /(?:暖心|感动|喜欢|爱你|想你|开心|幸福|治愈|谢谢你陪|真好|love\s+this|so\s+sweet|heartwarming|proud\s+of|miss\s+you)/iu;
+const EMPATHY_MOOD_RE =
+  /(?:委屈|难过|焦虑|担心|害怕|别怕|别急|撑腰|有我在|深呼吸|郁闷|压力大|崩溃|got\s+your\s+back|don'?t\s+worry|breathe|hang\s+in\s+there|rough\s+spot|unfair)/iu;
+const FIRE_MOOD_RE =
+  /(?:绝招|妙招|厉害|牛逼|太牛|硬核|翻盘|稳赢|必胜|霸气|漂亮|满分|直接冲|干得漂亮|brilliant|bold|masterpiece|power\s+move|spot\s+on|100%|game\s+changer|showtime|crush\s+it)/iu;
+const GRATITUDE_MOOD_RE =
+  /(?:谢谢|多谢|感谢|辛苦了|帮大忙|太感谢|收到|明白|拜托|麻烦你|thanks|thank\s+you|appreciate\s+it|cheers|salute)/iu;
+const CURIOUS_MOOD_RE =
+  /(?:秘密|悄悄|八卦|听说|猜猜|怎么回事|为什么|为啥|啥情况|什么情况|真的吗|好奇|secret|between\s+you\s+and\s+me|off\s+the\s+record|curious|wait\s+a\s+second|interesting)/iu;
+const BUSINESS_MOOD_RE =
+  /(?:老板|客户|谈价|报价|项目|赚钱|预算|合作|职场|跳槽|面试|工资|薪资|client|boss|salary|negotiate|business|pitch|money|deal)/iu;
+
+const SPEECH_STYLE_MOOD_EMOJI: Readonly<Record<string, string>> = {
+  courtroom: '⚖️',
+  indignant: '🚨',
+  pitch: '🔥',
+  witty: '😏',
+  whisper: '👀',
+  empathetic: '🤝',
+  serious: '💼',
+};
+
+const QUESTION_FALLBACK_POOL = ['👀', '😏', '🫡', '💼'] as const;
+const ENERGETIC_FALLBACK_POOL = ['🔥', '😏', '💯', '🙌', '👏'] as const;
+const CASUAL_FALLBACK_POOL = ['😏', '👀', '🫡', '👍', '🔥', '😅'] as const;
+
+function pickNonRepeating(pool: readonly string[], seedText: string, previousEmoji?: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+    hash ^= seedText.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const start = hash % pool.length;
+  for (let offset = 0; offset < pool.length; offset++) {
+    const candidate = pool[(start + offset) % pool.length]!;
+    if (candidate !== previousEmoji && ALLOWED_REACTION_EMOJIS.has(candidate)) {
+      return candidate;
+    }
+  }
+  return pool[start] ?? '😏';
+}
+
+/**
+ * Deterministically pick an expressive, allowlisted Saul mood emoji to replace the thinking
+ * reaction upon successful reply completion (zero extra LLM round-trip latency).
+ */
+export function selectSaulCompletionMoodEmoji(params: {
+  userPrompt?: string;
+  replyText?: string;
+  speechStyle?: string;
+  previousEmoji?: string;
+}): string {
+  const prompt = String(params.userPrompt ?? '').trim();
+  const reply = String(params.replyText ?? '').trim();
+  const combined = `${prompt}\n${reply}`;
+  const prev = params.previousEmoji;
+
+  // 1. High-signal user & conversation emotions first
+  if (CELEBRATION_MOOD_RE.test(prompt)) return prev === '🎉' ? '🙌' : '🎉';
+  if (HUMOR_MOOD_RE.test(prompt)) return prev === '😂' ? '🤣' : '😂';
+  if (SHOCK_MOOD_RE.test(prompt)) return prev === '🤯' ? '😱' : '🤯';
+  if (OUTRAGE_MOOD_RE.test(combined)) return prev === '🚨' ? '👎' : '🚨';
+  if (RISK_WARNING_MOOD_RE.test(combined)) return '⚠️';
+  if (TIRED_MOOD_RE.test(prompt)) return prev === '😅' ? '🤝' : '😅';
+  if (WARMTH_MOOD_RE.test(prompt)) return prev === '❤️' ? '🙌' : '❤️';
+  if (EMPATHY_MOOD_RE.test(prompt)) return prev === '🤝' ? '❤️' : '🤝';
+  if (EYEROLL_MOOD_RE.test(prompt)) return prev === '🙄' ? '😬' : '🙄';
+  if (GRATITUDE_MOOD_RE.test(prompt)) return prev === '🫡' ? '🙏' : '🫡';
+  if (FIRE_MOOD_RE.test(combined)) return prev === '🔥' ? '💯' : '🔥';
+  if (CURIOUS_MOOD_RE.test(prompt)) return prev === '👀' ? '😏' : '👀';
+  if (LEGAL_MOOD_RE.test(combined)) return '⚖️';
+  if (BUSINESS_MOOD_RE.test(prompt)) return '💼';
+
+  // 2. Non-default Saul speech style inferred from reply text
+  const styleKey = String(params.speechStyle ?? 'default').trim().toLowerCase();
+  const styled = SPEECH_STYLE_MOOD_EMOJI[styleKey];
+  if (styled && ALLOWED_REACTION_EMOJIS.has(styled)) return styled;
+
+  // 3. Secondary cues from Saul's own reply tone
+  if (HUMOR_MOOD_RE.test(reply)) return prev === '😏' ? '😂' : '😏';
+  if (EYEROLL_MOOD_RE.test(reply)) return '🙄';
+  if (EMPATHY_MOOD_RE.test(reply)) return '🤝';
+  if (SHOCK_MOOD_RE.test(reply)) return '🤯';
+
+  // 4. Expressive Saul fallback pool (avoids repeating the same emoji on consecutive neutral turns)
+  const seed = `${prompt}|${reply.slice(0, 120)}`;
+  if (/[?？]\s*$/u.test(prompt)) {
+    return pickNonRepeating(QUESTION_FALLBACK_POOL, seed, prev);
+  }
+  if (/[!！]/u.test(prompt) || /[!！]/u.test(reply)) {
+    return pickNonRepeating(ENERGETIC_FALLBACK_POOL, seed, prev);
+  }
+  return pickNonRepeating(CASUAL_FALLBACK_POOL, seed, prev);
+}
+
 export function validateReactionEmoji(
   raw: unknown,
   opts: { allowEmpty?: boolean } = {},
@@ -587,6 +699,7 @@ export class WhatsAppReactionCoordinator {
   private readonly messageMetaCache = new Map<string, CachedMessageMeta>();
   private readonly thinkingStates = new Map<string, ThinkingState>();
   private readonly opChains = new Map<string, Promise<void>>();
+  private readonly lastMoodBySession = new Map<string, string>();
 
   constructor(deps?: WhatsAppReactionCoordinatorDeps);
   constructor(
@@ -865,6 +978,18 @@ export class WhatsAppReactionCoordinator {
     }
   }
 
+  getLastCompletionMood(sessionKey: string | undefined): string | undefined {
+    const key = String(sessionKey ?? '').trim();
+    return key ? this.lastMoodBySession.get(key) : undefined;
+  }
+
+  private rememberCompletionMood(sessionKey: string, emoji: string): void {
+    if (!sessionKey || !emoji) return;
+    this.lastMoodBySession.delete(sessionKey);
+    this.lastMoodBySession.set(sessionKey, emoji);
+    pruneSimpleLru(this.lastMoodBySession, TURN_CONTEXT_MAX);
+  }
+
   beginThinking(
     sessionKey: string,
     messageId: string,
@@ -958,8 +1083,9 @@ export class WhatsAppReactionCoordinator {
     sessionKey: string,
     messageId: string,
     outcome: 'done' | 'error' | 'timeout' | 'disconnect',
+    opts: { replaceEmoji?: string } = {},
   ): Promise<{
-    status: 'cleared' | 'skipped_override' | 'skipped_inactive' | 'timeout' | 'transport_failed';
+    status: 'cleared' | 'replaced' | 'skipped_override' | 'skipped_inactive' | 'timeout' | 'transport_failed';
   }> {
     const cleanSession = String(sessionKey ?? '').trim();
     const cleanId = String(messageId ?? '').trim();
@@ -1009,11 +1135,64 @@ export class WhatsAppReactionCoordinator {
       return Promise.resolve({ status: 'skipped_inactive' });
     }
 
+    const replacementCheck =
+      outcome === 'done' && this.effectiveConfig.reactionsEnabled && typeof opts.replaceEmoji === 'string' && opts.replaceEmoji.trim()
+        ? validateReactionEmoji(opts.replaceEmoji)
+        : null;
+    const replacementEmoji =
+      replacementCheck?.ok && replacementCheck.emoji !== this.effectiveConfig.thinkingEmoji
+        ? replacementCheck
+        : null;
+
     if (activeState.phase === 'queued') {
       activeState.cancelledBeforeSend = true;
       activeState.phase = 'cleared';
       if (this.thinkingStates.get(activeKey) === activeState) this.thinkingStates.delete(activeKey);
-      return Promise.resolve({ status: 'cleared' });
+      if (!replacementEmoji) {
+        return Promise.resolve({ status: 'cleared' });
+      }
+      return this.enqueueOp(activeKey, async () => {
+        const started = this.nowFn();
+        try {
+          await runWithTimeout(
+            () =>
+              activeState.sendReaction({
+                messageId: activeState.messageId,
+                emoji: replacementEmoji.emoji,
+                fromMe: activeState.fromMe,
+                ...(activeState.participant ? { participant: activeState.participant } : {}),
+              }),
+            this.sendTimeoutMs,
+          );
+          if (turn) turn.opinionReplacedTrigger = true;
+          this.rememberCompletionMood(cleanSession, replacementEmoji.emoji);
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'ok',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: 'completion_mood',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: true,
+          });
+          return { status: 'replaced' as const };
+        } catch (err) {
+          const isTimeout = err instanceof ReactionTimeoutError;
+          this.logger?.warn(`saul_whatsapp completion_mood_failed outcome=${isTimeout ? 'timeout' : 'transport_failed'}`);
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'fallback',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: isTimeout ? 'timeout' : 'transport_failed',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: false,
+          });
+          return { status: isTimeout ? ('timeout' as const) : ('transport_failed' as const) };
+        }
+      });
     }
 
     if (outcome === 'disconnect') {
@@ -1044,17 +1223,33 @@ export class WhatsAppReactionCoordinator {
       if (this.thinkingStates.get(activeKey) === activeState) this.thinkingStates.delete(activeKey);
 
       const started = this.nowFn();
+      const targetEmoji = replacementEmoji ? replacementEmoji.emoji : '';
       try {
         await runWithTimeout(
           () =>
             activeState.sendReaction({
               messageId: activeState.messageId,
-              emoji: '',
+              emoji: targetEmoji,
               fromMe: activeState.fromMe,
               ...(activeState.participant ? { participant: activeState.participant } : {}),
             }),
           this.sendTimeoutMs,
         );
+        if (replacementEmoji) {
+          if (turn) turn.opinionReplacedTrigger = true;
+          this.rememberCompletionMood(cleanSession, replacementEmoji.emoji);
+          this.recordReactionSpan({
+            sessionKey: cleanSession,
+            status: 'ok',
+            durationMs: this.nowFn() - started,
+            reactionKind: 'opinion',
+            reactionTarget: 'current',
+            reactionOutcome: 'completion_mood',
+            reactionEmojiCode: replacementEmoji.code,
+            replacedThinking: true,
+          });
+          return { status: 'replaced' as const };
+        }
         this.recordReactionSpan({
           sessionKey: cleanSession,
           status: 'ok',
@@ -1073,10 +1268,10 @@ export class WhatsAppReactionCoordinator {
           sessionKey: cleanSession,
           status: 'fallback',
           durationMs: this.nowFn() - started,
-          reactionKind: 'thinking_clear',
+          reactionKind: replacementEmoji ? 'opinion' : 'thinking_clear',
           reactionTarget: 'current',
           reactionOutcome: isTimeout ? 'timeout' : 'transport_failed',
-          reactionEmojiCode: 'clear',
+          reactionEmojiCode: replacementEmoji ? replacementEmoji.code : 'clear',
           replacedThinking: false,
         });
         return { status: isTimeout ? ('timeout' as const) : ('transport_failed' as const) };
@@ -1440,6 +1635,7 @@ export class WhatsAppReactionCoordinator {
     if (!key) return;
     this.turnContexts.delete(key);
     this.dmRecentCache.delete(key);
+    this.lastMoodBySession.delete(key);
     for (const [thinkingKey, state] of this.thinkingStates) {
       if (state.sessionKey === key) {
         this.clearThinkingWatchdog(state);
@@ -1464,6 +1660,7 @@ export class WhatsAppReactionCoordinator {
     this.turnContexts.clear();
     this.dmRecentCache.clear();
     this.messageMetaCache.clear();
+    this.lastMoodBySession.clear();
   }
 
   toBoundary(): WhatsAppReactionBoundary {

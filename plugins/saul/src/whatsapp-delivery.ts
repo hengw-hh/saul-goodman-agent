@@ -12,10 +12,11 @@ import {
   type SaulVoiceConfig,
   type SaulWhatsAppVoicePolicy,
 } from './voice.js';
-import type {
-  WhatsAppReactionCoordinator,
-  WhatsAppReactionSender,
-  WhatsAppReactionTargetMeta,
+import {
+  selectSaulCompletionMoodEmoji,
+  type WhatsAppReactionCoordinator,
+  type WhatsAppReactionSender,
+  type WhatsAppReactionTargetMeta,
 } from './whatsapp-reactions.js';
 
 export const DELIVERY_BOUNDARY_GLOBAL = '__saulDeliveryBoundaryV1';
@@ -70,6 +71,7 @@ export interface WhatsAppDeliveryPort {
   quotedTarget?: WhatsAppReactionTargetMeta;
   recentTargets?: WhatsAppReactionTargetMeta[];
   sendReaction?: WhatsAppReactionSender;
+  pulseTyping?: () => void;
   sendText(text: string): Promise<WhatsAppDeliveryReceipt>;
   sendVoice(audio: { audio: Buffer; mimeType: string; waveform?: Uint8Array }): Promise<WhatsAppDeliveryReceipt>;
   start(): void;
@@ -306,9 +308,16 @@ export function createSaulWhatsAppDeliveryBoundary(
         });
       }
 
-      const finishThinkingSafe = (outcome: 'done' | 'error') => {
+      const finishThinkingSafe = (outcome: 'done' | 'error', replaceEmoji?: string) => {
         if (reactionCoordinator && port.messageId) {
-          void reactionCoordinator.finishThinking(port.sessionKey, port.messageId, outcome).catch(() => undefined);
+          void reactionCoordinator
+            .finishThinking(
+              port.sessionKey,
+              port.messageId,
+              outcome,
+              replaceEmoji ? { replaceEmoji } : undefined,
+            )
+            .catch(() => undefined);
         }
       };
 
@@ -410,6 +419,9 @@ export function createSaulWhatsAppDeliveryBoundary(
         // text land back-to-back in one synchronized step (never split by intervening messages).
         if (wantVoice) {
           await sendVoicePayload(await synthesizeVoicePayload());
+          if (voiceState.outcome === 'sent') {
+            port.pulseTyping?.();
+          }
         }
 
         const sendPairedText = async () => {
@@ -427,7 +439,13 @@ export function createSaulWhatsAppDeliveryBoundary(
         try {
           await sendPairedText();
           visible = true;
-          finishThinkingSafe('done');
+          const completionMood = selectSaulCompletionMoodEmoji({
+            userPrompt: extractCurrentTurnPrompt(promptHint),
+            replyText,
+            speechStyle: selectSaulSpeechStyle(replyText),
+            previousEmoji: reactionCoordinator?.getLastCompletionMood(port.sessionKey),
+          });
+          finishThinkingSafe('done', completionMood);
         } catch (err) {
           if (!visible) settledTurns.delete(deliveryKey);
           finishThinkingSafe('error');
@@ -494,7 +512,12 @@ export function createSaulWhatsAppDeliveryBoundary(
           onReplyStart: () => {
             port.start();
             if (reactionCoordinator && port.messageId) {
-              void reactionCoordinator.beginThinking(port.sessionKey, port.messageId).catch(() => undefined);
+              void reactionCoordinator
+                .beginThinking(port.sessionKey, port.messageId)
+                .then((res) => {
+                  if (!visible && res.status === 'ok') port.pulseTyping?.();
+                })
+                .catch(() => undefined);
             }
           },
           onSettled: () => {
