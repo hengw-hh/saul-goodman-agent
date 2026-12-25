@@ -8,6 +8,9 @@ import {
   createTtsServer,
   CLOUD_MODELS,
   CLOUD_OPUS_BITRATE,
+  FREE_CLOUD_BUDGET_MS,
+  FREE_CLOUD_COOLDOWN_MS,
+  FREE_CLOUD_FAILURE_THRESHOLD,
   MAX_TEXT,
   stripInlineTags,
 } from './tts-bridge.mjs';
@@ -58,12 +61,23 @@ test('Opus output gain uses RFC 7845 header and preserves encoded audio', () => 
   assert.equal(stripInlineTags('<|laugh|>[aside]Hello'), 'Hello');
 });
 
-test('free cloud circuit opens on timeout, allows one probe after cooldown and backs off', () => {
+test('free cloud circuit requires consecutive failures before opening, allows one probe after 30s-scale cooldown and backs off', () => {
+  assert.equal(FREE_CLOUD_BUDGET_MS, 45_000);
+  assert.equal(FREE_CLOUD_COOLDOWN_MS, 30_000);
+  assert.equal(FREE_CLOUD_FAILURE_THRESHOLD, 3);
   let now = 0;
   const freeModel = 'fish-audio/s3-pro-free';
-  const c = createFreeCloudCircuit({ nowFn: () => now, cooldownMs: 10, maxCooldownMs: 30 });
-  const a = c.beginAttempt(freeModel);
-  c.recordFailure(freeModel, { timedOut: true, isProbe: a.isProbe });
+  const c = createFreeCloudCircuit({ nowFn: () => now, cooldownMs: 10, maxCooldownMs: 30, failureThreshold: 3 });
+  // Single timeout does not immediately trip the circuit into paid fallback.
+  const a1 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a1.isProbe });
+  assert.equal(c.status().open, false);
+  const a2 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a2.isProbe });
+  assert.equal(c.status().open, false);
+  // 3rd consecutive failure opens the circuit.
+  const a3 = c.beginAttempt(freeModel);
+  c.recordFailure(freeModel, { timedOut: true, isProbe: a3.isProbe });
   assert.equal(c.status().open, true);
   assert.equal(c.beginAttempt(freeModel).allowed, false);
   now = 11;

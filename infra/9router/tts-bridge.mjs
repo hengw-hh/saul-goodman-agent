@@ -32,14 +32,15 @@ export const CLOUD_CONCURRENCY = 2;
 export const MAX_TTS_QUEUE = 6;
 export const MAX_TTS_CACHE = 64;
 export const TTS_CACHE_TTL_MS = 15 * 60_000;
+export const FREE_CLOUD_BUDGET_MS = 45_000;
 export const CLOUD_BUDGET_MS = 25_000;
-export const DEFAULT_DEADLINE_MS = 65_000;
+export const DEFAULT_DEADLINE_MS = 75_000;
 export const MAX_TEXT = 1200;
 export const MAX_BODY = 8192;
 export const MAX_AUDIO = 12 * 1024 * 1024;
-export const FREE_CLOUD_COOLDOWN_MS = 5 * 60_000;
-export const FREE_CLOUD_MAX_COOLDOWN_MS = 15 * 60_000;
-export const FREE_CLOUD_FAILURE_THRESHOLD = 2;
+export const FREE_CLOUD_COOLDOWN_MS = 30_000;
+export const FREE_CLOUD_MAX_COOLDOWN_MS = 120_000;
+export const FREE_CLOUD_FAILURE_THRESHOLD = 3;
 export const STYLES = new Set([
   'default',
   'pitch',
@@ -266,11 +267,11 @@ export function createFreeCloudCircuit({
     step = 0;
     probe = false;
   }
-  function recordFailure(model, { timedOut = false, isProbe = false } = {}) {
+  function recordFailure(model, { isProbe = false } = {}) {
     if (!isTracked(model)) return;
     if (isProbe) probe = false;
     failures++;
-    if (timedOut || failures >= failureThreshold) {
+    if (isProbe || failures >= failureThreshold) {
       until = nowFn() + Math.min(maxCooldownMs, cooldownMs * 2 ** step);
       step++;
       trips++;
@@ -597,7 +598,8 @@ export function createTtsServer({
           const model = activeModels[i];
           const attempt = circuit.beginAttempt(model);
           if (!attempt.allowed) continue;
-          const remaining = Math.min(CLOUD_BUDGET_MS, deadline - Date.now());
+          const modelBudgetMs = model === 'fish-audio/s3-pro-free' ? FREE_CLOUD_BUDGET_MS : CLOUD_BUDGET_MS;
+          const remaining = Math.min(modelBudgetMs, deadline - Date.now());
           if (remaining <= 0) {
             circuit.releaseProbe(attempt.isProbe);
             break;

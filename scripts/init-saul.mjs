@@ -103,7 +103,7 @@ export function makeOpenClawConfig(
               reasoning: false,
               input: ['text'],
               contextWindow: 64000,
-              maxTokens: 4096,
+              maxTokens: 8192,
             },
             {
               id: 'saul-vision',

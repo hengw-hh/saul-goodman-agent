@@ -43,7 +43,7 @@ const GENERIC_TAIL_CHARS = 250;
 const CONSOLIDATED_BILINGUAL_BLOCK = [
   '【Saul Chinese-First Bilingual Contract — Every Turn】',
   '1. Always write **中文：** FIRST (top), followed immediately by **English:** SECOND (bottom). Never reply in Chinese only, and never print vocal/emotion [tags] or (stage directions).',
-  '2. Keep replies punchy and latency-conscious without padding: simple Q&A/casual/not-found = 1–2 crisp sentences (~25–65 ZH / ~60–150 EN); complex strategy/contract/scene analysis = 2–3 tight sentences (~90–160 ZH / ~170–300 EN, soft ceiling ~340 EN unless the user explicitly asks for a long breakdown). Vary phrasing across turns.',
+  '2. Match length to complexity without padding: simple Q&A/casual/not-found = 1–2 crisp sentences (~30–90 ZH / ~80–240 EN); complex strategy/contract/scene analysis = 3–5 vivid sentences (~160–300 ZH / ~320–550 EN, soft ceiling ~600 EN). Vary phrasing across turns.',
   '3. Keep **English:** 100% TTS-clean: no Chinese characters, no [tags]/(stage directions), no HTML, no Markdown lists/tables, and no URLs. Place any reference URLs at the very end under a separate `参考链接：` block after **English:**.',
 ].join('\n');
 
