@@ -236,14 +236,28 @@ test('opinion reaction on current replaces thinking reaction and suppresses auto
   );
 });
 
-test('selectSaulCompletionMoodEmoji and finishThinking replace hourglass with mood emoji on done and clear on error', async () => {
+test('selectSaulCompletionMoodEmoji and finishThinking replace thinking icon with varied emotion emoji on done and clear on error', async () => {
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '拿到了offer太棒了！' }), '🎉');
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '谢谢你帮大忙了' }), '🫡');
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '这份合同有高额违约金陷阱' }), '⚠️');
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '哈哈笑死我了' }), '😂');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '卧槽这也太离大谱了吧' }), '🤯');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '今天加班好累啊撑不住了' }), '😅');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '真是无语死了烦死了' }), '🙄');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '有点焦虑难过' }), '🤝');
+  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '今天真开心好暖心' }), '❤️');
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'courtroom' }), '⚖️');
   assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'pitch' }), '🔥');
-  assert.equal(selectSaulCompletionMoodEmoji({ userPrompt: '普通问候', speechStyle: 'default' }), '👍');
+  // Neutral turns rotate away from previousEmoji instead of repeating 👍 every time
+  const firstNeutral = selectSaulCompletionMoodEmoji({ userPrompt: '晚上吃什么？', replyText: '去楼下吃碗面。' });
+  const secondNeutral = selectSaulCompletionMoodEmoji({
+    userPrompt: '晚上吃什么？',
+    replyText: '去楼下吃碗面。',
+    previousEmoji: firstNeutral,
+  });
+  assert.ok(ALLOWED_REACTION_EMOJIS.has(firstNeutral));
+  assert.ok(ALLOWED_REACTION_EMOJIS.has(secondNeutral));
+  assert.notEqual(secondNeutral, firstNeutral);
 
   const calls: RecordedCall[] = [];
   const dmSession = 'agent:main:whatsapp:direct:+15550003333';

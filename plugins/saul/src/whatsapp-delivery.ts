@@ -443,6 +443,7 @@ export function createSaulWhatsAppDeliveryBoundary(
             userPrompt: extractCurrentTurnPrompt(promptHint),
             replyText,
             speechStyle: selectSaulSpeechStyle(replyText),
+            previousEmoji: reactionCoordinator?.getLastCompletionMood(port.sessionKey),
           });
           finishThinkingSafe('done', completionMood);
         } catch (err) {

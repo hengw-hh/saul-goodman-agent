@@ -594,10 +594,10 @@ test('WhatsApp delivery re-pulses typing after thinking hourglass and swaps hour
   plan.dispatcherOptions.onSettled();
 
   assert.equal(delivered.visibleReplySent, true);
-  assert.deepEqual(reactions, ['🤔', '⚠️']);
+  assert.deepEqual(reactions, ['🤔', '🚨']);
   assert.equal(events[0], 'start_typing');
   assert.equal(events[1], 'react:🤔');
   assert.equal(events[2], 'pulse_typing');
   assert.equal(events[3], 'send_text');
-  assert.equal(events[4], 'react:⚠️');
+  assert.equal(events[4], 'react:🚨');
 });
