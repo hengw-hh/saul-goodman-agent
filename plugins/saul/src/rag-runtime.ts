@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  resolveDatabaseBackend,
+  resolveDatabaseUrl,
+  type DatabaseBackend,
+} from './pg-client.js';
+import { PgRagStore } from './pg-rag-store.js';
 import { resolveRagMcpConfig, SaulRagMcpClient } from './rag-mcp-client.js';
 import {
   blendCanonRerankScore,
@@ -17,6 +23,9 @@ export type ChatKindLike = 'direct' | 'group' | 'other';
 
 export interface RagRuntimeConfig extends RerankConfigInput {
   dbPath?: string;
+  dbBackend?: DatabaseBackend;
+  databaseUrl?: string;
+  pgRagStore?: PgRagStore;
   ragBackend?: 'embedded' | 'mcp';
   ragMcpUrl?: string;
   ragMcpToken?: string;
@@ -72,6 +81,32 @@ const EMBED_CACHE_MAX = 64;
 const EMBED_CACHE_TTL_MS = 10 * 60_000;
 const runtimeEmbedCache = new Map<string, { vec: Float32Array; at: number }>();
 const runtimeMcpClients = new Map<string, SaulRagMcpClient>();
+const runtimePgRagStores = new Map<string, PgRagStore>();
+
+export function isPgRagConfigured(
+  config: RagRuntimeConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (config.pgRagStore) return true;
+  if (resolveDatabaseBackend(config.dbBackend, env) !== 'postgres') return false;
+  return Boolean(resolveDatabaseUrl(config.databaseUrl, env));
+}
+
+function resolvePgRagStore(
+  config: RagRuntimeConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+): PgRagStore | undefined {
+  if (config.pgRagStore) return config.pgRagStore;
+  if (resolveDatabaseBackend(config.dbBackend, env) !== 'postgres') return undefined;
+  const databaseUrl = resolveDatabaseUrl(config.databaseUrl, env);
+  if (!databaseUrl) return undefined;
+  let store = runtimePgRagStores.get(databaseUrl);
+  if (!store) {
+    store = new PgRagStore({ databaseUrl });
+    runtimePgRagStores.set(databaseUrl, store);
+  }
+  return store;
+}
 
 function getRagMcpClient(
   mcpCfg: { url: string; token?: string; timeoutMs: number },
@@ -332,29 +367,26 @@ export async function searchRagDatabase(params: {
     }
   }
 
-  if (!existsSync(dbPath)) {
-    return { ok: false, status: 'unavailable', message: '记忆与剧集检索库尚未初始化。' };
-  }
-
   const embedCfg = resolveRuntimeEmbedConfig(config, env);
   const rerankCfg = resolveRerankConfig(config, env);
+  const pgStore = resolvePgRagStore(config, env);
 
   let localHits: RagHit[];
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout = 3000;');
-    const modelRow = db.prepare('SELECT value FROM index_meta WHERE key = ?').get('embedding_model') as
-      | { value?: string }
-      | undefined;
-    const dimRow = db.prepare('SELECT value FROM index_meta WHERE key = ?').get('embedding_dim') as
-      | { value?: string }
-      | undefined;
+  if (pgStore) {
+    let modelVal: string | undefined;
+    let dimVal: string | undefined;
+    try {
+      modelVal = await pgStore.getMeta('embedding_model');
+      dimVal = await pgStore.getMeta('embedding_dim');
+    } catch {
+      return { ok: false, status: 'unavailable', message: 'PostgreSQL 检索库暂时不可用，无法执行语义检索。' };
+    }
 
-    if (modelRow?.value && modelRow.value !== embedCfg.model) {
+    if (modelVal && modelVal !== embedCfg.model) {
       return {
         ok: false,
         status: 'model_mismatch',
-        message: `检索索引模型为 ${modelRow.value}，当前配置为 ${embedCfg.model}，需先执行 --reindex 重建向量。`,
+        message: `检索索引模型为 ${modelVal}，当前配置为 ${embedCfg.model}，需先执行 --reindex 重建向量。`,
       };
     }
 
@@ -365,97 +397,151 @@ export async function searchRagDatabase(params: {
       return { ok: false, status: 'unavailable', message: '本地/在线 Embedding 服务暂时不可用，无法执行语义检索。' };
     }
 
-    if (dimRow?.value && Number(dimRow.value) !== queryVector.length) {
+    if (dimVal && Number(dimVal) !== queryVector.length) {
       return {
         ok: false,
         status: 'model_mismatch',
-        message: `检索索引维度(${dimRow.value})与当前向量维度(${queryVector.length})不一致，需执行 --reindex。`,
+        message: `检索索引维度(${dimVal})与当前向量维度(${queryVector.length})不一致，需执行 --reindex。`,
       };
     }
 
-    const placeholders = namespaces.map(() => '?').join(', ');
-    const candidates = db
-      .prepare(
-        `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at, v.embedding
-         FROM documents d
-         INNER JOIN document_vectors v ON v.doc_rowid = d.rowid
-         WHERE d.namespace IN (${placeholders})`,
-      )
-      .all(...namespaces) as Array<{
-      rowid: number | bigint;
-      id: string;
-      namespace: string;
-      doc_type: string;
-      title: string;
-      content: string;
-      metadata_json: string;
-      created_at: number | bigint;
-      embedding: Uint8Array;
-    }>;
-
-    if (candidates.length === 0) {
-      return { ok: true, hits: [], namespacesSearched: namespaces, note: '未找到高相关度记录，无需强行引用。' };
-    }
-
-    const ftsScores = new Map<number, number>();
-    const ftsQuery = buildSafeFtsQuery(queryText);
-    if (ftsQuery) {
-      try {
-        const ftsRows = db
-          .prepare(
-            `SELECT d.rowid, bm25(documents_fts) AS rank
-             FROM documents_fts
-             INNER JOIN documents d ON d.rowid = documents_fts.rowid
-             WHERE documents_fts MATCH ? AND d.namespace IN (${placeholders})
-             ORDER BY rank
-             LIMIT 30`,
-          )
-          .all(ftsQuery, ...namespaces) as Array<{ rowid: number | bigint; rank: number }>;
-        for (const r of ftsRows) {
-          const raw = Math.abs(Number(r.rank));
-          ftsScores.set(Number(r.rowid), raw / (raw + 1));
-        }
-      } catch {
-        // Fall back to pure vector score if FTS syntax cannot parse input.
-      }
-    }
-
-    const hits: RagHit[] = [];
-    for (const row of candidates) {
-      const vec = blobToVector(row.embedding);
-      if (vec.length !== queryVector.length) continue;
-      const vectorScore = Math.max(0, dotProduct(queryVector, vec));
-      if (vectorScore < minVectorScore) continue;
-
-      const textScore = ftsScores.get(Number(row.rowid)) ?? 0;
-      let combined = DEFAULT_VECTOR_WEIGHT * vectorScore + DEFAULT_TEXT_WEIGHT * textScore;
-      if (textScore === 0) combined = Math.max(combined, vectorScore * 0.92);
-
-      if (row.namespace !== 'canon') {
-        const ageDays = Math.max(0, (nowMs - Number(row.created_at)) / 86_400_000);
-        const decay = Math.pow(0.5, ageDays / COLD_MEMORY_HALF_LIFE_DAYS);
-        combined *= 0.7 + 0.3 * decay;
-      }
-
-      if (combined < minScore) continue;
-
-      hits.push({
-        id: row.id,
-        namespace: row.namespace,
-        docType: row.doc_type,
-        title: row.title,
-        content: row.content,
-        score: Number(combined.toFixed(4)),
-        vectorScore: Number(vectorScore.toFixed(4)),
-        textScore: Number(textScore.toFixed(4)),
-        metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
+    try {
+      localHits = await pgStore.search({
+        queryText,
+        queryVector,
+        namespaces,
+        topK,
+        minScore,
+        minVectorScore,
+        timeDecayHalfLifeDays: COLD_MEMORY_HALF_LIFE_DAYS,
+        nowMs,
+        returnAllCandidates: true,
       });
+    } catch {
+      return { ok: false, status: 'unavailable', message: 'PostgreSQL 检索库暂时不可用，无法执行语义检索。' };
+    }
+  } else {
+    if (!existsSync(dbPath)) {
+      return { ok: false, status: 'unavailable', message: '记忆与剧集检索库尚未初始化。' };
     }
 
-    hits.sort((a, b) => b.score - a.score);
-    localHits = hits;
-  } finally {
-    db.close();
+    const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 3000;');
+      const modelRow = db.prepare('SELECT value FROM index_meta WHERE key = ?').get('embedding_model') as
+        | { value?: string }
+        | undefined;
+      const dimRow = db.prepare('SELECT value FROM index_meta WHERE key = ?').get('embedding_dim') as
+        | { value?: string }
+        | undefined;
+
+      if (modelRow?.value && modelRow.value !== embedCfg.model) {
+        return {
+          ok: false,
+          status: 'model_mismatch',
+          message: `检索索引模型为 ${modelRow.value}，当前配置为 ${embedCfg.model}，需先执行 --reindex 重建向量。`,
+        };
+      }
+
+      let queryVector: Float32Array;
+      try {
+        [queryVector] = await embedTexts([queryText], config, env);
+      } catch {
+        return { ok: false, status: 'unavailable', message: '本地/在线 Embedding 服务暂时不可用，无法执行语义检索。' };
+      }
+
+      if (dimRow?.value && Number(dimRow.value) !== queryVector.length) {
+        return {
+          ok: false,
+          status: 'model_mismatch',
+          message: `检索索引维度(${dimRow.value})与当前向量维度(${queryVector.length})不一致，需执行 --reindex。`,
+        };
+      }
+
+      const placeholders = namespaces.map(() => '?').join(', ');
+      const candidates = db
+        .prepare(
+          `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at, v.embedding
+           FROM documents d
+           INNER JOIN document_vectors v ON v.doc_rowid = d.rowid
+           WHERE d.namespace IN (${placeholders})`,
+        )
+        .all(...namespaces) as Array<{
+        rowid: number | bigint;
+        id: string;
+        namespace: string;
+        doc_type: string;
+        title: string;
+        content: string;
+        metadata_json: string;
+        created_at: number | bigint;
+        embedding: Uint8Array;
+      }>;
+
+      if (candidates.length === 0) {
+        return { ok: true, hits: [], namespacesSearched: namespaces, note: '未找到高相关度记录，无需强行引用。' };
+      }
+
+      const ftsScores = new Map<number, number>();
+      const ftsQuery = buildSafeFtsQuery(queryText);
+      if (ftsQuery) {
+        try {
+          const ftsRows = db
+            .prepare(
+              `SELECT d.rowid, bm25(documents_fts) AS rank
+               FROM documents_fts
+               INNER JOIN documents d ON d.rowid = documents_fts.rowid
+               WHERE documents_fts MATCH ? AND d.namespace IN (${placeholders})
+               ORDER BY rank
+               LIMIT 30`,
+            )
+            .all(ftsQuery, ...namespaces) as Array<{ rowid: number | bigint; rank: number }>;
+          for (const r of ftsRows) {
+            const raw = Math.abs(Number(r.rank));
+            ftsScores.set(Number(r.rowid), raw / (raw + 1));
+          }
+        } catch {
+          // Fall back to pure vector score if FTS syntax cannot parse input.
+        }
+      }
+
+      const hits: RagHit[] = [];
+      for (const row of candidates) {
+        const vec = blobToVector(row.embedding);
+        if (vec.length !== queryVector.length) continue;
+        const vectorScore = Math.max(0, dotProduct(queryVector, vec));
+        if (vectorScore < minVectorScore) continue;
+
+        const textScore = ftsScores.get(Number(row.rowid)) ?? 0;
+        let combined = DEFAULT_VECTOR_WEIGHT * vectorScore + DEFAULT_TEXT_WEIGHT * textScore;
+        if (textScore === 0) combined = Math.max(combined, vectorScore * 0.92);
+
+        if (row.namespace !== 'canon') {
+          const ageDays = Math.max(0, (nowMs - Number(row.created_at)) / 86_400_000);
+          const decay = Math.pow(0.5, ageDays / COLD_MEMORY_HALF_LIFE_DAYS);
+          combined *= 0.7 + 0.3 * decay;
+        }
+
+        if (combined < minScore) continue;
+
+        hits.push({
+          id: row.id,
+          namespace: row.namespace,
+          docType: row.doc_type,
+          title: row.title,
+          content: row.content,
+          score: Number(combined.toFixed(4)),
+          vectorScore: Number(vectorScore.toFixed(4)),
+          textScore: Number(textScore.toFixed(4)),
+          metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
+        });
+      }
+
+      hits.sort((a, b) => b.score - a.score);
+      localHits = hits;
+    } finally {
+      db.close();
+    }
   }
 
   // Strictly AFTER db.close() (zero SQLite lock held during network I/O):
@@ -555,6 +641,46 @@ export async function archiveColdMemories(params: {
         archived += 1;
         if (res.vectorized) vectorized += 1;
       }
+    }
+    return { archived, vectorized };
+  }
+
+  const pgStore = resolvePgRagStore(config, env);
+  if (pgStore) {
+    const embedCfg = resolveRuntimeEmbedConfig(config, env);
+    let vectors: Float32Array[] | undefined;
+    try {
+      const existingModel = await pgStore.getMeta('embedding_model');
+      if (!existingModel || existingModel === embedCfg.model) {
+        vectors = await embedTexts(bullets, config, env);
+        if (!existingModel && vectors[0]) {
+          await pgStore.ensureModelCompatible({
+            model: embedCfg.model,
+            dim: vectors[0].length,
+            baseUrlHint: embedCfg.baseUrl,
+          });
+        }
+      }
+    } catch {
+      vectors = undefined;
+    }
+
+    let archived = 0;
+    let vectorized = 0;
+    for (let i = 0; i < bullets.length; i += 1) {
+      const text = bullets[i].trim();
+      if (!text) continue;
+      const hash = createHash('sha256').update(`${namespace}\n${text}`).digest('hex');
+      const id = `cold:${namespace}:${hash.slice(0, 16)}`;
+      const title = text.slice(0, 48);
+      const metadata = { archivedFrom: 'saul_remember', archivedAt: new Date(nowMs).toISOString() };
+      const res = await pgStore.upsertDocument(
+        { id, namespace, docType, title, content: text, metadata, content_hash: hash },
+        vectors?.[i],
+        nowMs,
+      );
+      archived += 1;
+      if (res.vectorized) vectorized += 1;
     }
     return { archived, vectorized };
   }
@@ -678,6 +804,12 @@ export async function forgetColdMemoriesAsync(params: {
     const client = getRagMcpClient({ url: mcpCfg.url, token: mcpCfg.token, timeoutMs: mcpCfg.timeoutMs }, config);
     const res = await client.forget({ namespace, query });
     return res.ok ? res.removed : 0;
+  }
+  const pgStore = resolvePgRagStore(config, env);
+  if (pgStore) {
+    const needle = normalizeForMatch(query);
+    if (needle.length < 2) return 0;
+    return await pgStore.forget({ namespace, query, docTypes: ['group_memory', 'private_memory'] });
   }
   if (!dbPath) return 0;
   return forgetColdMemories({ dbPath, namespace, query });

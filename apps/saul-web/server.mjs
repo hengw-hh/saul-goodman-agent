@@ -124,6 +124,32 @@ export function resolveConfig(options = {}) {
       typeof options.requireExplicitApprovalToken === 'boolean'
         ? options.requireExplicitApprovalToken
         : env.SAUL_APPROVAL_REQUIRE_TOKEN === '1',
+    pgTelemetryStore: options.pgTelemetryStore,
+    pgApprovalStore: options.pgApprovalStore,
+    getDbBackend() {
+      if (options.dbBackend) {
+        const b = String(options.dbBackend).trim().toLowerCase();
+        return b === 'postgres' || b === 'postgresql' || b === 'pg' ? 'postgres' : 'sqlite';
+      }
+      if (options.pgApprovalStore || options.pgTelemetryStore || options.databaseUrl) return 'postgres';
+      if (options.approvalDbPath !== undefined || options.telemetryDbPath !== undefined) return 'sqlite';
+      const raw = usable(env.SAUL_DB_BACKEND) ?? usable(readEnvFileSafe(envFile).SAUL_DB_BACKEND) ?? 'sqlite';
+      const norm = raw.toLowerCase();
+      return norm === 'postgres' || norm === 'postgresql' || norm === 'pg' ? 'postgres' : 'sqlite';
+    },
+    getDatabaseUrl() {
+      const envData = readEnvFileSafe(envFile);
+      const explicit = usable(options.databaseUrl) ?? usable(env.SAUL_DATABASE_URL) ?? usable(envData.SAUL_DATABASE_URL);
+      if (explicit) return explicit;
+      const password = usable(env.SAUL_POSTGRES_PASSWORD) ?? usable(envData.SAUL_POSTGRES_PASSWORD);
+      if (!password) return undefined;
+      const user = usable(env.SAUL_POSTGRES_USER) ?? usable(envData.SAUL_POSTGRES_USER) ?? 'saul';
+      const db = usable(env.SAUL_POSTGRES_DB) ?? usable(envData.SAUL_POSTGRES_DB) ?? 'saul';
+      const host = usable(env.SAUL_POSTGRES_HOST) ?? usable(envData.SAUL_POSTGRES_HOST) ?? '127.0.0.1';
+      const rawPort = Number(env.SAUL_POSTGRES_PORT ?? envData.SAUL_POSTGRES_PORT ?? 54329);
+      const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 54329;
+      return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(db)}`;
+    },
     resumeApproval:
       typeof options.resumeApproval === 'function' ? options.resumeApproval : defaultResumeApproval,
     parseDocument:
@@ -173,6 +199,7 @@ export function redact(text, secrets) {
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, 'Bearer [REDACTED]');
   out = out.replace(/(x-goog-api-key\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}/giu, '$1[REDACTED]');
   out = out.replace(/([?&]key=)[^&\s"'<>]+/giu, '$1[REDACTED]');
+  out = out.replace(/(postgres(?:ql)?:\/\/)([^@\s/"'<>\\]+)@/giu, '$1[REDACTED]@');
   out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, 'sk-[REDACTED]');
   out = out.replace(/\bAIza[0-9A-Za-z_-]{16,}/gu, 'AIza[REDACTED]');
   out = out.replace(/\bAQ\.[A-Za-z0-9._-]{16,}/gu, 'AQ.[REDACTED]');
@@ -871,77 +898,371 @@ function summarizeNumbers(values) {
   };
 }
 
+/** Aggregate raw telemetry_spans rows into the dashboard JSON contract (shared by SQLite and PostgreSQL). */
+export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples = [], dbAvailable = true } = {}) {
+  const clampedHours = Math.max(1, Math.min(168, Number.isFinite(windowHours) ? Math.round(windowHours) : 24));
+  if (!dbAvailable) {
+    return {
+      ok: true,
+      dbAvailable: false,
+      windowHours: clampedHours,
+      totalSpans: 0,
+      turns: { count: 0, okRate: 0, latencyMs: summarizeNumbers([]), webTtftMs: summarizeNumbers(webTtftSamples) },
+      rag: {
+        count: 0,
+        hitRate: 0,
+        ftsUsedRate: 0,
+        rerankEligibleCount: 0,
+        rerankUsedCount: 0,
+        rerankUsedRate: 0,
+        rerankLatencyMs: summarizeNumbers([]),
+        top1Score: summarizeNumbers([]),
+        scoreBuckets: { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 },
+        latencyMs: summarizeNumbers([]),
+      },
+      documents: {
+        count: 0,
+        okCount: 0,
+        scannedCount: 0,
+        degradedCount: 0,
+        errorCount: 0,
+        byStatus: {},
+        pageCountAvg: 0,
+        latencyMs: summarizeNumbers([]),
+      },
+      tools: { total: 0, okRate: 0, taintBlocked: 0, byTool: {} },
+      tts: {
+        count: 0,
+        okRate: 0,
+        fallbackCount: 0,
+        cacheHits: 0,
+        cacheHitRate: 0,
+        circuitOpenCount: 0,
+        latencyMs: summarizeNumbers([]),
+        englishChars: { avg: 0, max: 0, minMarginTo900: null, minMarginTo1200: null },
+        byModel: {},
+      },
+      whatsapp: { count: 0, voiceAttachedRate: 0, fallbackCount: 0, latencyMs: summarizeNumbers([]) },
+      kvCache: {
+        llmCalls: 0,
+        totalInputTokens: 0,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+        cacheHitRate: 0,
+        prefixStableRate: 0,
+        prefixMutations: 0,
+        avgSystemPromptChars: 0,
+        maxContextUtilization: 0,
+        ttfbMs: summarizeNumbers([]),
+      },
+      compaction: {
+        count: 0,
+        totalCompactedMessages: 0,
+        totalSavedTokens: 0,
+        taintCarriedCount: 0,
+        latencyMs: summarizeNumbers([]),
+      },
+      contextPrune: {
+        count: 0,
+        totalSavedBytes: 0,
+      },
+      recentSpans: [],
+    };
+  }
+
+  const turnDurs = [];
+  let turnOk = 0;
+  const ragDurs = [];
+  const ragScores = [];
+  const rerankDurs = [];
+  let ragHits = 0;
+  let ragFts = 0;
+  let rerankEligible = 0;
+  let rerankUsed = 0;
+  const scoreBuckets = { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 };
+
+  const docDurs = [];
+  const docPages = [];
+  let docOk = 0;
+  let docScanned = 0;
+  let docDegraded = 0;
+  let docError = 0;
+  const docByStatus = {};
+
+  let toolTotal = 0;
+  let toolOk = 0;
+  let taintBlocked = 0;
+  const byTool = {};
+
+  const ttsDurs = [];
+  let ttsOk = 0;
+  let ttsFallback = 0;
+  let ttsCacheHits = 0;
+  let ttsCircuitOpen = 0;
+  const ttsChars = [];
+  let minMarginTo900 = null;
+  let minMarginTo1200 = null;
+  const ttsByModel = {};
+
+  const waDurs = [];
+  let waVoiceAttached = 0;
+  let waFallback = 0;
+
+  let llmCalls = 0;
+  let totalInputTokens = 0;
+  let cachedTokens = 0;
+  let cacheWriteTokens = 0;
+  let prefixChecked = 0;
+  let prefixMutations = 0;
+  const sysPromptChars = [];
+  let maxContextUtilization = 0;
+  const llmTtfbs = [];
+
+  const compactionDurs = [];
+  let totalCompactedMessages = 0;
+  let totalSavedTokens = 0;
+  let taintCarriedCount = 0;
+
+  let pruneCount = 0;
+  let totalSavedBytes = 0;
+
+  const recentSpans = [];
+
+  for (const r of rows) {
+    let attrs = {};
+    try {
+      attrs = JSON.parse(String(r.attributes_json || '{}'));
+    } catch {
+      attrs = {};
+    }
+    const dur = Number(r.duration_ms || 0);
+    if (recentSpans.length < 20) {
+      recentSpans.push({
+        traceId: String(r.trace_id || '').slice(0, 12),
+        kind: String(r.kind || ''),
+        name: String(r.name || ''),
+        status: String(r.status || ''),
+        startTimeMs: Number(r.start_time_ms || 0),
+        durationMs: dur,
+        attributes: attrs,
+      });
+    }
+
+    if (r.kind === 'turn') {
+      turnDurs.push(dur);
+      if (r.status === 'ok') turnOk++;
+    } else if (r.kind === 'rag_recall') {
+      ragDurs.push(dur);
+      if (attrs.rerankEligible === true) {
+        rerankEligible++;
+        if (attrs.rerankUsed === true) rerankUsed++;
+      }
+      if (typeof attrs.rerankLatencyMs === 'number' && Number.isFinite(attrs.rerankLatencyMs) && attrs.rerankLatencyMs >= 0) {
+        rerankDurs.push(attrs.rerankLatencyMs);
+      }
+      if (Number(attrs.hitCount || 0) > 0) {
+        ragHits++;
+        if (attrs.ftsUsed === true) ragFts++;
+        if (typeof attrs.top1Score === 'number') {
+          const sc = attrs.top1Score;
+          ragScores.push(sc);
+          if (sc < 0.46) scoreBuckets['<0.46']++;
+          else if (sc < 0.55) scoreBuckets['0.46-0.55']++;
+          else if (sc < 0.65) scoreBuckets['0.55-0.65']++;
+          else scoreBuckets['>=0.65']++;
+        }
+      }
+      const tName = String(attrs.toolName || 'saul_recall');
+      byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
+      byTool[tName].total++;
+      toolTotal++;
+      if (r.status === 'ok') {
+        byTool[tName].ok++;
+        toolOk++;
+      } else if (r.status === 'refused') byTool[tName].refused++;
+      else byTool[tName].error++;
+    } else if (r.kind === 'tool_call') {
+      const tName = String(attrs.toolName || r.name || 'unknown');
+      byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
+      byTool[tName].total++;
+      toolTotal++;
+      if (r.status === 'ok') {
+        byTool[tName].ok++;
+        toolOk++;
+      } else if (r.status === 'refused') byTool[tName].refused++;
+      else byTool[tName].error++;
+      if (attrs.taintBlocked === true) taintBlocked++;
+    } else if (r.kind === 'tts_synth') {
+      ttsDurs.push(dur);
+      if (r.status === 'ok') ttsOk++;
+      else ttsFallback++;
+      if (attrs.cacheHit === true) ttsCacheHits++;
+      if (attrs.circuitOpen === true) ttsCircuitOpen++;
+      if (typeof attrs.providerModel === 'string' && attrs.providerModel) {
+        ttsByModel[attrs.providerModel] = (ttsByModel[attrs.providerModel] || 0) + 1;
+      }
+      if (typeof attrs.englishChars === 'number' && attrs.englishChars > 0) {
+        ttsChars.push(attrs.englishChars);
+      }
+      if (typeof attrs.marginTo900 === 'number') {
+        minMarginTo900 = minMarginTo900 === null ? attrs.marginTo900 : Math.min(minMarginTo900, attrs.marginTo900);
+      }
+      if (typeof attrs.marginTo1200 === 'number') {
+        minMarginTo1200 = minMarginTo1200 === null ? attrs.marginTo1200 : Math.min(minMarginTo1200, attrs.marginTo1200);
+      }
+    } else if (r.kind === 'whatsapp_delivery') {
+      waDurs.push(dur);
+      if (attrs.attachedVoice === true) waVoiceAttached++;
+      if (r.status === 'fallback') waFallback++;
+    } else if (r.kind === 'llm_call') {
+      llmCalls++;
+      const pTok = Number(attrs.promptTokens || 0);
+      if (Number.isFinite(pTok) && pTok > 0) totalInputTokens += pTok;
+      const cTok = Number(attrs.cachedTokens || 0);
+      if (Number.isFinite(cTok) && cTok > 0) cachedTokens += cTok;
+      const cwTok = Number(attrs.cacheWriteTokens || 0);
+      if (Number.isFinite(cwTok) && cwTok > 0) cacheWriteTokens += cwTok;
+      if (typeof attrs.prefixChanged === 'boolean') {
+        prefixChecked++;
+        if (attrs.prefixChanged) prefixMutations++;
+      }
+      if (typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars) && attrs.systemPromptChars > 0) {
+        sysPromptChars.push(attrs.systemPromptChars);
+      }
+      if (typeof attrs.contextUtilization === 'number' && Number.isFinite(attrs.contextUtilization)) {
+        maxContextUtilization = Math.max(maxContextUtilization, attrs.contextUtilization);
+      }
+      if (typeof attrs.ttfbMs === 'number' && Number.isFinite(attrs.ttfbMs) && attrs.ttfbMs >= 0) {
+        llmTtfbs.push(attrs.ttfbMs);
+      }
+    } else if (r.kind === 'compaction') {
+      compactionDurs.push(dur);
+      const cmpMsgs = Number(attrs.compactedCount || 0);
+      if (Number.isFinite(cmpMsgs) && cmpMsgs > 0) totalCompactedMessages += cmpMsgs;
+      const savedTok = Number(attrs.savedTokens || 0);
+      if (Number.isFinite(savedTok) && savedTok > 0) totalSavedTokens += savedTok;
+      if (attrs.taintCarried === true) taintCarriedCount++;
+    } else if (r.kind === 'context_prune') {
+      pruneCount++;
+      const savedB = Number(attrs.savedBytes || 0);
+      if (Number.isFinite(savedB) && savedB > 0) totalSavedBytes += savedB;
+    } else if (r.kind === 'document_parse') {
+      docDurs.push(dur);
+      const st = String(attrs.docStatus || r.status || 'unknown');
+      docByStatus[st] = (docByStatus[st] || 0) + 1;
+      if (st === 'ok') docOk++;
+      else if (st === 'scanned_pdf') {
+        docScanned++;
+        docDegraded++;
+      } else if (st === 'encrypted_pdf' || st === 'empty' || st === 'too_large' || st === 'timeout' || st === 'unsupported_format') {
+        docDegraded++;
+      } else {
+        docError++;
+      }
+      if (typeof attrs.pageCount === 'number' && Number.isFinite(attrs.pageCount) && attrs.pageCount >= 0) {
+        docPages.push(attrs.pageCount);
+      }
+    }
+  }
+
+  const ttsCharStats = summarizeNumbers(ttsChars);
+  const sysPromptStats = summarizeNumbers(sysPromptChars);
+  return {
+    ok: true,
+    dbAvailable: true,
+    windowHours: clampedHours,
+    totalSpans: rows.length,
+    turns: {
+      count: turnDurs.length,
+      okRate: turnDurs.length ? Number((turnOk / turnDurs.length).toFixed(4)) : 0,
+      latencyMs: summarizeNumbers(turnDurs),
+      webTtftMs: summarizeNumbers(webTtftSamples),
+    },
+    rag: {
+      count: ragDurs.length,
+      hitRate: ragDurs.length ? Number((ragHits / ragDurs.length).toFixed(4)) : 0,
+      ftsUsedRate: ragHits ? Number((ragFts / ragHits).toFixed(4)) : 0,
+      rerankEligibleCount: rerankEligible,
+      rerankUsedCount: rerankUsed,
+      rerankUsedRate: rerankEligible ? Number((rerankUsed / rerankEligible).toFixed(4)) : 0,
+      rerankLatencyMs: summarizeNumbers(rerankDurs),
+      top1Score: summarizeNumbers(ragScores),
+      scoreBuckets,
+      latencyMs: summarizeNumbers(ragDurs),
+    },
+    documents: {
+      count: docDurs.length,
+      okCount: docOk,
+      scannedCount: docScanned,
+      degradedCount: docDegraded,
+      errorCount: docError,
+      byStatus: docByStatus,
+      pageCountAvg: docPages.length
+        ? Number((docPages.reduce((acc, v) => acc + v, 0) / docPages.length).toFixed(2))
+        : 0,
+      latencyMs: summarizeNumbers(docDurs),
+    },
+    tools: {
+      total: toolTotal,
+      okRate: toolTotal ? Number((toolOk / toolTotal).toFixed(4)) : 0,
+      taintBlocked,
+      byTool,
+    },
+    tts: {
+      count: ttsDurs.length,
+      okRate: ttsDurs.length ? Number((ttsOk / ttsDurs.length).toFixed(4)) : 0,
+      fallbackCount: ttsFallback,
+      cacheHits: ttsCacheHits,
+      cacheHitRate: ttsOk ? Number((ttsCacheHits / ttsOk).toFixed(4)) : 0,
+      circuitOpenCount: ttsCircuitOpen,
+      latencyMs: summarizeNumbers(ttsDurs),
+      englishChars: {
+        avg: ttsCharStats.avg,
+        max: ttsCharStats.max,
+        minMarginTo900,
+        minMarginTo1200,
+      },
+      byModel: ttsByModel,
+    },
+    whatsapp: {
+      count: waDurs.length,
+      voiceAttachedRate: waDurs.length ? Number((waVoiceAttached / waDurs.length).toFixed(4)) : 0,
+      fallbackCount: waFallback,
+      latencyMs: summarizeNumbers(waDurs),
+    },
+    kvCache: {
+      llmCalls,
+      totalInputTokens: Math.round(totalInputTokens),
+      cachedTokens: Math.round(cachedTokens),
+      cacheWriteTokens: Math.round(cacheWriteTokens),
+      cacheHitRate: totalInputTokens > 0 ? Number((cachedTokens / totalInputTokens).toFixed(4)) : 0,
+      prefixStableRate: prefixChecked > 0 ? Number(((prefixChecked - prefixMutations) / prefixChecked).toFixed(4)) : 0,
+      prefixMutations,
+      avgSystemPromptChars: Math.round(sysPromptStats.avg),
+      maxContextUtilization: Number(maxContextUtilization.toFixed(4)),
+      ttfbMs: summarizeNumbers(llmTtfbs),
+    },
+    compaction: {
+      count: compactionDurs.length,
+      totalCompactedMessages: Math.round(totalCompactedMessages),
+      totalSavedTokens: Math.round(totalSavedTokens),
+      taintCarriedCount,
+      latencyMs: summarizeNumbers(compactionDurs),
+    },
+    contextPrune: {
+      count: pruneCount,
+      totalSavedBytes: Math.round(totalSavedBytes),
+    },
+    recentSpans,
+  };
+}
+
 /** Read sanitized telemetry metrics from local rolling SQLite without ever touching plaintext/PII. */
 export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples = [], nowMs = Date.now() } = {}) {
   const clampedHours = Math.max(1, Math.min(168, Number.isFinite(windowHours) ? Math.round(windowHours) : 24));
-  const empty = {
-    ok: true,
-    dbAvailable: false,
-    windowHours: clampedHours,
-    totalSpans: 0,
-    turns: { count: 0, okRate: 0, latencyMs: summarizeNumbers([]), webTtftMs: summarizeNumbers(webTtftSamples) },
-    rag: {
-      count: 0,
-      hitRate: 0,
-      ftsUsedRate: 0,
-      rerankEligibleCount: 0,
-      rerankUsedCount: 0,
-      rerankUsedRate: 0,
-      rerankLatencyMs: summarizeNumbers([]),
-      top1Score: summarizeNumbers([]),
-      scoreBuckets: { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 },
-      latencyMs: summarizeNumbers([]),
-    },
-    documents: {
-      count: 0,
-      okCount: 0,
-      scannedCount: 0,
-      degradedCount: 0,
-      errorCount: 0,
-      byStatus: {},
-      pageCountAvg: 0,
-      latencyMs: summarizeNumbers([]),
-    },
-    tools: { total: 0, okRate: 0, taintBlocked: 0, byTool: {} },
-    tts: {
-      count: 0,
-      okRate: 0,
-      fallbackCount: 0,
-      cacheHits: 0,
-      cacheHitRate: 0,
-      circuitOpenCount: 0,
-      latencyMs: summarizeNumbers([]),
-      englishChars: { avg: 0, max: 0, minMarginTo900: null, minMarginTo1200: null },
-      byModel: {},
-    },
-    whatsapp: { count: 0, voiceAttachedRate: 0, fallbackCount: 0, latencyMs: summarizeNumbers([]) },
-    kvCache: {
-      llmCalls: 0,
-      totalInputTokens: 0,
-      cachedTokens: 0,
-      cacheWriteTokens: 0,
-      cacheHitRate: 0,
-      prefixStableRate: 0,
-      prefixMutations: 0,
-      avgSystemPromptChars: 0,
-      maxContextUtilization: 0,
-      ttfbMs: summarizeNumbers([]),
-    },
-    compaction: {
-      count: 0,
-      totalCompactedMessages: 0,
-      totalSavedTokens: 0,
-      taintCarriedCount: 0,
-      latencyMs: summarizeNumbers([]),
-    },
-    contextPrune: {
-      count: 0,
-      totalSavedBytes: 0,
-    },
-    recentSpans: [],
-  };
-
-  if (!dbPath || !existsSync(dbPath)) return empty;
+  if (!dbPath || !existsSync(dbPath)) {
+    return aggregateTelemetryRows([], { windowHours: clampedHours, webTtftSamples, dbAvailable: false });
+  }
 
   let db;
   try {
@@ -956,295 +1277,9 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
          LIMIT 5000`,
       )
       .all(since);
-
-    const turnDurs = [];
-    let turnOk = 0;
-    const ragDurs = [];
-    const ragScores = [];
-    const rerankDurs = [];
-    let ragHits = 0;
-    let ragFts = 0;
-    let rerankEligible = 0;
-    let rerankUsed = 0;
-    const scoreBuckets = { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 };
-
-    const docDurs = [];
-    const docPages = [];
-    let docOk = 0;
-    let docScanned = 0;
-    let docDegraded = 0;
-    let docError = 0;
-    const docByStatus = {};
-
-    let toolTotal = 0;
-    let toolOk = 0;
-    let taintBlocked = 0;
-    const byTool = {};
-
-    const ttsDurs = [];
-    let ttsOk = 0;
-    let ttsFallback = 0;
-    let ttsCacheHits = 0;
-    let ttsCircuitOpen = 0;
-    const ttsChars = [];
-    let minMarginTo900 = null;
-    let minMarginTo1200 = null;
-    const ttsByModel = {};
-
-    const waDurs = [];
-    let waVoiceAttached = 0;
-    let waFallback = 0;
-
-    let llmCalls = 0;
-    let totalInputTokens = 0;
-    let cachedTokens = 0;
-    let cacheWriteTokens = 0;
-    let prefixChecked = 0;
-    let prefixMutations = 0;
-    const sysPromptChars = [];
-    let maxContextUtilization = 0;
-    const llmTtfbs = [];
-
-    const compactionDurs = [];
-    let totalCompactedMessages = 0;
-    let totalSavedTokens = 0;
-    let taintCarriedCount = 0;
-
-    let pruneCount = 0;
-    let totalSavedBytes = 0;
-
-    const recentSpans = [];
-
-    for (const r of rows) {
-      let attrs = {};
-      try {
-        attrs = JSON.parse(String(r.attributes_json || '{}'));
-      } catch {
-        attrs = {};
-      }
-      const dur = Number(r.duration_ms || 0);
-      if (recentSpans.length < 20) {
-        recentSpans.push({
-          traceId: String(r.trace_id || '').slice(0, 12),
-          kind: String(r.kind || ''),
-          name: String(r.name || ''),
-          status: String(r.status || ''),
-          startTimeMs: Number(r.start_time_ms || 0),
-          durationMs: dur,
-          attributes: attrs,
-        });
-      }
-
-      if (r.kind === 'turn') {
-        turnDurs.push(dur);
-        if (r.status === 'ok') turnOk++;
-      } else if (r.kind === 'rag_recall') {
-        ragDurs.push(dur);
-        if (attrs.rerankEligible === true) {
-          rerankEligible++;
-          if (attrs.rerankUsed === true) rerankUsed++;
-        }
-        if (typeof attrs.rerankLatencyMs === 'number' && Number.isFinite(attrs.rerankLatencyMs) && attrs.rerankLatencyMs >= 0) {
-          rerankDurs.push(attrs.rerankLatencyMs);
-        }
-        if (Number(attrs.hitCount || 0) > 0) {
-          ragHits++;
-          if (attrs.ftsUsed === true) ragFts++;
-          if (typeof attrs.top1Score === 'number') {
-            const sc = attrs.top1Score;
-            ragScores.push(sc);
-            if (sc < 0.46) scoreBuckets['<0.46']++;
-            else if (sc < 0.55) scoreBuckets['0.46-0.55']++;
-            else if (sc < 0.65) scoreBuckets['0.55-0.65']++;
-            else scoreBuckets['>=0.65']++;
-          }
-        }
-        // Also fold rag_recall into tool summary for a single unified tool view.
-        const tName = String(attrs.toolName || 'saul_recall');
-        byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
-        byTool[tName].total++;
-        toolTotal++;
-        if (r.status === 'ok') {
-          byTool[tName].ok++;
-          toolOk++;
-        } else if (r.status === 'refused') byTool[tName].refused++;
-        else byTool[tName].error++;
-      } else if (r.kind === 'tool_call') {
-        const tName = String(attrs.toolName || r.name || 'unknown');
-        byTool[tName] ??= { total: 0, ok: 0, error: 0, refused: 0 };
-        byTool[tName].total++;
-        toolTotal++;
-        if (r.status === 'ok') {
-          byTool[tName].ok++;
-          toolOk++;
-        } else if (r.status === 'refused') byTool[tName].refused++;
-        else byTool[tName].error++;
-        if (attrs.taintBlocked === true) taintBlocked++;
-      } else if (r.kind === 'tts_synth') {
-        ttsDurs.push(dur);
-        if (r.status === 'ok') ttsOk++;
-        else ttsFallback++;
-        if (attrs.cacheHit === true) ttsCacheHits++;
-        if (attrs.circuitOpen === true) ttsCircuitOpen++;
-        if (typeof attrs.providerModel === 'string' && attrs.providerModel) {
-          ttsByModel[attrs.providerModel] = (ttsByModel[attrs.providerModel] || 0) + 1;
-        }
-        if (typeof attrs.englishChars === 'number' && attrs.englishChars > 0) {
-          ttsChars.push(attrs.englishChars);
-        }
-        if (typeof attrs.marginTo900 === 'number') {
-          minMarginTo900 = minMarginTo900 === null ? attrs.marginTo900 : Math.min(minMarginTo900, attrs.marginTo900);
-        }
-        if (typeof attrs.marginTo1200 === 'number') {
-          minMarginTo1200 = minMarginTo1200 === null ? attrs.marginTo1200 : Math.min(minMarginTo1200, attrs.marginTo1200);
-        }
-      } else if (r.kind === 'whatsapp_delivery') {
-        waDurs.push(dur);
-        if (attrs.attachedVoice === true) waVoiceAttached++;
-        if (r.status === 'fallback') waFallback++;
-      } else if (r.kind === 'llm_call') {
-        llmCalls++;
-        const pTok = Number(attrs.promptTokens || 0);
-        if (Number.isFinite(pTok) && pTok > 0) totalInputTokens += pTok;
-        const cTok = Number(attrs.cachedTokens || 0);
-        if (Number.isFinite(cTok) && cTok > 0) cachedTokens += cTok;
-        const cwTok = Number(attrs.cacheWriteTokens || 0);
-        if (Number.isFinite(cwTok) && cwTok > 0) cacheWriteTokens += cwTok;
-        if (typeof attrs.prefixChanged === 'boolean') {
-          prefixChecked++;
-          if (attrs.prefixChanged) prefixMutations++;
-        }
-        if (typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars) && attrs.systemPromptChars > 0) {
-          sysPromptChars.push(attrs.systemPromptChars);
-        }
-        if (typeof attrs.contextUtilization === 'number' && Number.isFinite(attrs.contextUtilization)) {
-          maxContextUtilization = Math.max(maxContextUtilization, attrs.contextUtilization);
-        }
-        if (typeof attrs.ttfbMs === 'number' && Number.isFinite(attrs.ttfbMs) && attrs.ttfbMs >= 0) {
-          llmTtfbs.push(attrs.ttfbMs);
-        }
-      } else if (r.kind === 'compaction') {
-        compactionDurs.push(dur);
-        const cmpMsgs = Number(attrs.compactedCount || 0);
-        if (Number.isFinite(cmpMsgs) && cmpMsgs > 0) totalCompactedMessages += cmpMsgs;
-        const savedTok = Number(attrs.savedTokens || 0);
-        if (Number.isFinite(savedTok) && savedTok > 0) totalSavedTokens += savedTok;
-        if (attrs.taintCarried === true) taintCarriedCount++;
-      } else if (r.kind === 'context_prune') {
-        pruneCount++;
-        const savedB = Number(attrs.savedBytes || 0);
-        if (Number.isFinite(savedB) && savedB > 0) totalSavedBytes += savedB;
-      } else if (r.kind === 'document_parse') {
-        docDurs.push(dur);
-        const st = String(attrs.docStatus || r.status || 'unknown');
-        docByStatus[st] = (docByStatus[st] || 0) + 1;
-        if (st === 'ok') docOk++;
-        else if (st === 'scanned_pdf') {
-          docScanned++;
-          docDegraded++;
-        } else if (st === 'encrypted_pdf' || st === 'empty' || st === 'too_large' || st === 'timeout' || st === 'unsupported_format') {
-          docDegraded++;
-        } else {
-          docError++;
-        }
-        if (typeof attrs.pageCount === 'number' && Number.isFinite(attrs.pageCount) && attrs.pageCount >= 0) {
-          docPages.push(attrs.pageCount);
-        }
-      }
-    }
-
-    const ttsCharStats = summarizeNumbers(ttsChars);
-    const sysPromptStats = summarizeNumbers(sysPromptChars);
-    return {
-      ok: true,
-      dbAvailable: true,
-      windowHours: clampedHours,
-      totalSpans: rows.length,
-      turns: {
-        count: turnDurs.length,
-        okRate: turnDurs.length ? Number((turnOk / turnDurs.length).toFixed(4)) : 0,
-        latencyMs: summarizeNumbers(turnDurs),
-        webTtftMs: summarizeNumbers(webTtftSamples),
-      },
-      rag: {
-        count: ragDurs.length,
-        hitRate: ragDurs.length ? Number((ragHits / ragDurs.length).toFixed(4)) : 0,
-        ftsUsedRate: ragHits ? Number((ragFts / ragHits).toFixed(4)) : 0,
-        rerankEligibleCount: rerankEligible,
-        rerankUsedCount: rerankUsed,
-        rerankUsedRate: rerankEligible ? Number((rerankUsed / rerankEligible).toFixed(4)) : 0,
-        rerankLatencyMs: summarizeNumbers(rerankDurs),
-        top1Score: summarizeNumbers(ragScores),
-        scoreBuckets,
-        latencyMs: summarizeNumbers(ragDurs),
-      },
-      documents: {
-        count: docDurs.length,
-        okCount: docOk,
-        scannedCount: docScanned,
-        degradedCount: docDegraded,
-        errorCount: docError,
-        byStatus: docByStatus,
-        pageCountAvg: docPages.length
-          ? Number((docPages.reduce((acc, v) => acc + v, 0) / docPages.length).toFixed(2))
-          : 0,
-        latencyMs: summarizeNumbers(docDurs),
-      },
-      tools: {
-        total: toolTotal,
-        okRate: toolTotal ? Number((toolOk / toolTotal).toFixed(4)) : 0,
-        taintBlocked,
-        byTool,
-      },
-      tts: {
-        count: ttsDurs.length,
-        okRate: ttsDurs.length ? Number((ttsOk / ttsDurs.length).toFixed(4)) : 0,
-        fallbackCount: ttsFallback,
-        cacheHits: ttsCacheHits,
-        cacheHitRate: ttsOk ? Number((ttsCacheHits / ttsOk).toFixed(4)) : 0,
-        circuitOpenCount: ttsCircuitOpen,
-        latencyMs: summarizeNumbers(ttsDurs),
-        englishChars: {
-          avg: ttsCharStats.avg,
-          max: ttsCharStats.max,
-          minMarginTo900,
-          minMarginTo1200,
-        },
-        byModel: ttsByModel,
-      },
-      whatsapp: {
-        count: waDurs.length,
-        voiceAttachedRate: waDurs.length ? Number((waVoiceAttached / waDurs.length).toFixed(4)) : 0,
-        fallbackCount: waFallback,
-        latencyMs: summarizeNumbers(waDurs),
-      },
-      kvCache: {
-        llmCalls,
-        totalInputTokens: Math.round(totalInputTokens),
-        cachedTokens: Math.round(cachedTokens),
-        cacheWriteTokens: Math.round(cacheWriteTokens),
-        cacheHitRate: totalInputTokens > 0 ? Number((cachedTokens / totalInputTokens).toFixed(4)) : 0,
-        prefixStableRate: prefixChecked > 0 ? Number(((prefixChecked - prefixMutations) / prefixChecked).toFixed(4)) : 0,
-        prefixMutations,
-        avgSystemPromptChars: Math.round(sysPromptStats.avg),
-        maxContextUtilization: Number(maxContextUtilization.toFixed(4)),
-        ttfbMs: summarizeNumbers(llmTtfbs),
-      },
-      compaction: {
-        count: compactionDurs.length,
-        totalCompactedMessages: Math.round(totalCompactedMessages),
-        totalSavedTokens: Math.round(totalSavedTokens),
-        taintCarriedCount,
-        latencyMs: summarizeNumbers(compactionDurs),
-      },
-      contextPrune: {
-        count: pruneCount,
-        totalSavedBytes: Math.round(totalSavedBytes),
-      },
-      recentSpans,
-    };
+    return aggregateTelemetryRows(rows, { windowHours: clampedHours, webTtftSamples, dbAvailable: true });
   } catch {
-    return empty;
+    return aggregateTelemetryRows([], { windowHours: clampedHours, webTtftSamples, dbAvailable: false });
   } finally {
     try {
       db?.close();
@@ -1252,6 +1287,59 @@ export function readTelemetryMetrics(dbPath, { windowHours = 24, webTtftSamples 
       /* ignore */
     }
   }
+}
+
+let cachedPgRuntimePromise;
+async function loadPgRuntime() {
+  cachedPgRuntimePromise ??= import(pathToFileURL(join(REPO_ROOT, 'plugins', 'saul', 'dist', 'approvals-runtime.js')).href);
+  return await cachedPgRuntimePromise;
+}
+
+async function getActivePgTelemetryStore(config) {
+  if (config.pgTelemetryStore) return config.pgTelemetryStore;
+  if (config.getDbBackend() !== 'postgres') return null;
+  const databaseUrl = config.getDatabaseUrl();
+  if (!databaseUrl) return null;
+  if (config._pgTelemetryStore && config._pgTelemetryUrl === databaseUrl) {
+    return config._pgTelemetryStore;
+  }
+  const mod = await loadPgRuntime();
+  const validated = mod.resolveDatabaseUrl(databaseUrl, process.env, { defaultHost: '127.0.0.1' });
+  if (!validated) return null;
+  config._pgTelemetryStore = new mod.PgTelemetryStore({ databaseUrl: validated });
+  config._pgTelemetryUrl = databaseUrl;
+  return config._pgTelemetryStore;
+}
+
+async function getActivePgApprovalStore(config) {
+  if (config.pgApprovalStore) return config.pgApprovalStore;
+  if (config.getDbBackend() !== 'postgres') return null;
+  const databaseUrl = config.getDatabaseUrl();
+  if (!databaseUrl) return null;
+  if (config._pgApprovalStore && config._pgApprovalUrl === databaseUrl) {
+    return config._pgApprovalStore;
+  }
+  const mod = await loadPgRuntime();
+  const validated = mod.resolveDatabaseUrl(databaseUrl, process.env, { defaultHost: '127.0.0.1' });
+  if (!validated) return null;
+  config._pgApprovalStore = new mod.PgApprovalStore({ databaseUrl: validated });
+  config._pgApprovalUrl = databaseUrl;
+  return config._pgApprovalStore;
+}
+
+export async function readTelemetryMetricsAsync(config, { windowHours = 24, webTtftSamples = [], nowMs = Date.now() } = {}) {
+  const clampedHours = Math.max(1, Math.min(168, Number.isFinite(windowHours) ? Math.round(windowHours) : 24));
+  try {
+    const pgStore = await getActivePgTelemetryStore(config);
+    if (pgStore) {
+      const since = nowMs - clampedHours * 3_600_000;
+      const rows = await pgStore.querySince(since, 5000);
+      return aggregateTelemetryRows(rows, { windowHours: clampedHours, webTtftSamples, dbAvailable: true });
+    }
+  } catch {
+    return aggregateTelemetryRows([], { windowHours: clampedHours, webTtftSamples, dbAvailable: false });
+  }
+  return readTelemetryMetrics(config.telemetryDbPath, { windowHours: clampedHours, webTtftSamples, nowMs });
 }
 
 /* ---------------- HITL approvals ---------------- */
@@ -1354,6 +1442,24 @@ function hasApprovalsTable(db) {
 }
 
 function sanitizeApprovalRow(row) {
+  if ('chatKind' in row) {
+    return {
+      id: String(row.id),
+      status: String(row.status),
+      chatKind: String(row.chatKind),
+      ownerRequired: Boolean(row.ownerRequired),
+      taintSource: String(row.taintSource),
+      scope: String(row.scope),
+      action: String(row.action),
+      preview: String(row.preview),
+      createdAt: Number(row.createdAt),
+      expiresAt: Number(row.expiresAt),
+      decidedAt: row.decidedAt == null ? null : Number(row.decidedAt),
+      decisionChannel: row.decisionChannel == null ? null : String(row.decisionChannel),
+      resumedAt: row.resumedAt == null ? null : Number(row.resumedAt),
+      resultSummary: row.resultSummary == null ? null : String(row.resultSummary),
+    };
+  }
   return {
     id: String(row.id),
     status: String(row.status),
@@ -1372,7 +1478,7 @@ function sanitizeApprovalRow(row) {
   };
 }
 
-function handleListApprovals(req, res, url, config) {
+async function handleListApprovals(req, res, url, config) {
   const auth = authorizeApprovalRequest(req, config);
   if (!auth.ok) return sendError(res, auth.status, auth.code, auth.message);
 
@@ -1380,6 +1486,26 @@ function handleListApprovals(req, res, url, config) {
   const statusFilter = statusParam === 'all' ? 'all' : 'pending';
   const rawLimit = Number(url.searchParams.get('limit') ?? 20);
   const limit = Math.max(1, Math.min(50, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 20));
+
+  try {
+    const pgStore = await getActivePgApprovalStore(config);
+    if (pgStore) {
+      const now = config.now();
+      const items = await pgStore.list({ status: statusFilter, limit, nowMs: now });
+      const pendingCount = await pgStore.countPending(now);
+      return send(res, 200, {
+        ok: true,
+        available: true,
+        items: items.map(sanitizeApprovalRow),
+        pendingCount,
+      });
+    }
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '无法读取审批卷宗库。', {
+      detail: redact(err?.message ?? err, [config.getToken(), config.getDatabaseUrl()]),
+    });
+  }
+
   const dbPath = config.approvalDbPath;
 
   if (!dbPath || !existsSync(dbPath)) {
@@ -1432,6 +1558,82 @@ async function handleApproveById(req, res, rawId, config) {
     return sendError(res, 400, 'invalid_approval_id', '审批编号必须为 SA- 加 5~8 位字母数字。');
   }
   const id = idDecoded.toUpperCase();
+
+  let pgStore = null;
+  try {
+    pgStore = await getActivePgApprovalStore(config);
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '审批事务失败。', {
+      detail: redact(err?.message ?? err, [config.getToken(), config.getDatabaseUrl()]),
+    });
+  }
+
+  if (pgStore) {
+    const now = config.now();
+    let decision;
+    try {
+      decision = await pgStore.decide({
+        id,
+        decision: 'approved',
+        decidedBy: auth.actor,
+        channel: 'web_ui',
+        nowMs: now,
+      });
+    } catch (err) {
+      return sendError(res, 500, 'approvals_db_error', '审批事务失败。', {
+        detail: redact(err?.message ?? err, [config.getToken(), config.getDatabaseUrl()]),
+      });
+    }
+    if (!decision.ok) {
+      if (decision.reason === 'not_found') {
+        return sendError(res, 404, 'approval_not_found', `未找到审批单 ${id}。`);
+      }
+      if (decision.reason === 'payload_hash_mismatch') {
+        return send(res, 409, {
+          ok: false,
+          error: { code: 'payload_hash_mismatch', message: '审批内容哈希校验失败，已拒绝执行。' },
+          approval: decision.record ? sanitizeApprovalRow(decision.record) : null,
+        });
+      }
+      return send(res, 409, {
+        ok: false,
+        error: { code: 'already_decided_or_expired', message: `审批单 ${id} 已被处理或已过期。` },
+        approval: decision.record ? sanitizeApprovalRow(decision.record) : null,
+      });
+    }
+
+    let resumeResult;
+    try {
+      resumeResult = await config.resumeApproval(decision.record);
+    } catch (err) {
+      resumeResult = { ok: false, error: 'resume_threw', message: String(err?.message ?? err).slice(0, 200) };
+    }
+
+    const finishedAt = config.now();
+    const ok = Boolean(resumeResult && resumeResult.ok === true);
+    const summary = ok
+      ? String(resumeResult.summary ?? resumeResult.resultSummary ?? 'resumed').slice(0, 240)
+      : String(resumeResult?.error ?? resumeResult?.message ?? 'resume_failed').slice(0, 240);
+
+    const updated = ok
+      ? (await pgStore.markResumed(id, summary, finishedAt)) ?? decision.record
+      : (await pgStore.markResumeFailed(id, summary, finishedAt)) ?? decision.record;
+
+    if (!ok) {
+      const safeMsg = redact(resumeResult?.message ?? summary, [config.getToken(), config.getDatabaseUrl()]);
+      return send(res, 422, {
+        ok: false,
+        error: { code: 'resume_failed', message: safeMsg || '审批已记录，但续写执行失败。' },
+        approval: sanitizeApprovalRow(updated),
+      });
+    }
+    return send(res, 200, {
+      ok: true,
+      approval: sanitizeApprovalRow(updated),
+      resume: { ok: true, summary: redact(summary, [config.getToken(), config.getDatabaseUrl()]) },
+    });
+  }
+
   const dbPath = config.approvalDbPath;
   if (!dbPath || !existsSync(dbPath)) {
     return sendError(res, 404, 'approval_not_found', '审批库尚未初始化，未找到该审批单。');
@@ -1538,7 +1740,7 @@ async function handleApproveById(req, res, rawId, config) {
   });
 }
 
-function handleRejectById(req, res, rawId, config) {
+async function handleRejectById(req, res, rawId, config) {
   const auth = authorizeApprovalRequest(req, config);
   if (!auth.ok) return sendError(res, auth.status, auth.code, auth.message);
 
@@ -1552,6 +1754,35 @@ function handleRejectById(req, res, rawId, config) {
     return sendError(res, 400, 'invalid_approval_id', '审批编号必须为 SA- 加 5~8 位字母数字。');
   }
   const id = idDecoded.toUpperCase();
+
+  try {
+    const pgStore = await getActivePgApprovalStore(config);
+    if (pgStore) {
+      const decision = await pgStore.decide({
+        id,
+        decision: 'rejected',
+        decidedBy: auth.actor,
+        channel: 'web_ui',
+        nowMs: config.now(),
+      });
+      if (!decision.ok) {
+        if (decision.reason === 'not_found') {
+          return sendError(res, 404, 'approval_not_found', `未找到审批单 ${id}。`);
+        }
+        return send(res, 409, {
+          ok: false,
+          error: { code: 'already_decided_or_expired', message: `审批单 ${id} 已被处理或已过期。` },
+          approval: decision.record ? sanitizeApprovalRow(decision.record) : null,
+        });
+      }
+      return send(res, 200, { ok: true, approval: sanitizeApprovalRow(decision.record) });
+    }
+  } catch (err) {
+    return sendError(res, 500, 'approvals_db_error', '拒绝审批失败。', {
+      detail: redact(err?.message ?? err, [config.getToken(), config.getDatabaseUrl()]),
+    });
+  }
+
   const dbPath = config.approvalDbPath;
   if (!dbPath || !existsSync(dbPath)) {
     return sendError(res, 404, 'approval_not_found', '审批库尚未初始化，未找到该审批单。');
@@ -1613,7 +1844,7 @@ export function createSaulWebServer(options = {}) {
         if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');
         if (!isSameOrigin(req)) return sendError(res, 403, 'cross_origin_forbidden', '跨站请求被拒绝。');
         const hours = Number(url.searchParams.get('hours') ?? 24);
-        const metrics = readTelemetryMetrics(config.telemetryDbPath, {
+        const metrics = await readTelemetryMetricsAsync(config, {
           windowHours: Number.isFinite(hours) ? hours : 24,
           webTtftSamples: config._webTtftSamples,
         });
@@ -1621,7 +1852,7 @@ export function createSaulWebServer(options = {}) {
       }
       if (pathname === '/api/approvals') {
         if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'GET only');
-        return handleListApprovals(req, res, url, config);
+        return await handleListApprovals(req, res, url, config);
       }
       const approveMatch = APPROVAL_APPROVE_RE.exec(pathname);
       if (approveMatch) {
@@ -1631,7 +1862,7 @@ export function createSaulWebServer(options = {}) {
       const rejectMatch = APPROVAL_REJECT_RE.exec(pathname);
       if (rejectMatch) {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only');
-        return handleRejectById(req, res, rejectMatch[1], config);
+        return await handleRejectById(req, res, rejectMatch[1], config);
       }
       if (pathname === '/api/chat') {
         if (req.method !== 'POST') return sendError(res, 405, 'method_not_allowed', 'POST only', {});
@@ -1668,6 +1899,10 @@ export function createSaulWebServer(options = {}) {
       if (!res.headersSent) sendError(res, 500, 'internal_error', '律所后台出了点状况，但客户永远是对的。请重试。');
       else res.end();
     }
+  });
+  server.on('close', () => {
+    void config._pgTelemetryStore?.close?.().catch(() => {});
+    void config._pgApprovalStore?.close?.().catch(() => {});
   });
   server.saulConfig = config;
   return server;

@@ -319,6 +319,11 @@ export async function init(model, { root = ROOT, randomFn = random } = {}) {
       SAUL_WHATSAPP_PASSIVE_GROUP_REACTION: '0',
       SAUL_WHATSAPP_BLOCKED_SENDERS: '',
       SAUL_APPROVAL_TTL_MS: '900000',
+      SAUL_DB_BACKEND: 'postgres',
+      SAUL_POSTGRES_PORT: '54329',
+      SAUL_POSTGRES_USER: 'saul',
+      SAUL_POSTGRES_DB: 'saul',
+      SAUL_POSTGRES_PASSWORD: randomFn(),
     };
     await writeNew(
       env,

@@ -112,6 +112,13 @@
         "minimum": 10000,
         "maximum": 86400000
       },
+      "dbBackend": {
+        "type": "string",
+        "enum": [
+          "sqlite",
+          "postgres"
+        ]
+      },
       "toolResultPruneEnabled": {
         "type": "boolean"
       },

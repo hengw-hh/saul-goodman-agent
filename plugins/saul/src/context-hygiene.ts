@@ -134,6 +134,7 @@ const GOOGLE_KEY_RE = /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{16,}/gu;
 const AQ_KEY_RE = /(?<![A-Za-z0-9])AQ\.[A-Za-z0-9._-]{16,}/gu;
 const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/giu;
 const URL_SECRET_PARAM_RE = /([?&](?:api_key|apikey|token|access_token|key)=)([^&\s"'<>\\]+)/giu;
+const PG_URI_RE = /(postgres(?:ql)?:\/\/)([^@\s/"'<>\\]+)@/giu;
 
 function redactSecrets(text: string): { text: string; redacted: boolean } {
   let out = text;
@@ -144,6 +145,7 @@ function redactSecrets(text: string): { text: string; redacted: boolean } {
   out = out.replace(AQ_KEY_RE, '[REDACTED]');
   out = out.replace(BEARER_RE, '$1[REDACTED]');
   out = out.replace(URL_SECRET_PARAM_RE, '$1[REDACTED]');
+  out = out.replace(PG_URI_RE, '$1[REDACTED]@');
   return { text: out, redacted: out !== text };
 }
 

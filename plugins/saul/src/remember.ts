@@ -27,11 +27,18 @@ import {
   type ProvenanceMarker,
   type RememberResult,
 } from './memory-store.js';
+import { PgApprovalStore, type AnyApprovalStore } from './pg-approval-store.js';
+import {
+  resolveDatabaseBackend,
+  resolveDatabaseUrl,
+  type DatabaseBackend,
+} from './pg-client.js';
 import { resolveRagMcpConfig } from './rag-mcp-client.js';
 import {
   archiveColdMemories,
   forgetColdMemoriesAsync,
   groupRagNamespace,
+  isPgRagConfigured,
   type RagRuntimeConfig,
 } from './rag-runtime.js';
 import { saulTelemetry } from './telemetry.js';
@@ -338,9 +345,11 @@ export interface RememberDependencies {
   timezoneOffsetHours?: number;
   ragConfig?: RagRuntimeConfig;
   env?: NodeJS.ProcessEnv;
-  approvalStore?: SaulApprovalStore;
+  approvalStore?: AnyApprovalStore;
   approvalDbPath?: string;
   approvalTtlMs?: number;
+  dbBackend?: DatabaseBackend;
+  databaseUrl?: string;
   whatsappAllowFrom?: readonly string[];
   parseShortcut?: ShortcutParserLike;
   checkOwnerApprover?: OwnerApproverCheckLike;
@@ -379,10 +388,23 @@ function resolveApprovalTtlMs(dependencies: RememberDependencies): number {
   return clampApprovalTtlMs(Number.isFinite(parsed) ? parsed : undefined);
 }
 
-const sharedStores = new Map<string, SaulApprovalStore>();
+const sharedStores = new Map<string, AnyApprovalStore>();
 
-function getOrOpenApprovalStore(dependencies: RememberDependencies): SaulApprovalStore | undefined {
+function getOrOpenApprovalStore(dependencies: RememberDependencies): AnyApprovalStore | undefined {
   if (dependencies.approvalStore) return dependencies.approvalStore;
+  const env = dependencies.env ?? process.env;
+  if (resolveDatabaseBackend(dependencies.dbBackend, env) === 'postgres') {
+    const databaseUrl = resolveDatabaseUrl(dependencies.databaseUrl, env);
+    if (databaseUrl) {
+      const key = `pg:${createHash('sha256').update(databaseUrl).digest('hex').slice(0, 16)}`;
+      let store = sharedStores.get(key);
+      if (!store) {
+        store = new PgApprovalStore({ databaseUrl, defaultTtlMs: resolveApprovalTtlMs(dependencies) });
+        sharedStores.set(key, store);
+      }
+      return store;
+    }
+  }
   const dbPath = resolveApprovalDbPath(dependencies);
   if (!dbPath) return undefined;
   let store = sharedStores.get(dbPath);
@@ -457,7 +479,7 @@ export async function runRemember(
         const nowDate = dependencies.now ? dependencies.now() : new Date();
         const taintSource = registry.getTaintSource(context.sessionKey);
         const relativePath = isGroup ? groupMemoryRelativePath(context.sessionKey) : null;
-        const { record, deduplicated } = store.createPending({
+        const { record, deduplicated } = await store.createPending({
           sessionKey: context.sessionKey,
           chatKind: kind,
           taintSource,
@@ -555,12 +577,16 @@ export async function runRemember(
     markProvenance,
   });
 
-  // Bridge evicted hot bullets & forget actions to isolated cold memory (MCP or SQLite, best-effort).
+  // Bridge evicted hot bullets & forget actions to isolated cold memory (MCP, PostgreSQL/pgvector, or SQLite, best-effort).
   const ragConfig = dependencies.ragConfig ?? {};
-  const mcpCfg = resolveRagMcpConfig(ragConfig, dependencies.env ?? process.env);
+  const effectiveEnv = dependencies.env ?? process.env;
+  const mcpCfg = resolveRagMcpConfig(ragConfig, effectiveEnv);
   const ragDbPath =
     ragConfig.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
-  const coldEnabled = mcpCfg.backend === 'mcp' ? Boolean(mcpCfg.url) : Boolean(ragDbPath);
+  const coldEnabled =
+    mcpCfg.backend === 'mcp'
+      ? Boolean(mcpCfg.url)
+      : Boolean(isPgRagConfigured(ragConfig, effectiveEnv) || ragDbPath);
   const coldNamespace =
     isGroup && context.sessionKey
       ? groupRagNamespace(context.sessionKey)
@@ -749,7 +775,7 @@ export async function handleApprovalShortcutCommand(
 
   const nowDate = dependencies.now ? dependencies.now() : new Date();
   const nowMs = nowDate.getTime();
-  const existing = store.getById(parsed.approvalId, nowMs);
+  const existing = await store.getById(parsed.approvalId, nowMs);
   if (!existing) {
     saulTelemetry.recordSpan({
       kind: 'hitl_approval',
@@ -903,7 +929,7 @@ export async function handleApprovalShortcutCommand(
   }
 
   const decision = parsed.action === 'reject' ? 'rejected' : 'cancelled';
-  const decided = store.decide({
+  const decided = await store.decide({
     id: existing.id,
     decision,
     decidedBy: actorIdentity,

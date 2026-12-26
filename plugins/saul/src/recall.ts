@@ -9,6 +9,7 @@ import { saulTelemetry } from './telemetry.js';
 import { resolveRagMcpConfig } from './rag-mcp-client.js';
 import {
   DEFAULT_RAG_TOP_K,
+  isPgRagConfigured,
   MAX_RAG_TOP_K,
   resolveAllowedNamespaces,
   searchRagDatabase,
@@ -70,13 +71,15 @@ export async function runRecall(
     return { ok: false, status: 'refused', message: '检索关键词不能为空。' };
   }
   const ragConfig = dependencies.ragConfig ?? {};
-  const mcpCfg = resolveRagMcpConfig(ragConfig, dependencies.env ?? process.env);
+  const effectiveEnv = dependencies.env ?? process.env;
+  const mcpCfg = resolveRagMcpConfig(ragConfig, effectiveEnv);
   const dbPath = ragConfig.dbPath ?? dependencies.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+  const pgConfigured = isPgRagConfigured(ragConfig, effectiveEnv);
   if (mcpCfg.backend === 'mcp') {
     if (!mcpCfg.url) {
       return { ok: false, status: 'unavailable', message: '已启用 MCP RAG 后端但未配置 ragMcpUrl。' };
     }
-  } else if (!dbPath) {
+  } else if (!pgConfigured && !dbPath) {
     return { ok: false, status: 'unavailable', message: '未配置 RAG 检索库路径。' };
   }
 
