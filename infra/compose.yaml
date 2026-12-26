@@ -58,6 +58,38 @@ services:
     cap_drop: [NET_RAW, NET_ADMIN]
     security_opt: ["no-new-privileges:true"]
 
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    init: true
+    environment:
+      POSTGRES_USER: ${SAUL_POSTGRES_USER:-saul}
+      POSTGRES_DB: ${SAUL_POSTGRES_DB:-saul}
+      POSTGRES_PASSWORD: ${SAUL_POSTGRES_PASSWORD:?Run node scripts/init-saul.mjs or set SAUL_POSTGRES_PASSWORD in infra/.env}
+      TZ: ${TIMEZONE:-Asia/Shanghai}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=64MB"
+      - "-c"
+      - "max_connections=30"
+      - "-c"
+      - "max_wal_size=256MB"
+    ports:
+      - "127.0.0.1:${SAUL_POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - saul-postgres-data:/var/lib/postgresql/data
+    networks: [saul-backend]
+    mem_limit: 256m
+    cap_drop: [NET_RAW, NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SAUL_POSTGRES_USER:-saul} -d ${SAUL_POSTGRES_DB:-saul}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
   openclaw:
     build:
       context: ..
@@ -67,6 +99,8 @@ services:
     depends_on:
       nine-router:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     command: ["node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"]
     environment:
       HOME: /home/node
@@ -74,6 +108,12 @@ services:
       OPENCLAW_CONFIG_PATH: /home/node/.openclaw/openclaw.json
       OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?Run node scripts/init-saul.mjs first}
       SAUL_9ROUTER_API_KEY: ${SAUL_9ROUTER_API_KEY:-}
+      SAUL_DB_BACKEND: ${SAUL_DB_BACKEND:-postgres}
+      SAUL_POSTGRES_HOST: postgres
+      SAUL_POSTGRES_PORT: "5432"
+      SAUL_POSTGRES_USER: ${SAUL_POSTGRES_USER:-saul}
+      SAUL_POSTGRES_DB: ${SAUL_POSTGRES_DB:-saul}
+      SAUL_POSTGRES_PASSWORD: ${SAUL_POSTGRES_PASSWORD:?Run node scripts/init-saul.mjs or set SAUL_POSTGRES_PASSWORD in infra/.env}
       SAUL_RAG_DB_PATH: /home/node/.openclaw/rag/saul-rag.sqlite
       SAUL_TELEMETRY_DB_PATH: /home/node/.openclaw/telemetry/saul-telemetry.sqlite
       SAUL_APPROVAL_DB_PATH: /home/node/.openclaw/approvals/saul-approvals.sqlite
@@ -123,6 +163,7 @@ services:
 volumes:
   saul-nine-router-data:
   saul-openclaw-state:
+  saul-postgres-data:
 
 networks:
   saul-backend:

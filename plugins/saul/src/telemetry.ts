@@ -3,6 +3,12 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+import {
+  resolveDatabaseBackend,
+  resolveDatabaseUrl,
+  type DatabaseBackend,
+} from './pg-client.js';
+import { PgTelemetryStore } from './pg-telemetry-store.js';
 import { chatKind, turnTrust, type TurnTrustRegistry } from './remember.js';
 
 export type TelemetrySpanKind =
@@ -37,6 +43,9 @@ export interface TelemetrySpanRecord {
 
 export interface SaulTelemetryOptions {
   dbPath?: string;
+  dbBackend?: DatabaseBackend;
+  databaseUrl?: string;
+  pgStore?: PgTelemetryStore;
   otlpEndpoint?: string;
   retentionDays?: number;
   maxRows?: number;
@@ -157,7 +166,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
 ]);
 
 const SENSITIVE_VALUE_RE =
-  /(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.[A-Za-z0-9._-]{16,}|Bearer\s+\S+|\+?\d{10,15}|-----BEGIN|(?:^|[\s=:("'\[])(?:\/(?:Users|home|etc|var|tmp|root)\/|[A-Za-z]:\\))/iu;
+  /(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.[A-Za-z0-9._-]{16,}|Bearer\s+\S+|postgres(?:ql)?:\/\/[^@\s]+@|\+?\d{10,15}|-----BEGIN|(?:^|[\s=:("'\[])(?:\/(?:Users|home|etc|var|tmp|root)\/|[A-Za-z]:\\))/iu;
 
 function canonicalSerialize(value: unknown, seen = new WeakSet<object>()): string {
   if (typeof value === 'string') return value;
@@ -345,6 +354,9 @@ function trimBoundedMap<V>(map: Map<string, V>, max: number, isExpired?: (v: V) 
 
 export class SaulTelemetry {
   private dbPath: string | undefined;
+  private dbBackend: DatabaseBackend | undefined;
+  private databaseUrl: string | undefined;
+  private envOverride: NodeJS.ProcessEnv | undefined;
   private otlpEndpoint: string | undefined;
   private retentionDays: number;
   private maxRows: number;
@@ -355,7 +367,12 @@ export class SaulTelemetry {
 
   private db: DatabaseSync | null = null;
   private dbInitFailed = false;
+  private pgStore: PgTelemetryStore | null = null;
+  private ownsPgStore = false;
+  private pgInitFailed = false;
+  private pgFlushChain: Promise<void> = Promise.resolve();
   private writeCount = 0;
+  private pgWriteCount = 0;
   private readonly queue: TelemetrySpanRecord[] = [];
   private drainScheduled = false;
   private readonly activeTurns = new Map<string, ActiveTurn>();
@@ -366,7 +383,12 @@ export class SaulTelemetry {
 
   constructor(options: SaulTelemetryOptions = {}) {
     const env = options.env ?? process.env;
+    this.envOverride = options.env;
     this.dbPath = (options.dbPath ?? env.SAUL_TELEMETRY_DB_PATH?.trim()) || undefined;
+    this.dbBackend = options.dbBackend;
+    this.databaseUrl = options.databaseUrl?.trim() || undefined;
+    this.pgStore = options.pgStore ?? null;
+    this.ownsPgStore = false;
     this.otlpEndpoint = (options.otlpEndpoint ?? env.SAUL_OTLP_ENDPOINT?.trim()) || undefined;
     this.retentionDays = options.retentionDays ?? DEFAULT_RETENTION_DAYS;
     this.maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
@@ -379,10 +401,17 @@ export class SaulTelemetry {
   configure(options: SaulTelemetryOptions): void {
     this.close();
     const env = options.env ?? process.env;
+    if ('env' in options) this.envOverride = options.env;
     if ('dbPath' in options) {
       this.dbPath = options.dbPath?.trim() || undefined;
     } else if (!this.dbPath && env.SAUL_TELEMETRY_DB_PATH?.trim()) {
       this.dbPath = env.SAUL_TELEMETRY_DB_PATH.trim();
+    }
+    if ('dbBackend' in options) this.dbBackend = options.dbBackend;
+    if ('databaseUrl' in options) this.databaseUrl = options.databaseUrl?.trim() || undefined;
+    if ('pgStore' in options) {
+      this.pgStore = options.pgStore ?? null;
+      this.ownsPgStore = false;
     }
     if ('otlpEndpoint' in options) {
       this.otlpEndpoint = options.otlpEndpoint?.trim() || undefined;
@@ -396,20 +425,28 @@ export class SaulTelemetry {
     if (options.fetchImpl) this.fetchImpl = options.fetchImpl;
     if (options.nowMs) this.nowMs = options.nowMs;
     this.dbInitFailed = false;
+    this.pgInitFailed = false;
+  }
+
+  private hasPgTarget(): boolean {
+    if (this.pgStore) return true;
+    const env = this.envOverride ?? process.env;
+    if (resolveDatabaseBackend(this.dbBackend, env) !== 'postgres') return false;
+    return Boolean(resolveDatabaseUrl(this.databaseUrl, env));
   }
 
   isEnabled(): boolean {
-    const dbPath = this.resolveDbPath();
-    const otlp = this.resolveOtlpEndpoint();
-    return Boolean(dbPath || otlp);
+    return Boolean(this.hasPgTarget() || this.resolveDbPath() || this.resolveOtlpEndpoint());
   }
 
   private resolveDbPath(): string | undefined {
-    return (this.dbPath ?? process.env.SAUL_TELEMETRY_DB_PATH?.trim()) || undefined;
+    const env = this.envOverride ?? process.env;
+    return (this.dbPath ?? env.SAUL_TELEMETRY_DB_PATH?.trim()) || undefined;
   }
 
   private resolveOtlpEndpoint(): string | undefined {
-    const raw = (this.otlpEndpoint ?? process.env.SAUL_OTLP_ENDPOINT?.trim()) || undefined;
+    const env = this.envOverride ?? process.env;
+    const raw = (this.otlpEndpoint ?? env.SAUL_OTLP_ENDPOINT?.trim()) || undefined;
     if (!raw) return undefined;
     try {
       const u = new URL(raw);
@@ -921,41 +958,88 @@ export class SaulTelemetry {
     }
   }
 
-  /** Synchronously flush pending spans to SQLite and fire-and-forget OTLP export. Safe in all error modes. */
+  private ensurePgStore(): PgTelemetryStore | null {
+    if (this.pgStore) return this.pgStore;
+    if (this.pgInitFailed) return null;
+    const env = this.envOverride ?? process.env;
+    if (resolveDatabaseBackend(this.dbBackend, env) !== 'postgres') return null;
+    const url = resolveDatabaseUrl(this.databaseUrl, env);
+    if (!url) return null;
+    try {
+      this.pgStore = new PgTelemetryStore({ databaseUrl: url });
+      this.ownsPgStore = true;
+      return this.pgStore;
+    } catch {
+      this.pgInitFailed = true;
+      return null;
+    }
+  }
+
+  /** Synchronously flush pending spans to SQLite (or enqueue async batch to PostgreSQL) and fire-and-forget OTLP export. */
   flushSync(): number {
     if (this.queue.length === 0) return 0;
     const batch = this.queue.splice(0, this.queue.length);
 
-    try {
-      const db = this.ensureDb();
-      if (db) {
-        const stmt = db.prepare(
-          `INSERT INTO telemetry_spans
-           (trace_id, span_id, parent_span_id, kind, name, status, start_time_ms, duration_ms, session_hash, attributes_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const s of batch) {
-          stmt.run(
-            s.traceId,
-            s.spanId,
-            s.parentSpanId ?? null,
-            s.kind,
-            s.name,
-            s.status,
-            s.startTimeMs,
-            s.durationMs,
-            s.sessionHash ?? null,
-            JSON.stringify(s.attributes),
+    const pgStore = this.ensurePgStore();
+    if (pgStore) {
+      const inputs = batch.map((s) => ({
+        traceId: s.traceId,
+        spanId: s.spanId,
+        parentSpanId: s.parentSpanId ?? null,
+        kind: s.kind,
+        name: s.name,
+        status: s.status,
+        startTimeMs: s.startTimeMs,
+        durationMs: s.durationMs,
+        sessionHash: s.sessionHash ?? null,
+        attributesJson: JSON.stringify(s.attributes),
+      }));
+      const shouldPrune =
+        this.pgWriteCount + inputs.length >= PRUNE_EVERY_N_WRITES || inputs.length >= PRUNE_EVERY_N_WRITES;
+      this.pgWriteCount = shouldPrune ? 0 : this.pgWriteCount + inputs.length;
+      const retentionDays = this.retentionDays;
+      const maxRows = this.maxRows;
+      const now = this.nowMs();
+      this.pgFlushChain = this.pgFlushChain
+        .then(async () => {
+          await pgStore.insertBatch(inputs);
+          if (shouldPrune) {
+            await pgStore.prune(retentionDays, maxRows, now);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      try {
+        const db = this.ensureDb();
+        if (db) {
+          const stmt = db.prepare(
+            `INSERT INTO telemetry_spans
+             (trace_id, span_id, parent_span_id, kind, name, status, start_time_ms, duration_ms, session_hash, attributes_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           );
-          this.writeCount += 1;
+          for (const s of batch) {
+            stmt.run(
+              s.traceId,
+              s.spanId,
+              s.parentSpanId ?? null,
+              s.kind,
+              s.name,
+              s.status,
+              s.startTimeMs,
+              s.durationMs,
+              s.sessionHash ?? null,
+              JSON.stringify(s.attributes),
+            );
+            this.writeCount += 1;
+          }
+          if (this.writeCount >= PRUNE_EVERY_N_WRITES || batch.length >= PRUNE_EVERY_N_WRITES) {
+            this.writeCount = 0;
+            this.pruneDatabase(db);
+          }
         }
-        if (this.writeCount >= PRUNE_EVERY_N_WRITES || batch.length >= PRUNE_EVERY_N_WRITES) {
-          this.writeCount = 0;
-          this.pruneDatabase(db);
-        }
+      } catch {
+        // Never propagate SQLite failures to callers.
       }
-    } catch {
-      // Never propagate SQLite failures to callers.
     }
 
     const endpoint = this.resolveOtlpEndpoint();
@@ -976,6 +1060,12 @@ export class SaulTelemetry {
     }
 
     return batch.length;
+  }
+
+  /** Flush queued spans and await any pending PostgreSQL batch writes (safe no-op in SQLite mode). */
+  async flushPg(): Promise<void> {
+    this.flushSync();
+    await this.pgFlushChain;
   }
 
   pruneDatabase(db?: DatabaseSync): void {
@@ -1000,6 +1090,17 @@ export class SaulTelemetry {
       this.flushSync();
     } catch {
       // ignore
+    }
+    if (this.pgStore) {
+      const storeToClose = this.pgStore;
+      const shouldClose = this.ownsPgStore;
+      this.pgStore = null;
+      this.ownsPgStore = false;
+      if (shouldClose) {
+        void this.pgFlushChain
+          .then(() => storeToClose.close())
+          .catch(() => undefined);
+      }
     }
     if (this.db) {
       try {

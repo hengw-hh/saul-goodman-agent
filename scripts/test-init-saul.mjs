@@ -126,6 +126,11 @@ test('init seeds Saul workspace, generates distinct secrets, and refuses to over
     assert.match(env, /SAUL_WHATSAPP_REACTIONS_ENABLED=1/);
     assert.match(env, /SAUL_WHATSAPP_PASSIVE_GROUP_REACTION=0/);
     assert.match(env, /SAUL_VISION_MODEL=qwen3-vl-plus/);
+    assert.match(env, /SAUL_DB_BACKEND=postgres/);
+    assert.match(env, /SAUL_POSTGRES_PORT=54329/);
+    assert.match(env, /SAUL_POSTGRES_USER=saul/);
+    assert.match(env, /SAUL_POSTGRES_DB=saul/);
+    assert.match(env, /SAUL_POSTGRES_PASSWORD=secret-9/);
 
     const soul = await readFile(join(result.workspace, 'SOUL.md'), 'utf8');
     assert.match(soul, /Saul Goodman/);

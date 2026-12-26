@@ -1,6 +1,6 @@
 # Better Call Saul — Saul Goodman Multimodal AI Agent
 
-A self-hosted, security-hardened **Saul Goodman (Jimmy McGill)** multimodal AI agent built on **OpenClaw**, **9Router**, **Node 24 (`node:sqlite`)**, a dual-mode **Hybrid RAG MCP Server**, and a zero-dependency **Saul Web Console**.
+A self-hosted, security-hardened **Saul Goodman (Jimmy McGill)** multimodal AI agent built on **OpenClaw**, **9Router**, **PostgreSQL 17 + pgvector** (with offline **Node 24 `node:sqlite`** fallback), a dual-mode **Hybrid RAG MCP Server**, and a zero-dependency **Saul Web Console**.
 
 Designed around strict credential isolation, deterministic anti-prompt-injection boundaries upgraded with an owner-only **Human-in-the-Loop (HITL) approval state machine**, **KV-cache-stable context hygiene & safeguard compaction**, Chinese-first bilingual replies with **adaptive English voice delivery**, a standard single-writer **MCP Server** for hybrid local RAG, zero-PII OpenTelemetry observability, and automated CI/Eval quality gates.
 
@@ -44,7 +44,7 @@ flowchart LR
 | **Agent Host & Plugin** | OpenClaw `2026.9.4`, `@saul/plugin` (`plugins/saul/`), `unpdf@3.1.0`, `mammoth@1.13.1` | Native tools, pure-JS PDF/DOCX contract parsing & clause-aware chunking, static KV-cache prefix hygiene (`context-hygiene.ts`), sync `tool_result_persist` pruning, safeguard compaction, `TurnTrust` -> HITL, adaptive WhatsApp delivery |
 | **Model & Speech Gateway** | 9Router `0.6.1` (`infra/9router/`), `FFmpeg` | Upstream API key isolation, fallback routing, `cached_tokens` usage passthrough, native ASR/TTS bridges & `canon`-only `qwen3-rerank` isolation bridge (`rerank-bridge.mjs`) |
 | **MCP Server** | `@saul/rag-mcp` (`packages/saul-rag-mcp/`), `@modelcontextprotocol/sdk@1.30.0`, `zod@4.4.3` | Dual-mode (`stdio` + Loopback Streamable HTTP) single-writer hybrid RAG server with optional `canon`-only cloud reranking |
-| **Isolated Storage** | 3 separate SQLite WAL DBs (`.local/rag/`, `.local/approvals/`, `.local/telemetry/`) + Markdown memory | Strict separation of RAG vectors, HITL approvals, telemetry spans, and human-readable `MEMORY.md` |
+| **Unified Storage** | **PostgreSQL 17 + pgvector** (`pgvector/pgvector:pg17`, `:54329`, pure-JS `pg`) with offline SQLite WAL fallback + Markdown memory | Unified relational + vector storage (`saul_approvals`, `telemetry_spans`, `rag_documents` + GIN `tsvector` + `rag_document_vectors`), zero cross-OS WAL contention, human-readable `MEMORY.md` |
 | **Web Console** | Zero-dependency Node 24 HTTP server + vanilla DOM UI (`apps/saul-web/`) | Local `session_delta` chat, PDF/DOCX contract upload (`POST /api/documents/parse`), voice I/O, `📊 观测` dashboard (`KV CACHE & PREFIX`, `CONTEXT & COMPACTION`), and safe-DOM HITL approval cards |
 | **Observability & CI/CD** | W3C trace/span telemetry, optional OTLP/Jaeger, GitHub Actions (`ci.yml`), Dependabot | 22 deterministic offline eval gates (`baseline.json` v1.7.0), offline unit/privacy/stress tests, secret/privacy scanners, BuildKit Docker dry-runs |
 
@@ -172,7 +172,8 @@ saul-goodman-agent/
 │   └── saul-rag-mcp/                  # Dual-mode (stdio + Loopback Streamable HTTP) Hybrid RAG MCP Server (with canon-only rerank) & stress tests
 ├── plugins/saul/                      # Native @saul/plugin (PDF/DOCX contract intake, canon-only rerank, context-hygiene, HITL approvals, dual-track RAG/MCP, vision, voice, briefing, telemetry)
 ├── scripts/
-│   ├── init-saul.mjs                  # One-time local bootstrap (generates gitignored infra/.env, safeguard compaction config & .local/{workspace,rag,telemetry,approvals})
+│   ├── init-saul.mjs                  # One-time local bootstrap (generates gitignored infra/.env incl. Postgres password, safeguard compaction config & .local/{workspace,rag,telemetry,approvals})
+│   ├── migrate-sqlite-to-pg.mjs       # Idempotent SQLite -> PostgreSQL + pgvector migration CLI (`pnpm db:migrate:pg`)
 │   ├── provision-9router-speech.mjs   # Idempotent 9Router chat/vision/ASR/TTS route provisioning
 │   ├── saul-approvals.mjs             # Zero-dep HITL approval ops CLI (list, approve, reject, prune)
 │   ├── setup-rag-mcp.mjs              # Generates OpenClaw `openclaw mcp add` & external client MCP JSON snippets
@@ -222,11 +223,13 @@ pnpm speech:provision
 
 Open `http://127.0.0.1:20138` if you want to inspect combos/keys in 9Router, and ensure `SAUL_9ROUTER_API_KEY` is populated in `infra/.env`.
 
-### 3. Build & Start OpenClaw + Saul Web Console
+### 3. Build & Start PostgreSQL + OpenClaw + Saul Web Console
 
 ```bash
 pnpm build
-docker compose --env-file infra/.env -f infra/compose.yaml up -d --build openclaw
+docker compose --env-file infra/.env -f infra/compose.yaml up -d --build postgres openclaw
+# Optional: migrate existing SQLite approvals, telemetry spans, and RAG vectors into PostgreSQL + pgvector (idempotent)
+pnpm db:migrate:pg
 pnpm web
 ```
 

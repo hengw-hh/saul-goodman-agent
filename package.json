@@ -7,7 +7,7 @@
   "scripts": {
     "build": "pnpm --filter @saul/plugin build && pnpm --filter @saul/rag-mcp build",
     "typecheck": "pnpm --filter @saul/plugin typecheck && pnpm --filter @saul/rag-mcp typecheck",
-    "test": "pnpm --filter @saul/plugin test && pnpm --filter @saul/rag-mcp test && node --test scripts/test-init-saul.mjs scripts/test-provision-9router-speech.mjs scripts/test-setup-whatsapp.mjs scripts/test-setup-morning-briefing.mjs scripts/test-setup-rag-mcp.mjs scripts/test-check-privacy-boundary.mjs scripts/test-saul-approvals.mjs scripts/rag/test-rag-pipeline.mjs scripts/eval/test-eval.mjs apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs apps/saul-web/approvals.test.mjs apps/saul-web/documents.test.mjs infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-rerank-bridge.mjs infra/9router/test-patches.mjs infra/openclaw/test-whatsapp-patches.mjs",
+    "test": "pnpm --filter @saul/plugin test && pnpm --filter @saul/rag-mcp test && node --test scripts/test-init-saul.mjs scripts/test-provision-9router-speech.mjs scripts/test-setup-whatsapp.mjs scripts/test-setup-morning-briefing.mjs scripts/test-setup-rag-mcp.mjs scripts/test-check-privacy-boundary.mjs scripts/test-saul-approvals.mjs scripts/test-migrate-sqlite-to-pg.mjs scripts/rag/test-rag-pipeline.mjs scripts/eval/test-eval.mjs apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs apps/saul-web/approvals.test.mjs apps/saul-web/documents.test.mjs infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-rerank-bridge.mjs infra/9router/test-patches.mjs infra/openclaw/test-whatsapp-patches.mjs",
     "test:doc": "pnpm --filter @saul/plugin exec tsx --test tests/document-parser.test.ts tests/contract-chunker.test.ts tests/document-intake.test.ts tests/rerank-privacy.test.ts && pnpm --filter @saul/rag-mcp exec tsx --test tests/rerank.test.ts",
     "eval:offline": "node scripts/eval/run-eval.mjs --mode offline",
     "eval:live": "node scripts/eval/run-eval.mjs --mode live",
@@ -18,6 +18,7 @@
     "rag:mcp:http": "node packages/saul-rag-mcp/dist/cli.js --transport http --host 127.0.0.1 --port 20145 --scope-mode scoped_full",
     "test:web": "node --test apps/saul-web/server.test.mjs apps/saul-web/voice.test.mjs apps/saul-web/approvals.test.mjs",
     "approvals": "node scripts/saul-approvals.mjs",
+    "db:migrate:pg": "node scripts/migrate-sqlite-to-pg.mjs",
     "test:voice": "node --test infra/9router/test-asr-bridge.mjs infra/9router/test-tts-bridge.mjs infra/9router/test-patches.mjs scripts/test-provision-9router-speech.mjs",
     "test:whatsapp": "node --test infra/openclaw/test-whatsapp-patches.mjs scripts/test-setup-whatsapp.mjs",
     "speech:provision": "node scripts/provision-9router-speech.mjs",

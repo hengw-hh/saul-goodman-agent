@@ -13,12 +13,60 @@ import {
   type RememberResult,
 } from './memory-store.js';
 import {
+  PgApprovalStore,
+  type AnyApprovalStore,
+} from './pg-approval-store.js';
+import {
+  resolveDatabaseBackend,
+  resolveDatabaseUrl,
+  type DatabaseBackend,
+} from './pg-client.js';
+import {
   archiveColdMemories,
-  forgetColdMemories,
+  forgetColdMemoriesAsync,
+  isPgRagConfigured,
   type RagRuntimeConfig,
 } from './rag-runtime.js';
 
 export * from './approval-store.js';
+export * from './pg-client.js';
+export * from './pg-approval-store.js';
+export * from './pg-telemetry-store.js';
+export * from './pg-rag-store.js';
+
+export interface CreateApprovalStoreOptions {
+  dbBackend?: DatabaseBackend;
+  databaseUrl?: string;
+  dbPath?: string;
+  defaultTtlMs?: number;
+  nowMs?: () => number;
+  env?: NodeJS.ProcessEnv;
+  defaultHost?: string;
+}
+
+export function createApprovalStore(options: CreateApprovalStoreOptions = {}): AnyApprovalStore | undefined {
+  const env = options.env ?? process.env;
+  const backend = resolveDatabaseBackend(options.dbBackend, env);
+  if (backend === 'postgres') {
+    const databaseUrl = resolveDatabaseUrl(options.databaseUrl, env, {
+      ...(options.defaultHost ? { defaultHost: options.defaultHost } : {}),
+    });
+    if (databaseUrl) {
+      return new PgApprovalStore({
+        databaseUrl,
+        defaultTtlMs: options.defaultTtlMs,
+        nowMs: options.nowMs,
+      });
+    }
+  }
+  const dbPath = (options.dbPath ?? env.SAUL_APPROVAL_DB_PATH)?.trim();
+  if (!dbPath) return undefined;
+  return new SaulApprovalStore({
+    dbPath,
+    defaultTtlMs: options.defaultTtlMs,
+    nowMs: options.nowMs,
+  });
+}
 
 export interface ResumeApprovedOptions {
   timezoneOffsetHours?: number;
@@ -64,8 +112,10 @@ function normalizeApprovalRecordInput(input: ApprovalRecordInput): ApprovalRecor
     ownerRequired: true,
     taintSource: (
       input.taint_source === 'vision_image' ||
+      input.taint_source === 'document_upload' ||
       input.taint_source === 'web_lookup' ||
-      input.taint_source === 'rag_recall'
+      input.taint_source === 'rag_recall' ||
+      input.taint_source === 'compaction_summary'
         ? input.taint_source
         : 'external_tool'
     ),
@@ -173,21 +223,24 @@ export async function resumeApprovedMemoryWrite(
     ...(options.markProvenance ? { markProvenance: options.markProvenance } : {}),
   });
 
+  const ragConfig = options.ragConfig ?? {};
+  const effectiveEnv = options.env ?? process.env;
   const ragDbPath =
-    options.ragConfig?.dbPath ?? options.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+    ragConfig.dbPath ?? options.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+  const coldStorageReady = Boolean(ragDbPath || isPgRagConfigured(ragConfig, effectiveEnv));
   const coldNamespace =
     options.coldNamespace ?? (payload.scope === 'private' && !isGroup ? 'private:owner' : undefined);
   const coldDocType = isGroup ? 'group_memory' : 'private_memory';
 
-  if (ragDbPath && coldNamespace) {
+  if (coldStorageReady && coldNamespace) {
     if (result.ok && payload.action === 'add' && result.evicted && result.evicted.length > 0) {
       try {
         await archiveColdMemories({
-          dbPath: ragDbPath,
+          dbPath: ragDbPath ?? '',
           namespace: coldNamespace,
           docType: coldDocType,
           bullets: result.evicted,
-          config: options.ragConfig ?? {},
+          config: ragConfig,
           env: options.env,
           nowMs: nowDate.getTime(),
         });
@@ -196,10 +249,12 @@ export async function resumeApprovedMemoryWrite(
       }
     } else if (payload.action === 'forget') {
       try {
-        const coldRemoved = forgetColdMemories({
+        const coldRemoved = await forgetColdMemoriesAsync({
           dbPath: ragDbPath,
           namespace: coldNamespace,
           query: cleaned.text,
+          config: ragConfig,
+          env: options.env,
         });
         if (coldRemoved > 0) {
           if (result.ok) {
@@ -237,7 +292,7 @@ export interface ApproveAndResumeOutcome {
  * Atomically approve an ID (CAS pending -> approved) and resume its bound memory write (approved -> resumed | resume_failed).
  */
 export async function approveAndResumeById(
-  store: SaulApprovalStore,
+  store: AnyApprovalStore,
   input: {
     id: string;
     decidedBy: string;
@@ -246,7 +301,7 @@ export async function approveAndResumeById(
   },
   resumeOptions: ResumeApprovedOptions = {},
 ): Promise<ApproveAndResumeOutcome> {
-  const decision = store.decide({
+  const decision = await store.decide({
     id: input.id,
     decision: 'approved',
     decidedBy: input.decidedBy,
@@ -268,15 +323,15 @@ export async function approveAndResumeById(
     const resume = await resumeApprovedMemoryWrite(decision.record, resumeOptions);
     if (resume.ok) {
       const summary = `${resume.status}:${resume.file}`;
-      const resumed = store.markResumed(decision.record.id, summary, nowMs) ?? decision.record;
+      const resumed = (await store.markResumed(decision.record.id, summary, nowMs)) ?? decision.record;
       return { ok: true, decision, record: resumed, resume };
     }
     const summary = `refused:${resume.reason}`;
-    const failed = store.markResumeFailed(decision.record.id, summary, nowMs) ?? decision.record;
+    const failed = (await store.markResumeFailed(decision.record.id, summary, nowMs)) ?? decision.record;
     return { ok: false, decision, record: failed, resume, reason: resume.reason };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    const failed = store.markResumeFailed(decision.record.id, `error:${msg.slice(0, 120)}`, nowMs) ?? decision.record;
+    const failed = (await store.markResumeFailed(decision.record.id, `error:${msg.slice(0, 120)}`, nowMs)) ?? decision.record;
     return { ok: false, decision, record: failed, reason: 'resume_error' };
   }
 }

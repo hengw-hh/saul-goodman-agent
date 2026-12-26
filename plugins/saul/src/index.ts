@@ -39,6 +39,7 @@ interface SaulPluginRawConfig {
   otlpEndpoint?: string;
   approvalDbPath?: string;
   approvalTtlMs?: number;
+  dbBackend?: 'sqlite' | 'postgres';
   toolResultPruneEnabled?: boolean;
   toolResultMaxChars?: number;
   compactTurnReminder?: boolean;
@@ -81,6 +82,7 @@ const saulPluginConfigSchema = {
       otlpEndpoint: { type: 'string', minLength: 1 },
       approvalDbPath: { type: 'string', minLength: 1 },
       approvalTtlMs: { type: 'integer', minimum: 10000, maximum: 86400000 },
+      dbBackend: { type: 'string', enum: ['sqlite', 'postgres'] },
       toolResultPruneEnabled: { type: 'boolean' },
       toolResultMaxChars: { type: 'integer', minimum: 300, maximum: 2000 },
       compactTurnReminder: { type: 'boolean' },
@@ -111,6 +113,7 @@ const entry = definePluginEntry({
       typeof rawConfig.timezoneOffsetHours === 'number' ? rawConfig.timezoneOffsetHours : 8;
     const ragConfig: RagRuntimeConfig = {
       ...(rawConfig.ragDbPath ? { dbPath: rawConfig.ragDbPath } : {}),
+      ...(rawConfig.dbBackend ? { dbBackend: rawConfig.dbBackend } : {}),
       ...(rawConfig.ragBackend ? { ragBackend: rawConfig.ragBackend } : {}),
       ...(rawConfig.ragMcpUrl ? { ragMcpUrl: rawConfig.ragMcpUrl } : {}),
       ...(rawConfig.ragMcpToken ? { ragMcpToken: rawConfig.ragMcpToken } : {}),
@@ -171,6 +174,7 @@ const entry = definePluginEntry({
     };
     const telemetry = registerSaulTelemetry(api, {
       ...(rawConfig.telemetryDbPath ? { dbPath: rawConfig.telemetryDbPath } : {}),
+      ...(rawConfig.dbBackend ? { dbBackend: rawConfig.dbBackend } : {}),
       ...(rawConfig.otlpEndpoint ? { otlpEndpoint: rawConfig.otlpEndpoint } : {}),
     });
     registerSaulContextHygiene(api, {
@@ -180,6 +184,7 @@ const entry = definePluginEntry({
     registerSaulRemember(api, {
       timezoneOffsetHours,
       ragConfig,
+      ...(rawConfig.dbBackend ? { dbBackend: rawConfig.dbBackend } : {}),
       ...(rawConfig.approvalDbPath ? { approvalDbPath: rawConfig.approvalDbPath } : {}),
       ...(typeof rawConfig.approvalTtlMs === 'number' ? { approvalTtlMs: rawConfig.approvalTtlMs } : {}),
       skipSystemPromptRule: true,
@@ -311,3 +316,21 @@ export {
   registerSaulTelemetry,
   SaulTelemetry,
 } from './telemetry.js';
+export {
+  createPgPool,
+  isAllowedPgHost,
+  redactDatabaseUrl,
+  resolveDatabaseBackend,
+  resolveDatabaseUrl,
+} from './pg-client.js';
+export { initPgApprovalSchema, PgApprovalStore } from './pg-approval-store.js';
+export { initPgTelemetrySchema, PgTelemetryStore } from './pg-telemetry-store.js';
+export {
+  buildPgTsQuery,
+  buildSearchTokensText,
+  extractLexicalTokens,
+  formatPgVector,
+  initPgRagSchema,
+  parsePgVector,
+  PgRagStore,
+} from './pg-rag-store.js';
