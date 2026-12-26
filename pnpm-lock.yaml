@@ -24,8 +24,8 @@ importers:
         specifier: 0.28.2
         version: 0.28.2
       tsx:
-        specifier: 4.23.13
-        version: 4.23.13
+        specifier: 4.23.16
+        version: 4.23.16
       typescript:
         specifier: 5.9.2
         version: 5.9.2
@@ -55,8 +55,8 @@ importers:
         specifier: 2026.9.4
         version: 2026.9.4
       tsx:
-        specifier: 4.23.13
-        version: 4.23.13
+        specifier: 4.23.16
+        version: 4.23.16
       typebox:
         specifier: 1.1.38
         version: 1.1.38
@@ -1707,8 +1707,8 @@ packages:
     resolution: {integrity: sha512-gBe0FTKkRpOv3DenGipjQWQe073jNd1cOLj3nYfVM0/NP29sQzAIx6kfyfTTsQOiWMC+B+tSr289lNXtu7HCmQ==}
     engines: {node: '>=16'}
 
-  tsx@4.23.13:
-    resolution: {integrity: sha512-BL5MGkRln6aDYhb0xbQlEAGw743BaZYWdbWtdJOBriYJboKgUUYCadFp2/FpBBZquBC/ezNBn7wMMPx7FDZUDw==}
+  tsx@4.23.16:
+    resolution: {integrity: sha512-AdAQF29QXfohymtFo7DAJVTfkiWrfPNVxlfs0vrS9Sly/FZfPBJRG308k51LNHY6lxPCdjIlxKwCGVY2kyqmKA==}
     engines: {node: '>=18.0.0'}
     hasBin: true
 
@@ -3469,7 +3469,7 @@ snapshots:
 
   tslog@4.11.0: {}
 
-  tsx@4.23.13:
+  tsx@4.23.16:
     dependencies:
       esbuild: 0.28.2
     optionalDependencies:
