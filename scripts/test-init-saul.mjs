@@ -12,6 +12,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Control UI', () => {
   const cfg = makeOpenClawConfig('saul-chat');
   assert.equal(cfg.agents.defaults.model.primary, 'nine_router/saul-chat');
+  assert.deepEqual(cfg.agents.defaults.heartbeat, { every: '0m' });
   assert.deepEqual(cfg.agents.defaults.compaction, {
     enabled: true,
     mode: 'safeguard',
