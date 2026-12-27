@@ -118,6 +118,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'passiveGuardReason',
   'policy',
   'prefixChanged',
+  'prefixDeltaChars',
   'promptTokens',
   'providerModel',
   'pruneReason',
@@ -308,6 +309,7 @@ interface ActiveTurn {
 interface SessionPrefixState {
   systemPromptHash: string;
   toolsHash: string;
+  systemPromptChars: number;
   updatedAt: number;
 }
 
@@ -318,6 +320,7 @@ interface PendingLlmInput {
   toolsHash: string;
   systemPromptChars: number;
   prefixChanged: boolean;
+  prefixDeltaChars: number;
   toolsChanged: boolean;
   historyMessagesCount: number;
   imagesCount: number;
@@ -371,6 +374,8 @@ export class SaulTelemetry {
   private ownsPgStore = false;
   private pgInitFailed = false;
   private pgFlushChain: Promise<void> = Promise.resolve();
+  private prefixHydrated = false;
+  private pgHydratePromise: Promise<number> | null = null;
   private writeCount = 0;
   private pgWriteCount = 0;
   private readonly queue: TelemetrySpanRecord[] = [];
@@ -426,6 +431,11 @@ export class SaulTelemetry {
     if (options.nowMs) this.nowMs = options.nowMs;
     this.dbInitFailed = false;
     this.pgInitFailed = false;
+    this.prefixHydrated = false;
+    this.pgHydratePromise = null;
+    if (this.hasPgTarget()) {
+      void this.hydratePrefixState().catch(() => 0);
+    }
   }
 
   private hasPgTarget(): boolean {
@@ -543,6 +553,7 @@ export class SaulTelemetry {
       trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
 
       const sessionKey = (context?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
+      const sessionHash = hashSessionKey(sessionKey);
       const systemPromptStr = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
       const systemPromptHash = hashStableContent(systemPromptStr);
       const toolsHash = hashStableContent(Array.isArray(event.tools) ? event.tools : []);
@@ -550,16 +561,32 @@ export class SaulTelemetry {
       const historyMessagesCount = Array.isArray(event.historyMessages) ? event.historyMessages.length : 0;
       const imagesCount = Math.round(safeNonNegNumber(event.imagesCount));
 
+      // Hydrate prior session prefix hashes once on cold start so restarts do not mask prefix mutations.
+      if (sessionHash && !this.prefixHydrated) {
+        if (this.hasPgTarget()) {
+          void this.hydratePrefixState().catch(() => 0);
+        } else {
+          this.hydratePrefixStateFromSqliteSync();
+        }
+      }
+
       let prefixChanged = false;
+      let prefixDeltaChars = 0;
       let toolsChanged = false;
-      if (sessionKey) {
-        const prev = this.sessionPrefixState.get(sessionKey);
+      if (sessionHash) {
+        const prev = this.sessionPrefixState.get(sessionHash);
         if (prev) {
           prefixChanged = prev.systemPromptHash !== systemPromptHash;
+          prefixDeltaChars = systemPromptChars - prev.systemPromptChars;
           toolsChanged = prev.toolsHash !== toolsHash;
         }
-        this.sessionPrefixState.delete(sessionKey);
-        this.sessionPrefixState.set(sessionKey, { systemPromptHash, toolsHash, updatedAt: now });
+        this.sessionPrefixState.delete(sessionHash);
+        this.sessionPrefixState.set(sessionHash, {
+          systemPromptHash,
+          toolsHash,
+          systemPromptChars,
+          updatedAt: now,
+        });
         trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
       }
 
@@ -574,6 +601,7 @@ export class SaulTelemetry {
           toolsHash,
           systemPromptChars,
           prefixChanged,
+          prefixDeltaChars,
           toolsChanged,
           historyMessagesCount,
           imagesCount,
@@ -588,6 +616,7 @@ export class SaulTelemetry {
           toolsHash,
           systemPromptChars,
           prefixChanged,
+          ...(prefixChanged || prefixDeltaChars !== 0 ? { prefixDeltaChars } : {}),
           toolsChanged,
           historyMessagesCount,
           imagesCount,
@@ -662,6 +691,9 @@ export class SaulTelemetry {
                 toolsHash: pending.toolsHash,
                 systemPromptChars: pending.systemPromptChars,
                 prefixChanged: pending.prefixChanged,
+                ...(pending.prefixChanged || pending.prefixDeltaChars !== 0
+                  ? { prefixDeltaChars: pending.prefixDeltaChars }
+                  : {}),
                 toolsChanged: pending.toolsChanged,
                 historyMessagesCount: pending.historyMessagesCount,
                 imagesCount: pending.imagesCount,
@@ -743,6 +775,9 @@ export class SaulTelemetry {
                     toolsHash: pending.toolsHash,
                     systemPromptChars: pending.systemPromptChars,
                     prefixChanged: pending.prefixChanged,
+                    ...(pending.prefixChanged || pending.prefixDeltaChars !== 0
+                      ? { prefixDeltaChars: pending.prefixDeltaChars }
+                      : {}),
                     toolsChanged: pending.toolsChanged,
                     historyMessagesCount: pending.historyMessagesCount,
                     imagesCount: pending.imagesCount,
@@ -859,11 +894,96 @@ export class SaulTelemetry {
     const key = typeof sessionKey === 'string' ? sessionKey.trim() : '';
     if (!key) return;
     this.activeTurns.delete(key);
-    this.sessionPrefixState.delete(key);
+    const sessionHash = hashSessionKey(key);
+    if (sessionHash) this.sessionPrefixState.delete(sessionHash);
     this.pendingCompactions.delete(key);
     for (const [runId, pending] of this.pendingLlmInputs) {
       if (pending.sessionKey === key) this.pendingLlmInputs.delete(runId);
     }
+  }
+
+  private hydratePrefixStateFromSqliteSync(): number {
+    this.prefixHydrated = true;
+    const db = this.ensureDb();
+    if (!db) return 0;
+    try {
+      const rows = db
+        .prepare(
+          `SELECT session_hash, start_time_ms, attributes_json
+           FROM telemetry_spans
+           WHERE kind = 'llm_call' AND session_hash IS NOT NULL
+           ORDER BY start_time_ms DESC, id DESC
+           LIMIT 128`,
+        )
+        .all() as Array<{
+        session_hash: string | null;
+        start_time_ms: number;
+        attributes_json: string;
+      }>;
+      let loaded = 0;
+      for (const row of rows) {
+        const hash = typeof row.session_hash === 'string' ? row.session_hash.trim() : '';
+        if (!hash || this.sessionPrefixState.has(hash)) continue;
+        let attrs: Record<string, unknown> = {};
+        try {
+          attrs = JSON.parse(String(row.attributes_json ?? '{}')) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const systemPromptHash = typeof attrs.systemPromptHash === 'string' ? attrs.systemPromptHash.trim() : '';
+        if (!systemPromptHash) continue;
+        const toolsHash = typeof attrs.toolsHash === 'string' ? attrs.toolsHash.trim() : '';
+        const systemPromptChars =
+          typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars)
+            ? Math.max(0, Math.round(attrs.systemPromptChars))
+            : 0;
+        this.sessionPrefixState.set(hash, {
+          systemPromptHash,
+          toolsHash,
+          systemPromptChars,
+          updatedAt: Number(row.start_time_ms ?? 0),
+        });
+        loaded += 1;
+      }
+      trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
+      return loaded;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Hydrate per-session KV cache prefix baselines from PostgreSQL (or SQLite).
+   * Fail-open: never throws and never overwrites fresher in-memory session entries.
+   */
+  async hydratePrefixState(limit = 128): Promise<number> {
+    if (this.hasPgTarget()) {
+      if (this.pgHydratePromise) return await this.pgHydratePromise;
+      const store = this.ensurePgStore();
+      if (!store) {
+        this.prefixHydrated = true;
+        return 0;
+      }
+      this.pgHydratePromise = store
+        .loadRecentLlmPrefixes(limit)
+        .then((loadedMap) => {
+          let added = 0;
+          for (const [sessionHash, baseline] of loadedMap) {
+            if (this.sessionPrefixState.has(sessionHash)) continue;
+            this.sessionPrefixState.set(sessionHash, baseline);
+            added += 1;
+          }
+          trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
+          this.prefixHydrated = true;
+          return added;
+        })
+        .catch(() => {
+          this.prefixHydrated = true;
+          return 0;
+        });
+      return await this.pgHydratePromise;
+    }
+    return this.hydratePrefixStateFromSqliteSync();
   }
 
   recordSpan(input: {
@@ -1115,6 +1235,8 @@ export class SaulTelemetry {
     this.pendingLlmInputs.clear();
     this.completedLlmRuns.clear();
     this.pendingCompactions.clear();
+    this.prefixHydrated = false;
+    this.pgHydratePromise = null;
   }
 }
 

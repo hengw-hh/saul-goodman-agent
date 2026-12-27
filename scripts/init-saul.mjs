@@ -74,7 +74,7 @@ export function makeOpenClawConfig(
         compaction: {
           enabled: true,
           mode: 'safeguard',
-          keepRecentTokens: 16000,
+          keepRecentTokens: 10000,
           recentTurnsPreserve: 4,
           identifierPolicy: 'strict',
           qualityGuard: {
@@ -102,7 +102,7 @@ export function makeOpenClawConfig(
               name: model,
               reasoning: false,
               input: ['text'],
-              contextWindow: 64000,
+              contextWindow: 40000,
               maxTokens: 8192,
             },
             {

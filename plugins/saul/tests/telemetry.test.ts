@@ -554,3 +554,77 @@ test('multi-step tool turns reusing the same runId preserve second-step errors, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SaulTelemetry hydrates SQLite prefix baseline across restarts and records prefixDeltaChars accurately', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saul-telemetry-restart-'));
+  const dbPath = join(dir, 'saul-telemetry.sqlite');
+  let now = 1_700_002_000_000;
+  const sessionKey = 'agent:main:whatsapp:direct:+15055034455';
+  try {
+    // Process 1: initial steady prompt persisted to SQLite
+    const tel1 = new SaulTelemetry({ dbPath, nowMs: () => now });
+    tel1.recordLlmInput(
+      {
+        runId: 'r1',
+        systemPrompt: 'SYSTEM_V1_BASELINE',
+        historyMessages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 'saul_recall' }],
+      },
+      { sessionKey },
+    );
+    now += 100;
+    tel1.recordLlmOutput(
+      {
+        runId: 'r1',
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        usage: { input: 1000, cacheRead: 9000, output: 80 },
+      },
+      { sessionKey },
+    );
+    tel1.flushSync();
+    tel1.close();
+
+    // Process 2 (fresh instance after restart): mutated prompt must immediately report prefixChanged=true + prefixDeltaChars
+    now += 5000;
+    const tel2 = new SaulTelemetry({ dbPath, nowMs: () => now });
+    tel2.recordLlmInput(
+      {
+        runId: 'r2',
+        systemPrompt: 'SYSTEM_V1_BASELINE_PLUS_11C',
+        historyMessages: [{}, {}],
+        tools: [{ name: 'saul_recall' }],
+      },
+      { sessionKey },
+    );
+    now += 120;
+    tel2.recordLlmOutput(
+      {
+        runId: 'r2',
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        usage: { input: 9500, cacheRead: 500, output: 90 },
+      },
+      { sessionKey },
+    );
+    tel2.flushSync();
+    tel2.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db
+        .prepare("SELECT attributes_json FROM telemetry_spans WHERE kind = 'llm_call' ORDER BY id ASC")
+        .all() as Array<{ attributes_json: string }>;
+      assert.equal(rows.length, 2);
+      const first = JSON.parse(rows[0]!.attributes_json) as Record<string, unknown>;
+      const afterRestart = JSON.parse(rows[1]!.attributes_json) as Record<string, unknown>;
+      assert.equal(first.prefixChanged, false);
+      assert.equal(afterRestart.prefixChanged, true);
+      assert.equal(afterRestart.prefixDeltaChars, 9);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

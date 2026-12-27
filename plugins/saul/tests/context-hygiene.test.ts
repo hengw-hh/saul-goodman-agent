@@ -30,6 +30,7 @@ test('buildStaticSaulSystemPrompt is byte-identical, deterministic, and distingu
   assert.ok(!directNoVoice.includes('Adaptive English Voice Delivery'));
   assert.ok(other.includes('saul_daily_briefing'));
   assert.ok(!other.includes('Adaptive English Voice Delivery'));
+  assert.ok(directVoice1.length <= 2800, `static system prompt bloated: ${directVoice1.length} chars`);
   assert.ok(COMPACT_TURN_BILINGUAL_REMINDER.length <= 180, `length=${COMPACT_TURN_BILINGUAL_REMINDER.length}`);
   // Must contain zero timestamps or dynamic counters
   assert.doesNotMatch(directVoice1, /\b202\d-\d{2}-\d{2}\b/);

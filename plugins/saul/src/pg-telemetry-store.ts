@@ -13,6 +13,13 @@ export interface TelemetrySpanRow {
   attributes_json: string;
 }
 
+export interface PersistedPrefixBaseline {
+  systemPromptHash: string;
+  toolsHash: string;
+  systemPromptChars: number;
+  updatedAt: number;
+}
+
 export interface TelemetrySpanInsertInput {
   traceId: string;
   spanId: string;
@@ -162,6 +169,49 @@ export class PgTelemetryStore {
     const pool = await this.ensureReady();
     const res = await pool.query<{ n: string | number }>('SELECT COUNT(*) AS n FROM telemetry_spans');
     return Number(res.rows[0]?.n ?? 0);
+  }
+
+  /**
+   * Load the latest recorded LLM prefix hash per session_hash so KV cache prefix-mutation
+   * detection survives container restarts without false-negative first turns.
+   */
+  async loadRecentLlmPrefixes(limit = 128): Promise<Map<string, PersistedPrefixBaseline>> {
+    const pool = await this.ensureReady();
+    const safeLimit = Math.max(1, Math.min(512, Math.round(limit)));
+    const res = await pool.query<Record<string, unknown>>(
+      `SELECT session_hash, start_time_ms, attributes_json
+       FROM telemetry_spans
+       WHERE kind = 'llm_call' AND session_hash IS NOT NULL
+       ORDER BY start_time_ms DESC, id DESC
+       LIMIT $1`,
+      [safeLimit],
+    );
+    const out = new Map<string, PersistedPrefixBaseline>();
+    for (const row of res.rows) {
+      const sessionHash = typeof row.session_hash === 'string' ? row.session_hash.trim() : '';
+      if (!sessionHash || out.has(sessionHash)) continue;
+      let attrs: Record<string, unknown> = {};
+      try {
+        attrs = JSON.parse(String(row.attributes_json ?? '{}')) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const systemPromptHash = typeof attrs.systemPromptHash === 'string' ? attrs.systemPromptHash.trim() : '';
+      if (!systemPromptHash) continue;
+      const toolsHash = typeof attrs.toolsHash === 'string' ? attrs.toolsHash.trim() : '';
+      const systemPromptChars =
+        typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars)
+          ? Math.max(0, Math.round(attrs.systemPromptChars))
+          : 0;
+      const updatedAt = Number(row.start_time_ms ?? 0);
+      out.set(sessionHash, {
+        systemPromptHash,
+        toolsHash,
+        systemPromptChars,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+      });
+    }
+    return out;
   }
 
   async close(): Promise<void> {

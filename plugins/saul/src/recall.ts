@@ -111,7 +111,7 @@ export async function runRecall(
     saulTelemetry.recordSpan({
       kind: 'rag_recall',
       name: RECALL_TOOL_NAME,
-      status: 'ok',
+      status: outcome.fallbackReason ? 'fallback' : 'ok',
       startTimeMs: started,
       durationMs,
       sessionKey: context.sessionKey,
@@ -122,6 +122,8 @@ export async function runRecall(
         namespaceCount: namespaces.length,
         hitCount: outcome.hits.length,
         rerankEligible,
+        ...(outcome.cacheHit !== undefined ? { cacheHit: outcome.cacheHit } : {}),
+        ...(outcome.fallbackReason ? { fallbackReason: outcome.fallbackReason } : {}),
         ...(outcome.reranked !== undefined ? { rerankUsed: outcome.reranked } : {}),
         ...(outcome.rerankCandidateCount !== undefined ? { rerankCandidateCount: outcome.rerankCandidateCount } : {}),
         ...(outcome.rerankLatencyMs !== undefined ? { rerankLatencyMs: outcome.rerankLatencyMs } : {}),

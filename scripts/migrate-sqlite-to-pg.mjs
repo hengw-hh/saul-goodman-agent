@@ -260,11 +260,18 @@ export async function migrateSqliteToPg(options = {}) {
             }
 
             for (const r of docRows) {
-              const searchTokens = runtime.buildSearchTokensText(String(r.title), String(r.content));
+              const fields = runtime.buildWeightedLexicalFields
+                ? runtime.buildWeightedLexicalFields(String(r.title), String(r.content))
+                : {
+                    searchTokens: runtime.buildSearchTokensText(String(r.title), String(r.content)),
+                    titleTokens: '',
+                    contentTokens: '',
+                  };
               const ins = await pool.query(
                 `INSERT INTO rag_documents (
-                  id, namespace, doc_type, title, content, metadata_json, content_hash, search_tokens, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                  id, namespace, doc_type, title, content, metadata_json, content_hash,
+                  search_tokens, title_tokens, content_tokens, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                 ON CONFLICT (id) DO NOTHING
                 RETURNING rowid`,
                 [
@@ -275,7 +282,9 @@ export async function migrateSqliteToPg(options = {}) {
                   String(r.content),
                   String(r.metadata_json ?? '{}'),
                   String(r.content_hash),
-                  searchTokens,
+                  fields.searchTokens,
+                  fields.titleTokens,
+                  fields.contentTokens,
                   Number(r.created_at),
                   Number(r.updated_at),
                 ],
@@ -289,6 +298,14 @@ export async function migrateSqliteToPg(options = {}) {
                 report.rag.documentsSkipped += 1;
                 const found = await pool.query('SELECT rowid FROM rag_documents WHERE id = $1', [String(r.id)]);
                 pgRowid = found.rows[0] ? Number(found.rows[0].rowid) : undefined;
+                if (pgRowid !== undefined && fields.contentTokens) {
+                  await pool.query(
+                    `UPDATE rag_documents
+                     SET title_tokens = $1, content_tokens = $2, search_tokens = $3
+                     WHERE rowid = $4 AND (title_tokens = '' OR content_tokens = '')`,
+                    [fields.titleTokens, fields.contentTokens, fields.searchTokens, pgRowid],
+                  ).catch(() => {});
+                }
               }
 
               if (pgRowid !== undefined && r.embedding != null) {

@@ -549,11 +549,13 @@ test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans ac
       500,
       'sesshash1234',
       JSON.stringify({
+        providerModel: 'deepseek/deepseek-chat',
         promptTokens: 4000,
         cachedTokens: 2000,
         cacheWriteTokens: 200,
         prefixChanged: false,
         systemPromptChars: 4200,
+        historyMessagesCount: 24,
         contextUtilization: 0.0313,
         ttfbMs: 180,
       }),
@@ -569,13 +571,52 @@ test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans ac
       350,
       'sesshash1234',
       JSON.stringify({
+        providerModel: 'deepseek/deepseek-chat',
         promptTokens: 6000,
         cachedTokens: 4000,
         cacheWriteTokens: 0,
         prefixChanged: true,
+        prefixDeltaChars: 200,
         systemPromptChars: 4400,
+        historyMessagesCount: 36,
         contextUtilization: 0.0469,
         ttfbMs: 120,
+      }),
+    );
+    ins.run(
+      'b'.repeat(32),
+      '5'.repeat(16),
+      null,
+      'rag_recall',
+      'saul_recall',
+      'ok',
+      now - 2500,
+      12,
+      'sesshash1234',
+      JSON.stringify({
+        toolName: 'saul_recall',
+        hitCount: 2,
+        top1Score: 0.72,
+        ftsUsed: true,
+        cacheHit: true,
+      }),
+    );
+    ins.run(
+      'b'.repeat(32),
+      '6'.repeat(16),
+      null,
+      'rag_recall',
+      'saul_recall',
+      'fallback',
+      now - 2200,
+      18,
+      'sesshash1234',
+      JSON.stringify({
+        toolName: 'saul_recall',
+        hitCount: 1,
+        top1Score: 0.64,
+        ftsUsed: true,
+        fallbackReason: 'embedding_offline_lexical',
       }),
     );
     ins.run(
@@ -626,9 +667,19 @@ test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans ac
     assert.equal(json.kvCache.cacheHitRate, 0.6);
     assert.equal(json.kvCache.prefixStableRate, 0.5);
     assert.equal(json.kvCache.prefixMutations, 1);
+    assert.equal(json.kvCache.zeroCacheCalls, 0);
     assert.equal(json.kvCache.avgSystemPromptChars, 4300);
+    assert.equal(json.kvCache.avgHistoryMessages, 30);
+    assert.equal(json.kvCache.maxHistoryMessages, 36);
+    assert.equal(json.kvCache.byModel['deepseek/deepseek-chat'].calls, 2);
+    assert.equal(json.kvCache.byModel['deepseek/deepseek-chat'].cacheHitRate, 0.6);
+    assert.equal(json.kvCache.byModel['deepseek/deepseek-chat'].prefixMutations, 1);
     assert.equal(json.kvCache.maxContextUtilization, 0.0469);
     assert.equal(json.kvCache.ttfbMs.sampleCount, 2);
+    assert.equal(json.rag.count, 2);
+    assert.equal(json.rag.cacheHits, 1);
+    assert.equal(json.rag.cacheHitRate, 0.5);
+    assert.equal(json.rag.fallbackCount, 1);
     assert.equal(json.compaction.count, 1);
     assert.equal(json.compaction.totalCompactedMessages, 24);
     assert.equal(json.compaction.totalSavedTokens, 18500);

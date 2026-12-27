@@ -2127,11 +2127,20 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
   const getVar = (k, fallback) => process.env[k] || fileEnv[k] || fallback;
 
   const ragDbPath = getVar('SAUL_RAG_DB_PATH', path.join(REPO_ROOT, '.local', 'rag', 'saul-rag.sqlite'));
+  const dbBackend = String(getVar('SAUL_DB_BACKEND', 'sqlite')).trim().toLowerCase();
   const embedBaseUrl = getVar('SAUL_EMBEDDING_BASE_URL', 'http://127.0.0.1:11434/v1').replace(
     'host.docker.internal',
     '127.0.0.1',
   );
   const embedModel = getVar('SAUL_EMBEDDING_MODEL', 'bge-m3');
+  const liveEnv = { ...fileEnv, ...process.env, SAUL_POSTGRES_HOST: '127.0.0.1' };
+  const liveRagConfig = {
+    embeddingBaseUrl: embedBaseUrl,
+    embeddingModel: embedModel,
+    ...(dbBackend === 'postgres' || dbBackend === 'postgresql' || dbBackend === 'pg'
+      ? { dbBackend: 'postgres' }
+      : {}),
+  };
   const nineRouterPort = getVar('NINE_ROUTER_PORT', '20138');
   const nineRouterUrl = getVar('NINE_ROUTER_URL', `http://127.0.0.1:${nineRouterPort}`).replace(/\/+$/u, '');
   const nineRouterKey = getVar('SAUL_9ROUTER_API_KEY', '');
@@ -2154,7 +2163,8 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
       queryText: item.query,
       namespaces: ['canon'],
       topK: 2,
-      config: { embeddingBaseUrl: embedBaseUrl, embeddingModel: embedModel },
+      config: liveRagConfig,
+      env: liveEnv,
     });
     ragLatencies.push(Date.now() - t0);
     if (!res.ok) {
@@ -2176,7 +2186,8 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
       queryText: item.query,
       namespaces: ['canon'],
       topK: 2,
-      config: { embeddingBaseUrl: embedBaseUrl, embeddingModel: embedModel },
+      config: liveRagConfig,
+      env: liveEnv,
     });
     ragLatencies.push(Date.now() - t0);
     if (!res.ok) {

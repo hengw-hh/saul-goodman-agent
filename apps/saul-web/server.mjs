@@ -912,6 +912,9 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
         count: 0,
         hitRate: 0,
         ftsUsedRate: 0,
+        cacheHits: 0,
+        cacheHitRate: 0,
+        fallbackCount: 0,
         rerankEligibleCount: 0,
         rerankUsedCount: 0,
         rerankUsedRate: 0,
@@ -951,9 +954,13 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
         cacheHitRate: 0,
         prefixStableRate: 0,
         prefixMutations: 0,
+        zeroCacheCalls: 0,
         avgSystemPromptChars: 0,
+        avgHistoryMessages: 0,
+        maxHistoryMessages: 0,
         maxContextUtilization: 0,
         ttfbMs: summarizeNumbers([]),
+        byModel: {},
       },
       compaction: {
         count: 0,
@@ -977,6 +984,8 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
   const rerankDurs = [];
   let ragHits = 0;
   let ragFts = 0;
+  let ragCacheHits = 0;
+  let ragFallbackCount = 0;
   let rerankEligible = 0;
   let rerankUsed = 0;
   const scoreBuckets = { '<0.46': 0, '0.46-0.55': 0, '0.55-0.65': 0, '>=0.65': 0 };
@@ -1014,9 +1023,13 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
   let cacheWriteTokens = 0;
   let prefixChecked = 0;
   let prefixMutations = 0;
+  let zeroCacheCalls = 0;
   const sysPromptChars = [];
+  const historyMsgCounts = [];
+  let maxHistoryMessages = 0;
   let maxContextUtilization = 0;
   const llmTtfbs = [];
+  const kvByModelRaw = {};
 
   const compactionDurs = [];
   let totalCompactedMessages = 0;
@@ -1053,6 +1066,10 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       if (r.status === 'ok') turnOk++;
     } else if (r.kind === 'rag_recall') {
       ragDurs.push(dur);
+      if (attrs.cacheHit === true) ragCacheHits++;
+      if (r.status === 'fallback' || (typeof attrs.fallbackReason === 'string' && attrs.fallbackReason.length > 0)) {
+        ragFallbackCount++;
+      }
       if (attrs.rerankEligible === true) {
         rerankEligible++;
         if (attrs.rerankUsed === true) rerankUsed++;
@@ -1117,17 +1134,25 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
     } else if (r.kind === 'llm_call') {
       llmCalls++;
       const pTok = Number(attrs.promptTokens || 0);
-      if (Number.isFinite(pTok) && pTok > 0) totalInputTokens += pTok;
+      const validPTok = Number.isFinite(pTok) && pTok > 0 ? pTok : 0;
+      totalInputTokens += validPTok;
       const cTok = Number(attrs.cachedTokens || 0);
-      if (Number.isFinite(cTok) && cTok > 0) cachedTokens += cTok;
+      const validCTok = Number.isFinite(cTok) && cTok > 0 ? cTok : 0;
+      cachedTokens += validCTok;
+      if (validPTok > 0 && validCTok === 0) zeroCacheCalls++;
       const cwTok = Number(attrs.cacheWriteTokens || 0);
       if (Number.isFinite(cwTok) && cwTok > 0) cacheWriteTokens += cwTok;
+      const isPrefixMutated = attrs.prefixChanged === true;
       if (typeof attrs.prefixChanged === 'boolean') {
         prefixChecked++;
-        if (attrs.prefixChanged) prefixMutations++;
+        if (isPrefixMutated) prefixMutations++;
       }
       if (typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars) && attrs.systemPromptChars > 0) {
         sysPromptChars.push(attrs.systemPromptChars);
+      }
+      if (typeof attrs.historyMessagesCount === 'number' && Number.isFinite(attrs.historyMessagesCount) && attrs.historyMessagesCount >= 0) {
+        historyMsgCounts.push(attrs.historyMessagesCount);
+        maxHistoryMessages = Math.max(maxHistoryMessages, Math.round(attrs.historyMessagesCount));
       }
       if (typeof attrs.contextUtilization === 'number' && Number.isFinite(attrs.contextUtilization)) {
         maxContextUtilization = Math.max(maxContextUtilization, attrs.contextUtilization);
@@ -1135,6 +1160,12 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       if (typeof attrs.ttfbMs === 'number' && Number.isFinite(attrs.ttfbMs) && attrs.ttfbMs >= 0) {
         llmTtfbs.push(attrs.ttfbMs);
       }
+      const modelKey = typeof attrs.providerModel === 'string' && attrs.providerModel ? attrs.providerModel : 'unknown';
+      kvByModelRaw[modelKey] ??= { calls: 0, totalInputTokens: 0, cachedTokens: 0, prefixMutations: 0 };
+      kvByModelRaw[modelKey].calls++;
+      kvByModelRaw[modelKey].totalInputTokens += validPTok;
+      kvByModelRaw[modelKey].cachedTokens += validCTok;
+      if (isPrefixMutated) kvByModelRaw[modelKey].prefixMutations++;
     } else if (r.kind === 'compaction') {
       compactionDurs.push(dur);
       const cmpMsgs = Number(attrs.compactedCount || 0);
@@ -1167,6 +1198,17 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
 
   const ttsCharStats = summarizeNumbers(ttsChars);
   const sysPromptStats = summarizeNumbers(sysPromptChars);
+  const histMsgStats = summarizeNumbers(historyMsgCounts);
+  const kvByModel = {};
+  for (const [modelKey, st] of Object.entries(kvByModelRaw)) {
+    kvByModel[modelKey] = {
+      calls: st.calls,
+      totalInputTokens: Math.round(st.totalInputTokens),
+      cachedTokens: Math.round(st.cachedTokens),
+      cacheHitRate: st.totalInputTokens > 0 ? Number((st.cachedTokens / st.totalInputTokens).toFixed(4)) : 0,
+      prefixMutations: st.prefixMutations,
+    };
+  }
   return {
     ok: true,
     dbAvailable: true,
@@ -1182,6 +1224,9 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       count: ragDurs.length,
       hitRate: ragDurs.length ? Number((ragHits / ragDurs.length).toFixed(4)) : 0,
       ftsUsedRate: ragHits ? Number((ragFts / ragHits).toFixed(4)) : 0,
+      cacheHits: ragCacheHits,
+      cacheHitRate: ragDurs.length ? Number((ragCacheHits / ragDurs.length).toFixed(4)) : 0,
+      fallbackCount: ragFallbackCount,
       rerankEligibleCount: rerankEligible,
       rerankUsedCount: rerankUsed,
       rerankUsedRate: rerankEligible ? Number((rerankUsed / rerankEligible).toFixed(4)) : 0,
@@ -1238,9 +1283,13 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       cacheHitRate: totalInputTokens > 0 ? Number((cachedTokens / totalInputTokens).toFixed(4)) : 0,
       prefixStableRate: prefixChecked > 0 ? Number(((prefixChecked - prefixMutations) / prefixChecked).toFixed(4)) : 0,
       prefixMutations,
+      zeroCacheCalls,
       avgSystemPromptChars: Math.round(sysPromptStats.avg),
+      avgHistoryMessages: Number(histMsgStats.avg.toFixed(1)),
+      maxHistoryMessages,
       maxContextUtilization: Number(maxContextUtilization.toFixed(4)),
       ttfbMs: summarizeNumbers(llmTtfbs),
+      byModel: kvByModel,
     },
     compaction: {
       count: compactionDurs.length,
