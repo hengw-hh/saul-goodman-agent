@@ -15,7 +15,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.deepEqual(cfg.agents.defaults.compaction, {
     enabled: true,
     mode: 'safeguard',
-    keepRecentTokens: 16000,
+    keepRecentTokens: 10000,
     recentTurnsPreserve: 4,
     identifierPolicy: 'strict',
     qualityGuard: {
@@ -28,6 +28,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
     },
     notifyUser: false,
   });
+  assert.equal(cfg.models.providers.nine_router.models.find((m) => m.id === 'saul-chat')?.contextWindow, 40000);
   assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
   assert.equal(cfg.tools.profile, 'minimal');
   assert.deepEqual(cfg.tools.alsoAllow, [

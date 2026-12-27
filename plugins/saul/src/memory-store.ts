@@ -10,8 +10,8 @@ export const SECTION_TITLE = '## 客户卷宗备忘（由 saul_remember 写入�
 export const SECTION_START = '<!-- saul-remember:start -->';
 export const SECTION_END = '<!-- saul-remember:end -->';
 export const MAX_ENTRY_CHARS = 300;
-/** Managed section budget per file; older bullets compact into one digest line beyond it. */
-export const SECTION_BUDGET: Record<MemoryScope, number> = { private: 3000, public: 1200 };
+/** Managed section budget per file; older bullets compact into one digest line and spill to cold storage beyond it. */
+export const SECTION_BUDGET: Record<MemoryScope, number> = { private: 1800, public: 1000 };
 /** Whole-file ceiling, below agents.defaults.bootstrapMaxChars (20000) so the file is never truncated at injection. */
 export const FILE_BUDGET: Record<MemoryScope, number> = { private: 16000, public: 6000 };
 const COMPACT_LINE_MAX = 500;
