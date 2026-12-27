@@ -71,6 +71,9 @@ export function makeOpenClawConfig(
         workspace: '/home/node/.openclaw/workspace',
         model: { primary: `nine_router/${model}` },
         userTimezone: 'Asia/Shanghai',
+        heartbeat: {
+          every: '0m',
+        },
         compaction: {
           enabled: true,
           mode: 'safeguard',
