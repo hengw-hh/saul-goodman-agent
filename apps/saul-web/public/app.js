@@ -977,7 +977,7 @@ function renderMetricsData(m) {
     return;
   }
   els.metricsSummary.textContent = m.dbAvailable
-    ? `最近 ${m.windowHours}h · 共 ${m.totalSpans} 条脱敏 Span（SQLite 滚动遥测）`
+    ? `最近 ${m.windowHours}h · 共 ${m.totalSpans} 条脱敏 Span（滚动遥测）`
     : `最近 ${m.windowHours}h · 尚无遥测数据（对话或触发工具后自动生成）`;
 
   const card = (k, v, sub) =>
@@ -999,6 +999,17 @@ function renderMetricsData(m) {
     (m.rag?.rerankEligibleCount ?? 0) > 0
       ? ` · canon精排 ${fmtPct(m.rag?.rerankUsedRate)} (${m.rag?.rerankLatencyMs?.p50 ?? 0}ms)`
       : '';
+  const ragExtra = [
+    (m.rag?.cacheHits ?? 0) > 0 ? `缓存 ${m.rag.cacheHits}` : '',
+    (m.rag?.fallbackCount ?? 0) > 0 ? `词法降级 ${m.rag.fallbackCount}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const ragExtraSuffix = ragExtra ? ` · ${ragExtra}` : '';
+  const kvHistSuffix =
+    (m.kvCache?.maxHistoryMessages ?? 0) > 0
+      ? ` · 历史均 ${m.kvCache.avgHistoryMessages ?? 0}/峰 ${m.kvCache.maxHistoryMessages} 条`
+      : '';
   const docStats = m.documents ?? {};
   const docSub = docStats.count
     ? `正常 ${docStats.okCount ?? 0} · 扫描降级 ${docStats.scannedCount ?? 0} · 均页 ${docStats.pageCountAvg ?? 0} · P50 ${docStats.latencyMs?.p50 ?? 0}ms`
@@ -1017,7 +1028,7 @@ function renderMetricsData(m) {
     card(
       'RAG RECALL',
       `${m.rag?.count ?? 0} 次 · 命中 ${fmtPct(m.rag?.hitRate)}`,
-      `${ragTop} · P50 ${m.rag?.latencyMs?.p50 ?? 0}ms${ragRerank}`,
+      `${ragTop} · P50 ${m.rag?.latencyMs?.p50 ?? 0}ms${ragRerank}${ragExtraSuffix}`,
     ),
     card(
       'DOCUMENTS (PDF/DOCX)',
@@ -1037,7 +1048,7 @@ function renderMetricsData(m) {
     card(
       'KV CACHE & PREFIX',
       `${m.kvCache?.llmCalls ?? 0} 次 · 命中 ${fmtPct(m.kvCache?.cacheHitRate)}`,
-      `前缀稳定 ${fmtPct(m.kvCache?.prefixStableRate)} (变异 ${m.kvCache?.prefixMutations ?? 0}) · 均长 ${m.kvCache?.avgSystemPromptChars ?? 0}c`,
+      `前缀稳定 ${fmtPct(m.kvCache?.prefixStableRate)} (变异 ${m.kvCache?.prefixMutations ?? 0}) · 均长 ${m.kvCache?.avgSystemPromptChars ?? 0}c${kvHistSuffix}`,
     ),
     card(
       'CONTEXT & COMPACTION',

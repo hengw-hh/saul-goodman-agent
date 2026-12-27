@@ -230,6 +230,14 @@ class FakePgPool implements PgQueryable {
     if (/^SELECT COUNT\(\*\) AS n FROM telemetry_spans$/iu.test(sql)) {
       return { rows: [{ n: this.spans.length } as R], rowCount: 1 };
     }
+    if (/^SELECT session_hash, start_time_ms, attributes_json\s+FROM telemetry_spans/iu.test(sql)) {
+      const limit = Number(values[0] ?? 128);
+      const rows = this.spans
+        .filter((s) => s.kind === 'llm_call' && s.session_hash != null)
+        .sort((a, b) => Number(b.start_time_ms) - Number(a.start_time_ms) || Number(b.id) - Number(a.id))
+        .slice(0, limit);
+      return { rows: rows as R[], rowCount: rows.length };
+    }
 
     // --- rag_index_meta / rag_documents / rag_document_vectors ---
     if (/^SELECT value FROM rag_index_meta WHERE key = \$1$/iu.test(sql)) {
@@ -642,6 +650,56 @@ test('PgTelemetryStore + SaulTelemetry keeps recordSpan synchronous, batches ide
   const queried = await pgStore.querySince(now - 60_000, 10);
   assert.equal(queried.length, 3);
   telemetry.close();
+
+  // 3. Cross-restart KV cache prefix hydration from PostgreSQL detects first-turn mutation + delta
+  const restartPool = new FakePgPool();
+  const restartPgStore = new PgTelemetryStore({ pool: restartPool });
+  const sessionKey = 'agent:main:whatsapp:direct:+15055034455';
+  const telA = new SaulTelemetry({ dbBackend: 'postgres', pgStore: restartPgStore, nowMs: () => now });
+  telA.recordLlmInput(
+    {
+      runId: 'pg-r1',
+      systemPrompt: 'PG_STATIC_PREFIX_V1',
+      historyMessages: [{ role: 'user', content: 'hello' }],
+      tools: [{ name: 'saul_recall' }],
+    },
+    { sessionKey },
+  );
+  now += 50;
+  telA.recordLlmOutput(
+    { runId: 'pg-r1', provider: 'deepseek', model: 'deepseek-chat', usage: { input: 200, cacheRead: 1800 } },
+    { sessionKey },
+  );
+  await telA.flushPg();
+  telA.close();
+
+  // Fresh SaulTelemetry instance simulates container restart
+  now += 5000;
+  const telB = new SaulTelemetry({ dbBackend: 'postgres', pgStore: restartPgStore, nowMs: () => now });
+  const hydratedCount = await telB.hydratePrefixState();
+  assert.equal(hydratedCount, 1);
+  telB.recordLlmInput(
+    {
+      runId: 'pg-r2',
+      systemPrompt: 'PG_STATIC_PREFIX_V1_DRIFT',
+      historyMessages: [{}, {}],
+      tools: [{ name: 'saul_recall' }],
+    },
+    { sessionKey },
+  );
+  now += 60;
+  telB.recordLlmOutput(
+    { runId: 'pg-r2', provider: 'deepseek', model: 'deepseek-chat', usage: { input: 1900, cacheRead: 100 } },
+    { sessionKey },
+  );
+  await telB.flushPg();
+  telB.close();
+
+  const llmSpans = restartPool.spans.filter((s) => s.kind === 'llm_call');
+  assert.equal(llmSpans.length, 2);
+  const afterRestartAttrs = JSON.parse(String(llmSpans[1]!.attributes_json)) as Record<string, unknown>;
+  assert.equal(afterRestartAttrs.prefixChanged, true);
+  assert.equal(afterRestartAttrs.prefixDeltaChars, 6);
 });
 
 test('PgRagStore + rag-runtime hybrid pgvector search enforces namespace isolation, cold archive/forget, and canon-only rerank', async () => {
