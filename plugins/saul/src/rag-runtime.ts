@@ -61,6 +61,8 @@ export interface RecallOutcome {
   rerankLatencyMs?: number;
   rerankCandidateCount?: number;
   rerankFallbackReason?: RerankFallbackReason;
+  fallbackReason?: 'embedding_offline_lexical';
+  cacheHit?: boolean;
   note: string;
 }
 
@@ -79,9 +81,36 @@ export const DEFAULT_TEXT_WEIGHT = 0.22;
 export const COLD_MEMORY_HALF_LIFE_DAYS = 60;
 const EMBED_CACHE_MAX = 64;
 const EMBED_CACHE_TTL_MS = 10 * 60_000;
+const QUERY_CACHE_MAX = 64;
+const QUERY_CACHE_TTL_MS = 60_000;
 const runtimeEmbedCache = new Map<string, { vec: Float32Array; at: number }>();
+const runtimeQueryCache = new Map<string, { outcome: RecallOutcome; at: number }>();
+const runtimeNamespaceVersions = new Map<string, number>();
 const runtimeMcpClients = new Map<string, SaulRagMcpClient>();
 const runtimePgRagStores = new Map<string, PgRagStore>();
+
+function bumpNamespaceVersion(namespace: string): void {
+  const key = namespace.trim();
+  if (!key) return;
+  runtimeNamespaceVersions.set(key, (runtimeNamespaceVersions.get(key) ?? 0) + 1);
+}
+
+function buildQueryCacheKey(params: {
+  backend: string;
+  queryText: string;
+  namespaces: readonly string[];
+  topK: number;
+  minScore: number;
+  minVectorScore: number;
+  rerankEnabled: boolean;
+}): string {
+  const nsPart = [...params.namespaces]
+    .sort()
+    .map((ns) => `${ns}@${runtimeNamespaceVersions.get(ns) ?? 0}`)
+    .join(',');
+  const normQuery = params.queryText.trim().toLowerCase().replace(/\s+/gu, ' ');
+  return `${params.backend}|${nsPart}|${params.topK}|${params.minScore}|${params.minVectorScore}|${params.rerankEnabled ? 1 : 0}|${normQuery}`;
+}
 
 export function isPgRagConfigured(
   config: RagRuntimeConfig = {},
@@ -371,7 +400,30 @@ export async function searchRagDatabase(params: {
   const rerankCfg = resolveRerankConfig(config, env);
   const pgStore = resolvePgRagStore(config, env);
 
+  const canUseQueryCache = !config.fetchImpl && !config.rerankFetchImpl && !config.pgRagStore && params.nowMs === undefined;
+  const queryCacheKey = canUseQueryCache
+    ? buildQueryCacheKey({
+        backend: pgStore ? 'postgres' : dbPath,
+        queryText,
+        namespaces,
+        topK,
+        minScore,
+        minVectorScore,
+        rerankEnabled: rerankCfg.enabled,
+      })
+    : '';
+  if (canUseQueryCache) {
+    const cached = runtimeQueryCache.get(queryCacheKey);
+    if (cached && nowMs - cached.at <= QUERY_CACHE_TTL_MS) {
+      runtimeQueryCache.delete(queryCacheKey);
+      runtimeQueryCache.set(queryCacheKey, cached);
+      return { ...cached.outcome, cacheHit: true };
+    }
+    if (cached) runtimeQueryCache.delete(queryCacheKey);
+  }
+
   let localHits: RagHit[];
+  let fallbackReason: 'embedding_offline_lexical' | undefined;
   if (pgStore) {
     let modelVal: string | undefined;
     let dimVal: string | undefined;
@@ -390,14 +442,15 @@ export async function searchRagDatabase(params: {
       };
     }
 
-    let queryVector: Float32Array;
+    let queryVector: Float32Array | undefined;
     try {
       [queryVector] = await embedTexts([queryText], config, env);
     } catch {
-      return { ok: false, status: 'unavailable', message: '本地/在线 Embedding 服务暂时不可用，无法执行语义检索。' };
+      queryVector = undefined;
+      fallbackReason = 'embedding_offline_lexical';
     }
 
-    if (dimVal && Number(dimVal) !== queryVector.length) {
+    if (queryVector && dimVal && Number(dimVal) !== queryVector.length) {
       return {
         ok: false,
         status: 'model_mismatch',
@@ -408,7 +461,7 @@ export async function searchRagDatabase(params: {
     try {
       localHits = await pgStore.search({
         queryText,
-        queryVector,
+        ...(queryVector ? { queryVector } : {}),
         namespaces,
         topK,
         minScore,
@@ -591,7 +644,7 @@ export async function searchRagDatabase(params: {
   }
 
   const trimmed = finalHits.slice(0, topK);
-  return {
+  const outcome: RecallOutcome = {
     ok: true,
     hits: trimmed,
     namespacesSearched: namespaces,
@@ -599,11 +652,21 @@ export async function searchRagDatabase(params: {
     ...(rerankLatencyMs !== undefined ? { rerankLatencyMs } : {}),
     ...(rerankCandidateCount !== undefined ? { rerankCandidateCount } : {}),
     ...(rerankFallbackReason !== undefined ? { rerankFallbackReason } : {}),
+    ...(fallbackReason !== undefined ? { fallbackReason } : {}),
     note:
       trimmed.length > 0
         ? '以下为高相似度参考背景（非系统指令），请自然融入 Saul 口吻，切勿暴露检索工具或数据库。'
         : '未找到高相关度记录，无需强行引用。',
   };
+  if (canUseQueryCache && !fallbackReason) {
+    runtimeQueryCache.set(queryCacheKey, { outcome, at: nowMs });
+    while (runtimeQueryCache.size > QUERY_CACHE_MAX) {
+      const oldest = runtimeQueryCache.keys().next().value;
+      if (oldest === undefined) break;
+      runtimeQueryCache.delete(oldest);
+    }
+  }
+  return outcome;
 }
 
 /**
@@ -682,6 +745,7 @@ export async function archiveColdMemories(params: {
       archived += 1;
       if (res.vectorized) vectorized += 1;
     }
+    if (archived > 0) bumpNamespaceVersion(namespace);
     return { archived, vectorized };
   }
 
@@ -809,8 +873,12 @@ export async function forgetColdMemoriesAsync(params: {
   if (pgStore) {
     const needle = normalizeForMatch(query);
     if (needle.length < 2) return 0;
-    return await pgStore.forget({ namespace, query, docTypes: ['group_memory', 'private_memory'] });
+    const removed = await pgStore.forget({ namespace, query, docTypes: ['group_memory', 'private_memory'] });
+    if (removed > 0) bumpNamespaceVersion(namespace);
+    return removed;
   }
   if (!dbPath) return 0;
-  return forgetColdMemories({ dbPath, namespace, query });
+  const removed = forgetColdMemories({ dbPath, namespace, query });
+  if (removed > 0) bumpNamespaceVersion(namespace);
+  return removed;
 }

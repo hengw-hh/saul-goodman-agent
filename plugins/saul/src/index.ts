@@ -328,8 +328,11 @@ export { initPgTelemetrySchema, PgTelemetryStore } from './pg-telemetry-store.js
 export {
   buildPgTsQuery,
   buildSearchTokensText,
+  buildWeightedLexicalFields,
+  extractDocumentLexicalTokens,
   extractLexicalTokens,
   formatPgVector,
+  fuseHybridRagCandidates,
   initPgRagSchema,
   parsePgVector,
   PgRagStore,

@@ -29,7 +29,7 @@ function makeFakeMigrationPool() {
     ragVectors,
     async query(text, values = []) {
       const sql = text.trim();
-      if (/^CREATE\s+(?:TABLE|INDEX|EXTENSION)/iu.test(sql)) {
+      if (/^(?:CREATE\s+(?:TABLE|INDEX|EXTENSION)|ALTER\s+TABLE)/iu.test(sql)) {
         return { rows: [], rowCount: 0 };
       }
       if (/^INSERT INTO saul_approvals/iu.test(sql)) {
@@ -71,8 +71,21 @@ function makeFakeMigrationPool() {
           title: String(values[3]),
           content: String(values[4]),
           search_tokens: String(values[7]),
+          title_tokens: String(values[8] ?? ''),
+          content_tokens: String(values[9] ?? ''),
         });
         return { rows: [{ rowid }], rowCount: 1 };
+      }
+      if (/^UPDATE rag_documents/iu.test(sql)) {
+        const rowid = Number(values[3]);
+        const doc = ragDocs.get(rowid);
+        if (doc && (!doc.title_tokens || !doc.content_tokens)) {
+          doc.title_tokens = String(values[0]);
+          doc.content_tokens = String(values[1]);
+          doc.search_tokens = String(values[2]);
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
       }
       if (/^SELECT rowid FROM rag_documents WHERE id = \$1$/iu.test(sql)) {
         const rowid = ragDocsById.get(String(values[0]));

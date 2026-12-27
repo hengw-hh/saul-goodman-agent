@@ -17,8 +17,11 @@ import {
 import {
   buildPgTsQuery,
   buildSearchTokensText,
+  buildWeightedLexicalFields,
+  extractDocumentLexicalTokens,
   extractLexicalTokens,
   formatPgVector,
+  fuseHybridRagCandidates,
   parsePgVector,
   PgRagStore,
 } from '../src/pg-rag-store.js';
@@ -42,7 +45,7 @@ class FakePgPool implements PgQueryable {
 
   async query<R = Record<string, unknown>>(text: string, values: readonly unknown[] = []): Promise<PgQueryResult<R>> {
     const sql = text.trim();
-    if (/^CREATE\s+(?:TABLE|INDEX|EXTENSION)/iu.test(sql)) {
+    if (/^(?:CREATE\s+(?:TABLE|INDEX|EXTENSION)|ALTER\s+TABLE)/iu.test(sql)) {
       return { rows: [], rowCount: 0 };
     }
 
@@ -268,25 +271,35 @@ class FakePgPool implements PgQueryable {
         metadata_json: String(values[5]),
         content_hash: String(values[6]),
         search_tokens: String(values[7]),
-        created_at: Number(values[8]),
-        updated_at: Number(values[9]),
+        title_tokens: String(values[8] ?? ''),
+        content_tokens: String(values[9] ?? ''),
+        created_at: Number(values[10] ?? values[8]),
+        updated_at: Number(values[11] ?? values[9]),
       };
       this.ragDocs.set(rowid, doc);
       this.ragDocsById.set(doc.id, rowid);
       return { rows: [{ rowid } as R], rowCount: 1 };
     }
     if (/^UPDATE rag_documents/iu.test(sql)) {
-      const rowid = Number(values[8]);
+      const rowid = Number(values[values.length - 1]);
       const existing = this.ragDocs.get(rowid);
       if (existing) {
-        existing.namespace = String(values[0]);
-        existing.doc_type = String(values[1]);
-        existing.title = String(values[2]);
-        existing.content = String(values[3]);
-        existing.metadata_json = String(values[4]);
-        existing.content_hash = String(values[5]);
-        existing.search_tokens = String(values[6]);
-        existing.updated_at = Number(values[7]);
+        if (values.length >= 11) {
+          existing.namespace = String(values[0]);
+          existing.doc_type = String(values[1]);
+          existing.title = String(values[2]);
+          existing.content = String(values[3]);
+          existing.metadata_json = String(values[4]);
+          existing.content_hash = String(values[5]);
+          existing.search_tokens = String(values[6]);
+          existing.title_tokens = String(values[7]);
+          existing.content_tokens = String(values[8]);
+          existing.updated_at = Number(values[9]);
+        } else {
+          existing.title_tokens = String(values[0]);
+          existing.content_tokens = String(values[1]);
+          existing.search_tokens = String(values[2]);
+        }
       }
       return { rows: [], rowCount: existing ? 1 : 0 };
     }
@@ -296,50 +309,82 @@ class FakePgPool implements PgQueryable {
       this.ragVectors.set(rowid, vec);
       return { rows: [], rowCount: 1 };
     }
-    if (/^SELECT d\.rowid, d\.id, d\.namespace, d\.doc_type, d\.title, d\.content, d\.metadata_json, d\.created_at,\s+\(1 - \(v\.embedding <=> \$1::vector\)\)/iu.test(sql)) {
+    const cosine = (a: Float32Array, b: Float32Array): number => {
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      for (let i = 0; i < a.length; i += 1) {
+        dot += a[i]! * b[i]!;
+        na += a[i]! * a[i]!;
+        nb += b[i]! * b[i]!;
+      }
+      return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+    };
+    if (/^SELECT d\.rowid, d\.id, d\.namespace, d\.doc_type, d\.title, d\.content, d\.metadata_json, d\.created_at,\s+\(1 - /iu.test(sql)) {
       const qVec = parsePgVector(values[0]);
-      const tsQuery = String(values[1] ?? '');
-      const qTokens = tsQuery ? tsQuery.split('|').map((s) => s.trim()).filter(Boolean) : [];
-      const namespaces = new Set((values[2] as string[]) ?? []);
-      const hasDocTypes = values.length === 6;
-      const docTypes = hasDocTypes ? new Set((values[3] as string[]) ?? []) : null;
-      const minVec = Number(hasDocTypes ? values[4] : values[3]);
-      const limit = Number(hasDocTypes ? values[5] : values[4]);
-
-      const cosine = (a: Float32Array, b: Float32Array): number => {
-        let dot = 0;
-        let na = 0;
-        let nb = 0;
-        for (let i = 0; i < a.length; i += 1) {
-          dot += a[i]! * b[i]!;
-          na += a[i]! * a[i]!;
-          nb += b[i]! * b[i]!;
-        }
-        return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-      };
-
+      const namespaces = new Set((values[1] as string[]) ?? []);
+      const hasDocTypes = values.length === 4;
+      const docTypes = hasDocTypes ? new Set((values[2] as string[]) ?? []) : null;
+      const limit = Number(hasDocTypes ? values[3] : values[2]);
       const rows: Array<Record<string, unknown>> = [];
       for (const doc of this.ragDocs.values()) {
         if (!namespaces.has(String(doc.namespace))) continue;
         if (docTypes && !docTypes.has(String(doc.doc_type))) continue;
         const vec = this.ragVectors.get(Number(doc.rowid));
         if (!vec || vec.length !== qVec.length) continue;
-        const vectorScore = cosine(qVec, vec);
-        if (vectorScore < minVec) continue;
-        const docTokens = new Set(String(doc.search_tokens ?? '').split(/\s+/u).filter(Boolean));
-        let overlap = 0;
-        for (const qt of qTokens) {
-          if (docTokens.has(qt)) overlap += 1;
-        }
-        const rawTextRank = qTokens.length > 0 ? overlap / qTokens.length : 0;
-        rows.push({
-          ...doc,
-          vector_score: vectorScore,
-          raw_text_rank: rawTextRank,
-        });
+        rows.push({ ...doc, vector_score: cosine(qVec, vec) });
       }
       rows.sort((a, b) => Number(b.vector_score) - Number(a.vector_score));
       return { rows: rows.slice(0, limit) as R[], rowCount: Math.min(rows.length, limit) };
+    }
+    if (/^SELECT d\.rowid, d\.id, d\.namespace, d\.doc_type, d\.title, d\.content, d\.metadata_json, d\.created_at,\s+CASE/iu.test(sql)) {
+      const tsQuery = String(values[0] ?? '');
+      const rawQuery = String(values[1] ?? '').toLowerCase();
+      const qTokens = tsQuery ? tsQuery.split('|').map((s) => s.trim()).filter(Boolean) : [];
+      const namespaces = new Set((values[2] as string[]) ?? []);
+      const hasDocTypes = values.length === 5;
+      const docTypes = hasDocTypes ? new Set((values[3] as string[]) ?? []) : null;
+      const limit = Number(hasDocTypes ? values[4] : values[3]);
+      const rows: Array<Record<string, unknown>> = [];
+      for (const doc of this.ragDocs.values()) {
+        if (!namespaces.has(String(doc.namespace))) continue;
+        if (docTypes && !docTypes.has(String(doc.doc_type))) continue;
+        const bag = `${String(doc.title_tokens ?? '')} ${String(doc.content_tokens ?? '')} ${String(doc.search_tokens ?? '')}`
+          .split(/\s+/u)
+          .filter(Boolean);
+        let matchCount = 0;
+        for (const qt of qTokens) {
+          for (const bt of bag) {
+            if (bt === qt) matchCount += 1;
+          }
+        }
+        const ftsRank = qTokens.length > 0 && matchCount > 0 ? matchCount / (qTokens.length * 2) : 0;
+        const titleLower = String(doc.title ?? '').toLowerCase();
+        const contentLower = String(doc.content ?? '').toLowerCase();
+        const trgmSim =
+          rawQuery.length >= 2 && (titleLower.includes(rawQuery) || contentLower.includes(rawQuery))
+            ? 0.55
+            : ftsRank > 0
+              ? 0.25
+              : 0;
+        if (ftsRank > 0 || trgmSim >= 0.25) {
+          rows.push({ ...doc, fts_rank: ftsRank, trgm_sim: trgmSim });
+        }
+      }
+      rows.sort((a, b) => Number(b.fts_rank) * 2 + Number(b.trgm_sim) - (Number(a.fts_rank) * 2 + Number(a.trgm_sim)));
+      return { rows: rows.slice(0, limit) as R[], rowCount: Math.min(rows.length, limit) };
+    }
+    if (/^SELECT doc_rowid, \(1 - \(embedding <=> \$1::vector\)\) AS vector_score/iu.test(sql)) {
+      const qVec = parsePgVector(values[0]);
+      const rowids = (values[1] as number[]) ?? [];
+      const rows: Array<Record<string, unknown>> = [];
+      for (const rid of rowids) {
+        const vec = this.ragVectors.get(Number(rid));
+        if (vec && vec.length === qVec.length) {
+          rows.push({ doc_rowid: Number(rid), vector_score: cosine(qVec, vec) });
+        }
+      }
+      return { rows: rows as R[], rowCount: rows.length };
     }
     if (/^SELECT rowid, content, title FROM rag_documents WHERE namespace = \$1/iu.test(sql)) {
       const ns = String(values[0]);
@@ -736,5 +781,70 @@ test('PgRagStore + rag-runtime hybrid pgvector search enforces namespace isolati
   assert.equal(removed, 1);
 
   await assert.rejects(() => pgRagStore.forget({ namespace: 'canon', query: 'Chuck' }), /cannot_forget_canon/u);
+
+  // Dual-branch strong-lexical rescue: exact term match rescued even when cosine similarity is 0.40 (< minVectorScore 0.47)
+  const docTokensWithTf = extractDocumentLexicalTokens('1216 1216 1216 查克 查克');
+  assert.equal(docTokensWithTf.split(' ').filter((t) => t === '1216').length, 3, 'document tokens must preserve term frequency');
+  const weighted = buildWeightedLexicalFields('1216 大宪章', '查克在听证会上提到 1216 大宪章');
+  assert.ok(weighted.titleTokens.includes('1216'));
+  assert.ok(weighted.contentTokens.includes('查克'));
+
+  const fused = fuseHybridRagCandidates(
+    [
+      {
+        id: 'canon:exact-rescue',
+        namespace: 'canon',
+        docType: 'episode',
+        title: '1216 Magna Carta 查克听证会',
+        content: 'Mesa Verde address tampered from 1261 to 1216 before the bar hearing.',
+        metadata: {},
+        createdAt: Date.now(),
+        vectorScore: 0.41,
+        vectorRank: 5,
+        ftsRank: 0.65,
+        trgmSim: 0.55,
+        lexicalRank: 1,
+      },
+      {
+        id: 'canon:noise',
+        namespace: 'canon',
+        docType: 'episode',
+        title: 'Unrelated coffee shop',
+        content: 'Someone buys coffee in the morning.',
+        metadata: {},
+        createdAt: Date.now(),
+        vectorScore: 0.25,
+        vectorRank: 10,
+        ftsRank: 0,
+        trgmSim: 0.05,
+      },
+    ],
+    { queryText: '1216 Magna Carta', topK: 2, minScore: 0.46, minVectorScore: 0.47 },
+  );
+  assert.equal(fused.length, 1);
+  assert.equal(fused[0]!.id, 'canon:exact-rescue');
+  assert.ok(fused[0]!.textScore >= 0.7);
+
+  // Embedding offline fallback: degrades cleanly to PostgreSQL lexical-only recall
+  const offlineOutcome = await searchRagDatabase({
+    dbPath: '',
+    queryText: 'Chicanery 查克听证会 1216',
+    namespaces: ['canon'],
+    config: {
+      pgRagStore,
+      embeddingBaseUrl: 'http://mock/v1',
+      embeddingModel: 'bge-m3',
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    },
+  });
+  assert.equal(offlineOutcome.ok, true);
+  if (offlineOutcome.ok) {
+    assert.equal(offlineOutcome.fallbackReason, 'embedding_offline_lexical');
+    assert.equal(offlineOutcome.hits.length, 1);
+    assert.equal(offlineOutcome.hits[0]!.id, 'canon:chicanery');
+  }
+
   await pgRagStore.close();
 });
