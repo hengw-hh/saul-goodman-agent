@@ -954,6 +954,8 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
         cacheHitRate: 0,
         prefixStableRate: 0,
         prefixMutations: 0,
+        relocatableMutations: 0,
+        multiStepCalls: 0,
         zeroCacheCalls: 0,
         avgSystemPromptChars: 0,
         avgHistoryMessages: 0,
@@ -1023,6 +1025,8 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
   let cacheWriteTokens = 0;
   let prefixChecked = 0;
   let prefixMutations = 0;
+  let relocatableMutations = 0;
+  let multiStepCalls = 0;
   let zeroCacheCalls = 0;
   const sysPromptChars = [];
   const historyMsgCounts = [];
@@ -1146,6 +1150,12 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       if (typeof attrs.prefixChanged === 'boolean') {
         prefixChecked++;
         if (isPrefixMutated) prefixMutations++;
+      }
+      if (attrs.relocatableChanged === true) {
+        relocatableMutations++;
+      }
+      if (Number(attrs.llmStepCount || 1) > 1) {
+        multiStepCalls++;
       }
       if (typeof attrs.systemPromptChars === 'number' && Number.isFinite(attrs.systemPromptChars) && attrs.systemPromptChars > 0) {
         sysPromptChars.push(attrs.systemPromptChars);
@@ -1283,6 +1293,8 @@ export function aggregateTelemetryRows(rows, { windowHours = 24, webTtftSamples 
       cacheHitRate: totalInputTokens > 0 ? Number((cachedTokens / totalInputTokens).toFixed(4)) : 0,
       prefixStableRate: prefixChecked > 0 ? Number(((prefixChecked - prefixMutations) / prefixChecked).toFixed(4)) : 0,
       prefixMutations,
+      relocatableMutations,
+      multiStepCalls,
       zeroCacheCalls,
       avgSystemPromptChars: Math.round(sysPromptStats.avg),
       avgHistoryMessages: Number(histMsgStats.avg.toFixed(1)),

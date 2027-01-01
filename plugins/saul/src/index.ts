@@ -315,7 +315,9 @@ export { registerSaulRemember } from './remember.js';
 export {
   buildOtlpTracePayload,
   registerSaulTelemetry,
+  resolveContextUtilization,
   SaulTelemetry,
+  splitRelocatableSystemPrompt,
 } from './telemetry.js';
 export {
   createPgPool,

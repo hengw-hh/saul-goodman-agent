@@ -107,6 +107,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'imageFailed',
   'imagesCount',
   'inboundVoice',
+  'llmStepCount',
   'marginTo1200',
   'marginTo900',
   'messageCount',
@@ -128,6 +129,7 @@ const ALLOWED_ATTR_KEYS = new Set<string>([
   'reactionOutcome',
   'reactionTarget',
   'reason',
+  'relocatableChanged',
   'replacedThinking',
   'requestBytes',
   'rerankCandidateCount',
@@ -182,6 +184,70 @@ function canonicalSerialize(value: unknown, seen = new WeakSet<object>()): strin
   return `{${keys
     .map((k) => `${JSON.stringify(k)}:${canonicalSerialize((value as Record<string, unknown>)[k], seen)}`)
     .join(',')}}`;
+}
+
+const RELOCATABLE_BOUNDARY_OPEN = '<!-- OPENCLAW-RELOCATABLE-BOUNDARY -->';
+const RELOCATABLE_BOUNDARY_CLOSE = '<!-- /OPENCLAW-RELOCATABLE-BOUNDARY -->';
+
+/**
+ * Split a system prompt around OpenClaw's relocatable boundary markers so dynamic tail/relocatable
+ * blocks do not trigger false stable-prefix mutations. Only splits when markers are unambiguous
+ * (single opening marker before single closing marker).
+ */
+export function splitRelocatableSystemPrompt(systemPrompt: string): {
+  stablePrompt: string;
+  relocatableBlock: string;
+} {
+  const openIdx = systemPrompt.indexOf(RELOCATABLE_BOUNDARY_OPEN);
+  if (openIdx < 0) return { stablePrompt: systemPrompt, relocatableBlock: '' };
+  const closeIdx = systemPrompt.indexOf(RELOCATABLE_BOUNDARY_CLOSE);
+  if (closeIdx < openIdx) return { stablePrompt: systemPrompt, relocatableBlock: '' };
+  if (systemPrompt.indexOf(RELOCATABLE_BOUNDARY_OPEN, openIdx + RELOCATABLE_BOUNDARY_OPEN.length) !== -1) {
+    return { stablePrompt: systemPrompt, relocatableBlock: '' };
+  }
+  if (systemPrompt.indexOf(RELOCATABLE_BOUNDARY_CLOSE, closeIdx + RELOCATABLE_BOUNDARY_CLOSE.length) !== -1) {
+    return { stablePrompt: systemPrompt, relocatableBlock: '' };
+  }
+  const before = systemPrompt.slice(0, openIdx);
+  const relocatableBlock = systemPrompt.slice(openIdx + RELOCATABLE_BOUNDARY_OPEN.length, closeIdx);
+  const after = systemPrompt.slice(closeIdx + RELOCATABLE_BOUNDARY_CLOSE.length);
+  return {
+    stablePrompt: `${before}${after}`,
+    relocatableBlock,
+  };
+}
+
+/**
+ * Compute single-step context window occupancy from either authoritative contextUsage,
+ * per-step normalized cumulative promptTokens (when llmStepCount > 1), or raw promptTokens.
+ */
+export function resolveContextUtilization(params: {
+  promptTokens: number;
+  contextUsagePromptTokens?: number;
+  contextBudget: number;
+  llmStepCount: number;
+}): { windowPromptTokens: number; contextUtilization: number } {
+  const budget = safeNonNegNumber(params.contextBudget);
+  if (budget <= 0) {
+    return { windowPromptTokens: 0, contextUtilization: 0 };
+  }
+  let windowPromptTokens: number;
+  if (
+    typeof params.contextUsagePromptTokens === 'number' &&
+    Number.isFinite(params.contextUsagePromptTokens) &&
+    params.contextUsagePromptTokens > 0
+  ) {
+    windowPromptTokens = params.contextUsagePromptTokens;
+  } else {
+    const promptTokens = safeNonNegNumber(params.promptTokens);
+    const steps =
+      typeof params.llmStepCount === 'number' && Number.isFinite(params.llmStepCount) ? params.llmStepCount : 1;
+    windowPromptTokens = steps > 1 ? Math.round(promptTokens / steps) : promptTokens;
+  }
+  return {
+    windowPromptTokens,
+    contextUtilization: windowPromptTokens / budget,
+  };
 }
 
 /** Deterministic 12-hex SHA-256 content hash for observability; never returns plaintext. */
@@ -308,6 +374,7 @@ interface ActiveTurn {
 
 interface SessionPrefixState {
   systemPromptHash: string;
+  relocatableHash?: string;
   toolsHash: string;
   systemPromptChars: number;
   updatedAt: number;
@@ -321,9 +388,11 @@ interface PendingLlmInput {
   systemPromptChars: number;
   prefixChanged: boolean;
   prefixDeltaChars: number;
+  relocatableChanged: boolean;
   toolsChanged: boolean;
   historyMessagesCount: number;
   imagesCount: number;
+  llmStepCount: number;
   ttfbMs?: number;
   requestBytes?: number;
   outputRecorded: boolean;
@@ -555,7 +624,9 @@ export class SaulTelemetry {
       const sessionKey = (context?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
       const sessionHash = hashSessionKey(sessionKey);
       const systemPromptStr = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
-      const systemPromptHash = hashStableContent(systemPromptStr);
+      const { stablePrompt, relocatableBlock } = splitRelocatableSystemPrompt(systemPromptStr);
+      const systemPromptHash = hashStableContent(stablePrompt);
+      const relocatableHash = relocatableBlock.length > 0 ? hashStableContent(relocatableBlock) : undefined;
       const toolsHash = hashStableContent(Array.isArray(event.tools) ? event.tools : []);
       const systemPromptChars = systemPromptStr.length;
       const historyMessagesCount = Array.isArray(event.historyMessages) ? event.historyMessages.length : 0;
@@ -572,17 +643,22 @@ export class SaulTelemetry {
 
       let prefixChanged = false;
       let prefixDeltaChars = 0;
+      let relocatableChanged = false;
       let toolsChanged = false;
       if (sessionHash) {
         const prev = this.sessionPrefixState.get(sessionHash);
         if (prev) {
           prefixChanged = prev.systemPromptHash !== systemPromptHash;
           prefixDeltaChars = systemPromptChars - prev.systemPromptChars;
+          relocatableChanged = Boolean(
+            prev.relocatableHash && relocatableHash && prev.relocatableHash !== relocatableHash,
+          );
           toolsChanged = prev.toolsHash !== toolsHash;
         }
         this.sessionPrefixState.delete(sessionHash);
         this.sessionPrefixState.set(sessionHash, {
           systemPromptHash,
+          ...(relocatableHash ? { relocatableHash } : {}),
           toolsHash,
           systemPromptChars,
           updatedAt: now,
@@ -592,6 +668,8 @@ export class SaulTelemetry {
 
       const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
       if (runId) {
+        const existing = this.pendingLlmInputs.get(runId);
+        const llmStepCount = existing && !existing.outputRecorded ? existing.llmStepCount + 1 : 1;
         this.completedLlmRuns.delete(runId);
         this.pendingLlmInputs.delete(runId);
         this.pendingLlmInputs.set(runId, {
@@ -602,9 +680,11 @@ export class SaulTelemetry {
           systemPromptChars,
           prefixChanged,
           prefixDeltaChars,
+          relocatableChanged,
           toolsChanged,
           historyMessagesCount,
           imagesCount,
+          llmStepCount,
           outputRecorded: false,
         });
         trimBoundedMap(this.pendingLlmInputs, MAX_TRACKED_SESSIONS);
@@ -617,6 +697,7 @@ export class SaulTelemetry {
           systemPromptChars,
           prefixChanged,
           ...(prefixChanged || prefixDeltaChars !== 0 ? { prefixDeltaChars } : {}),
+          ...(relocatableChanged ? { relocatableChanged: true } : {}),
           toolsChanged,
           historyMessagesCount,
           imagesCount,
@@ -641,6 +722,10 @@ export class SaulTelemetry {
         cacheRead?: number;
         cacheWrite?: number;
         total?: number;
+        contextUsage?: {
+          state?: string;
+          promptTokens?: number;
+        };
       };
     },
     context?: { sessionKey?: string },
@@ -667,7 +752,17 @@ export class SaulTelemetry {
         usage.total !== undefined ? safeNonNegNumber(usage.total) : promptTokens + outputTokens;
       const cacheHitRatio = promptTokens > 0 ? cachedTokens / promptTokens : 0;
       const contextBudget = safeNonNegNumber(event.contextTokenBudget);
-      const contextUtilization = contextBudget > 0 ? promptTokens / contextBudget : 0;
+      const contextUsagePromptTokens =
+        usage.contextUsage?.state === 'available'
+          ? safeNonNegNumber(usage.contextUsage.promptTokens) || undefined
+          : undefined;
+      const llmStepCount = pending?.llmStepCount ?? 1;
+      const { contextUtilization } = resolveContextUtilization({
+        promptTokens,
+        contextUsagePromptTokens,
+        contextBudget,
+        llmStepCount,
+      });
 
       const sessionKey = (context?.sessionKey ?? pending?.sessionKey ?? event.sessionId ?? '').trim() || undefined;
       const providerModel =
@@ -694,6 +789,8 @@ export class SaulTelemetry {
                 ...(pending.prefixChanged || pending.prefixDeltaChars !== 0
                   ? { prefixDeltaChars: pending.prefixDeltaChars }
                   : {}),
+                ...(pending.relocatableChanged ? { relocatableChanged: true } : {}),
+                ...(llmStepCount > 1 ? { llmStepCount } : {}),
                 toolsChanged: pending.toolsChanged,
                 historyMessagesCount: pending.historyMessagesCount,
                 imagesCount: pending.imagesCount,
@@ -778,6 +875,8 @@ export class SaulTelemetry {
                     ...(pending.prefixChanged || pending.prefixDeltaChars !== 0
                       ? { prefixDeltaChars: pending.prefixDeltaChars }
                       : {}),
+                    ...(pending.relocatableChanged ? { relocatableChanged: true } : {}),
+                    ...(pending.llmStepCount > 1 ? { llmStepCount: pending.llmStepCount } : {}),
                     toolsChanged: pending.toolsChanged,
                     historyMessagesCount: pending.historyMessagesCount,
                     imagesCount: pending.imagesCount,

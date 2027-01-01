@@ -10,8 +10,10 @@ import {
   generateTraceId,
   hashSessionKey,
   registerSaulTelemetry,
+  resolveContextUtilization,
   sanitizeSpanAttributes,
   SaulTelemetry,
+  splitRelocatableSystemPrompt,
 } from '../src/telemetry.js';
 import { TurnTrustRegistry } from '../src/remember.js';
 
@@ -621,6 +623,193 @@ test('SaulTelemetry hydrates SQLite prefix baseline across restarts and records 
       assert.equal(first.prefixChanged, false);
       assert.equal(afterRestart.prefixChanged, true);
       assert.equal(afterRestart.prefixDeltaChars, 9);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('splitRelocatableSystemPrompt isolates relocatable boundary mutations from stable prefix hashing', () => {
+  const open = '<!-- OPENCLAW-RELOCATABLE-BOUNDARY -->';
+  const close = '<!-- /OPENCLAW-RELOCATABLE-BOUNDARY -->';
+
+  const split = splitRelocatableSystemPrompt(`STABLE_HEAD\n${open}\nTIME=10:00\n${close}\nSTABLE_TAIL`);
+  assert.equal(split.stablePrompt, 'STABLE_HEAD\n\nSTABLE_TAIL');
+  assert.equal(split.relocatableBlock, '\nTIME=10:00\n');
+
+  // Absent, reversed, or duplicate markers fall back safely without stripping
+  const plain = 'PLAIN_SYSTEM_PROMPT';
+  assert.deepEqual(splitRelocatableSystemPrompt(plain), { stablePrompt: plain, relocatableBlock: '' });
+  const reversed = `${close}x${open}`;
+  assert.deepEqual(splitRelocatableSystemPrompt(reversed), { stablePrompt: reversed, relocatableBlock: '' });
+  const dupOpen = `${open}a${open}b${close}`;
+  assert.deepEqual(splitRelocatableSystemPrompt(dupOpen), { stablePrompt: dupOpen, relocatableBlock: '' });
+  const dupClose = `${open}a${close}b${close}`;
+  assert.deepEqual(splitRelocatableSystemPrompt(dupClose), { stablePrompt: dupClose, relocatableBlock: '' });
+
+  const dir = mkdtempSync(join(tmpdir(), 'saul-telemetry-reloc-'));
+  const dbPath = join(dir, 'saul-telemetry.sqlite');
+  let now = 1_700_003_000_000;
+  const sessionKey = 'agent:main:whatsapp:direct:+15055034456';
+  try {
+    const tel = new SaulTelemetry({ dbPath, nowMs: () => now });
+
+    // Turn 1: initial baseline with relocatable block
+    tel.recordLlmInput(
+      {
+        runId: 'rel-1',
+        systemPrompt: `STATIC_PREFIX_V1\n${open}\nNOW=2026-01-01T00:00Z\n${close}`,
+        tools: [{ name: 'saul_recall' }],
+      },
+      { sessionKey },
+    );
+    now += 100;
+    tel.recordLlmOutput(
+      { runId: 'rel-1', contextTokenBudget: 64000, usage: { input: 2000, cacheRead: 2000, output: 50 } },
+      { sessionKey },
+    );
+
+    // Turn 2: only relocatable block changes -> prefixChanged=false, relocatableChanged=true
+    now += 1000;
+    tel.recordLlmInput(
+      {
+        runId: 'rel-2',
+        systemPrompt: `STATIC_PREFIX_V1\n${open}\nNOW=2026-01-01T00:05Z\n${close}`,
+        tools: [{ name: 'saul_recall' }],
+      },
+      { sessionKey },
+    );
+    now += 100;
+    tel.recordLlmOutput(
+      { runId: 'rel-2', contextTokenBudget: 64000, usage: { input: 200, cacheRead: 3800, output: 50 } },
+      { sessionKey },
+    );
+
+    // Turn 3: stable prompt changes -> prefixChanged=true
+    now += 1000;
+    tel.recordLlmInput(
+      {
+        runId: 'rel-3',
+        systemPrompt: `STATIC_PREFIX_V2\n${open}\nNOW=2026-01-01T00:05Z\n${close}`,
+        tools: [{ name: 'saul_recall' }],
+      },
+      { sessionKey },
+    );
+    now += 100;
+    tel.recordLlmOutput(
+      { runId: 'rel-3', contextTokenBudget: 64000, usage: { input: 4000, cacheRead: 0, output: 50 } },
+      { sessionKey },
+    );
+
+    tel.flushSync();
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db
+        .prepare("SELECT attributes_json FROM telemetry_spans WHERE kind = 'llm_call' ORDER BY id ASC")
+        .all() as Array<{ attributes_json: string }>;
+      assert.equal(rows.length, 3);
+      const a1 = JSON.parse(rows[0]!.attributes_json) as Record<string, unknown>;
+      const a2 = JSON.parse(rows[1]!.attributes_json) as Record<string, unknown>;
+      const a3 = JSON.parse(rows[2]!.attributes_json) as Record<string, unknown>;
+
+      assert.equal(a1.prefixChanged, false);
+      assert.equal(a1.relocatableChanged, undefined);
+
+      assert.equal(a2.prefixChanged, false);
+      assert.equal(a2.relocatableChanged, true);
+      assert.equal(a2.systemPromptHash, a1.systemPromptHash);
+
+      assert.equal(a3.prefixChanged, true);
+      assert.equal(a3.relocatableChanged, undefined);
+      assert.notEqual(a3.systemPromptHash, a1.systemPromptHash);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveContextUtilization and SaulTelemetry normalize multi-step cumulative usage and prefer authoritative contextUsage', () => {
+  assert.deepEqual(
+    resolveContextUtilization({ promptTokens: 60000, contextBudget: 0, llmStepCount: 2 }),
+    { windowPromptTokens: 0, contextUtilization: 0 },
+  );
+  assert.deepEqual(
+    resolveContextUtilization({ promptTokens: 60000, contextBudget: 64000, llmStepCount: 2 }),
+    { windowPromptTokens: 30000, contextUtilization: 30000 / 64000 },
+  );
+  assert.deepEqual(
+    resolveContextUtilization({
+      promptTokens: 60000,
+      contextUsagePromptTokens: 28000,
+      contextBudget: 64000,
+      llmStepCount: 2,
+    }),
+    { windowPromptTokens: 28000, contextUtilization: 28000 / 64000 },
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'saul-telemetry-ctxutil-'));
+  const dbPath = join(dir, 'saul-telemetry.sqlite');
+  let now = 1_700_004_000_000;
+  const sessionKey = 'agent:main:web:direct:ctx-util';
+  try {
+    const tel = new SaulTelemetry({ dbPath, nowMs: () => now });
+
+    // Multi-step cumulative run: 2 llm_input events on same runId before single cumulative llm_output
+    tel.recordLlmInput({ runId: 'run-multi', systemPrompt: 'STATIC_P', tools: [] }, { sessionKey });
+    now += 150;
+    tel.recordLlmInput({ runId: 'run-multi', systemPrompt: 'STATIC_P', tools: [] }, { sessionKey });
+    now += 200;
+    tel.recordLlmOutput(
+      {
+        runId: 'run-multi',
+        contextTokenBudget: 64000,
+        usage: { input: 20000, cacheRead: 40000, output: 500 },
+      },
+      { sessionKey },
+    );
+
+    // Authoritative usage.contextUsage takes precedence over promptTokens
+    now += 500;
+    tel.recordLlmInput({ runId: 'run-auth', systemPrompt: 'STATIC_P', tools: [] }, { sessionKey });
+    now += 120;
+    tel.recordLlmOutput(
+      {
+        runId: 'run-auth',
+        contextTokenBudget: 64000,
+        usage: {
+          input: 10000,
+          cacheRead: 50000,
+          output: 300,
+          contextUsage: { state: 'available', promptTokens: 28000 },
+        },
+      },
+      { sessionKey },
+    );
+
+    tel.flushSync();
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db
+        .prepare("SELECT attributes_json FROM telemetry_spans WHERE kind = 'llm_call' ORDER BY id ASC")
+        .all() as Array<{ attributes_json: string }>;
+      assert.equal(rows.length, 2);
+
+      const multi = JSON.parse(rows[0]!.attributes_json) as Record<string, unknown>;
+      assert.equal(multi.llmStepCount, 2);
+      assert.equal(multi.contextUtilization, Number((30000 / 64000).toFixed(4)));
+      assert.notEqual(multi.contextUtilization, Number((60000 / 64000).toFixed(4)));
+
+      const auth = JSON.parse(rows[1]!.attributes_json) as Record<string, unknown>;
+      assert.equal(auth.llmStepCount, undefined);
+      assert.equal(auth.contextUtilization, Number((28000 / 64000).toFixed(4)));
     } finally {
       db.close();
     }

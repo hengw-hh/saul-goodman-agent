@@ -418,6 +418,8 @@ test('GET /api/metrics returns empty summary when DB missing, aggregates spans s
     assert.equal(emptyJson.ok, true);
     assert.equal(emptyJson.dbAvailable, false);
     assert.equal(emptyJson.totalSpans, 0);
+    assert.equal(emptyJson.kvCache.relocatableMutations, 0);
+    assert.equal(emptyJson.kvCache.multiStepCalls, 0);
 
     const cross = await fetch(`${app.base}/api/metrics`, { headers: { Origin: 'https://evil.example' } });
     assert.equal(cross.status, 403);
@@ -577,6 +579,8 @@ test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans ac
         cacheWriteTokens: 0,
         prefixChanged: true,
         prefixDeltaChars: 200,
+        relocatableChanged: true,
+        llmStepCount: 2,
         systemPromptChars: 4400,
         historyMessagesCount: 36,
         contextUtilization: 0.0469,
@@ -667,6 +671,8 @@ test('GET /api/metrics aggregates kvCache, compaction, and contextPrune spans ac
     assert.equal(json.kvCache.cacheHitRate, 0.6);
     assert.equal(json.kvCache.prefixStableRate, 0.5);
     assert.equal(json.kvCache.prefixMutations, 1);
+    assert.equal(json.kvCache.relocatableMutations, 1);
+    assert.equal(json.kvCache.multiStepCalls, 1);
     assert.equal(json.kvCache.zeroCacheCalls, 0);
     assert.equal(json.kvCache.avgSystemPromptChars, 4300);
     assert.equal(json.kvCache.avgHistoryMessages, 30);
