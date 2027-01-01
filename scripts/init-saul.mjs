@@ -66,6 +66,9 @@ export function makeOpenClawConfig(
         },
       },
     },
+    session: {
+      dmScope: 'per-channel-peer',
+    },
     agents: {
       defaults: {
         workspace: '/home/node/.openclaw/workspace',
@@ -105,7 +108,7 @@ export function makeOpenClawConfig(
               name: model,
               reasoning: false,
               input: ['text'],
-              contextWindow: 40000,
+              contextWindow: 32000,
               maxTokens: 8192,
             },
             {
@@ -152,11 +155,11 @@ export function makeOpenClawConfig(
         image: {
           enabled: true,
           maxBytes: 10485760,
-          maxChars: 2400,
+          maxChars: 1200,
           timeoutSeconds: 60,
           attachments: {
             mode: 'all',
-            maxAttachments: 4,
+            maxAttachments: 2,
           },
           prompt:
             'Accurately transcribe all legible Chinese and English text from this image (especially contract terms, clauses, amounts, dates, parties, chat screenshots, and labels) and briefly describe the visual layout or scene. Preserve numbers and wording faithfully; note any blurry or cut-off parts honestly without guessing.',
@@ -166,6 +169,9 @@ export function makeOpenClawConfig(
     plugins: {
       enabled: true,
       allow: enableWhatsApp ? ['saul', 'whatsapp'] : ['saul'],
+      slots: {
+        memory: 'none',
+      },
       entries: {
         saul: {
           enabled: true,

@@ -635,12 +635,13 @@ test('Zero-PII telemetry span and KV-cache-safe before_prompt_build hook', async
     assert.ok(!serialized.includes(secretMsgId));
     assert.ok(!serialized.includes('张三'));
 
-    // KV Cache stability: before_prompt_build must NEVER return appendSystemContext
+    // KV Cache stability: before_prompt_build must NEVER return appendSystemContext or prependSystemContext
     const bpbHooks = hooks.get('before_prompt_build') ?? [];
     for (const hook of bpbHooks) {
       const out = (await hook({ prompt: 'test' }, { sessionKey: grpSession })) as Record<string, unknown> | undefined;
       if (out) {
         assert.equal(out.appendSystemContext, undefined, 'reaction hook must not mutate appendSystemContext');
+        assert.equal(out.prependSystemContext, undefined, 'reaction hook must not mutate prependSystemContext');
       }
     }
 
@@ -653,4 +654,93 @@ test('Zero-PII telemetry span and KV-cache-safe before_prompt_build hook', async
     else (globalThis as Record<string, unknown>)[REACTION_BOUNDARY_GLOBAL] = prevGlobal;
     cleanup();
   }
+});
+
+test('formatReactablePrependContext caps direct to quoted+3 and group to quoted+5 with 32-char previews while keeping m1..m8 resolvable', async () => {
+  const trust = new TurnTrustRegistry();
+  const dmSession = 'agent:main:whatsapp:direct:+15055031234';
+  const grpSession = 'agent:main:whatsapp:group:120363000000000123@g.us';
+  trust.begin(dmSession, true);
+  trust.begin(grpSession, true);
+
+  const calls: RecordedCall[] = [];
+  const coord = new WhatsAppReactionCoordinator(
+    { thinkingEnabled: false, reactionsEnabled: true },
+    { turnTrust: trust },
+  );
+
+  // Seed 8 prior DM turns so m1..m8 exist in turn.targets
+  const longPreview = 'A very long preview message exceeding thirty-two characters easily';
+  for (let i = 1; i <= 8; i += 1) {
+    coord.registerTurnContext({
+      sessionKey: dmSession,
+      chatJid: '15055031234@s.whatsapp.net',
+      conversationKind: 'direct',
+      current: { messageId: `dm-prev-${i}`, senderLabel: `User${i}`, preview: `${i}:${longPreview}` },
+      sendReaction: async (req) => {
+        calls.push(req);
+      },
+    });
+  }
+  coord.registerTurnContext({
+    sessionKey: dmSession,
+    chatJid: '15055031234@s.whatsapp.net',
+    conversationKind: 'direct',
+    current: { messageId: 'dm-cur', senderLabel: 'Owner', preview: 'current msg' },
+    quoted: { messageId: 'dm-q', senderLabel: 'Owner', preview: `Q:${longPreview}` },
+    sendReaction: async (req) => {
+      calls.push(req);
+    },
+  });
+
+  const dmPrepend = coord.formatReactablePrependContext(dmSession) ?? '';
+  assert.ok(dmPrepend.includes('quoted(Owner): '));
+  assert.ok(dmPrepend.includes('m6(') && dmPrepend.includes('m7(') && dmPrepend.includes('m8('));
+  assert.equal(dmPrepend.includes('m1('), false);
+  assert.equal(dmPrepend.includes('m5('), false);
+  // Previews are truncated to <= 32 chars
+  for (const part of dmPrepend.replace(/^\[[^\]]*current=triggering message;\s*/u, '').replace(/\]$/u, '').split('; ')) {
+    const colonIdx = part.indexOf(': ');
+    const previewText = colonIdx >= 0 ? part.slice(colonIdx + 2) : '';
+    assert.ok(previewText.length <= 32, `DM preview exceeded 32 chars (${previewText.length}): ${previewText}`);
+  }
+  // m1 is still resolvable in turn.targets for executeOpinionReaction
+  const dmM1 = await coord.executeOpinionReaction({ target: 'm1', emoji: '👍' }, { sessionKey: dmSession });
+  assert.equal(dmM1.ok, true);
+  assert.equal(calls[0]?.messageId, 'dm-prev-1');
+
+  // Group chat with quoted + 8 recent items emits quoted + 5 (m4..m8) with <= 32-char previews
+  coord.registerTurnContext({
+    sessionKey: grpSession,
+    chatJid: '120363000000000123@g.us',
+    conversationKind: 'group',
+    current: { messageId: 'g-cur', participant: '15550000000@s.whatsapp.net', senderLabel: 'Host', preview: 'now' },
+    quoted: { messageId: 'g-q', participant: '15550000009@s.whatsapp.net', senderLabel: 'Alice', preview: `Q:${longPreview}` },
+    recent: Array.from({ length: 8 }, (_, idx) => ({
+      messageId: `g-m${idx + 1}`,
+      participant: `1555000000${idx + 1}@s.whatsapp.net`,
+      senderLabel: `M${idx + 1}`,
+      preview: `${idx + 1}:${longPreview}`,
+    })),
+    sendReaction: async (req) => {
+      calls.push(req);
+    },
+  });
+
+  const grpPrepend = coord.formatReactablePrependContext(grpSession) ?? '';
+  assert.ok(grpPrepend.includes('quoted(Alice): '));
+  for (const ref of ['m4(', 'm5(', 'm6(', 'm7(', 'm8(']) {
+    assert.ok(grpPrepend.includes(ref), `group prepend missing ${ref}`);
+  }
+  for (const ref of ['m1(', 'm2(', 'm3(']) {
+    assert.equal(grpPrepend.includes(ref), false, `group prepend should omit ${ref}`);
+  }
+  for (const part of grpPrepend.replace(/^\[[^\]]*current=triggering message;\s*/u, '').replace(/\]$/u, '').split('; ')) {
+    const colonIdx = part.indexOf(': ');
+    const previewText = colonIdx >= 0 ? part.slice(colonIdx + 2) : '';
+    assert.ok(previewText.length <= 32, `group preview exceeded 32 chars (${previewText.length}): ${previewText}`);
+  }
+  const grpM1 = await coord.executeOpinionReaction({ target: 'm1', emoji: '🔥' }, { sessionKey: grpSession });
+  assert.equal(grpM1.ok, true);
+  assert.equal(calls[1]?.messageId, 'g-m1');
 });

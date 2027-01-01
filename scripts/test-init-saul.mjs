@@ -11,6 +11,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Control UI', () => {
   const cfg = makeOpenClawConfig('saul-chat');
+  assert.deepEqual(cfg.session, { dmScope: 'per-channel-peer' });
   assert.equal(cfg.agents.defaults.model.primary, 'nine_router/saul-chat');
   assert.deepEqual(cfg.agents.defaults.heartbeat, { every: '0m' });
   assert.deepEqual(cfg.agents.defaults.compaction, {
@@ -29,7 +30,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
     },
     notifyUser: false,
   });
-  assert.equal(cfg.models.providers.nine_router.models.find((m) => m.id === 'saul-chat')?.contextWindow, 40000);
+  assert.equal(cfg.models.providers.nine_router.models.find((m) => m.id === 'saul-chat')?.contextWindow, 32000);
   assert.equal(cfg.models.providers.nine_router.apiKey.id, 'SAUL_9ROUTER_API_KEY');
   assert.equal(cfg.tools.profile, 'minimal');
   assert.deepEqual(cfg.tools.alsoAllow, [
@@ -48,8 +49,9 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.tools.media.models[1].model, 'saul-vision');
   assert.deepEqual(cfg.tools.media.models[1].capabilities, ['image']);
   assert.equal(cfg.tools.media.image.enabled, true);
+  assert.equal(cfg.tools.media.image.maxChars, 1200);
   assert.equal(cfg.tools.media.image.attachments.mode, 'all');
-  assert.equal(cfg.tools.media.image.attachments.maxAttachments, 4);
+  assert.equal(cfg.tools.media.image.attachments.maxAttachments, 2);
   assert.deepEqual(
     cfg.models.providers.nine_router.models.find((m) => m.id === 'saul-vision')?.input,
     ['text', 'image'],
@@ -58,6 +60,7 @@ test('makeOpenClawConfig enables only saul plugin, minimal tools, and local Cont
   assert.equal(cfg.tts.providers.openai.model, 'saul-tts');
   assert.equal(cfg.tts.providers.openai.voice, 'saul-v1');
   assert.deepEqual(cfg.plugins.allow, ['saul']);
+  assert.deepEqual(cfg.plugins.slots, { memory: 'none' });
   assert.equal(cfg.plugins.entries.saul.config.ragTopK, 2);
   assert.equal(cfg.plugins.entries.saul.config.ragMinScore, 0.46);
   assert.equal(cfg.plugins.entries.saul.config.ragMinVectorScore, 0.47);

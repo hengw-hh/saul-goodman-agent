@@ -116,8 +116,13 @@ test('document-intake taints WhatsApp and Web document turns, blocks LFI paths, 
       const sysParts: string[] = [];
       const preParts: string[] = [];
       for (const fn of hooks.before_prompt_build ?? []) {
-        const res = (await fn({ prompt }, ctx)) as { appendSystemContext?: string; prependContext?: string } | undefined;
-        if (res?.appendSystemContext) sysParts.push(res.appendSystemContext);
+        const res = (await fn({ prompt }, ctx)) as {
+          prependSystemContext?: string;
+          appendSystemContext?: string;
+          prependContext?: string;
+        } | undefined;
+        assert.equal(res?.appendSystemContext, undefined, 'hooks must not mutate appendSystemContext');
+        if (res?.prependSystemContext) sysParts.push(res.prependSystemContext);
         if (res?.prependContext) preParts.push(res.prependContext);
       }
       return {
@@ -482,8 +487,13 @@ test('OpenClaw 2026.9.4 staged workspace/media/inbound DOCX, multi-file markers,
       const sysParts: string[] = [];
       const preParts: string[] = [];
       for (const fn of hooks.before_prompt_build ?? []) {
-        const res = (await fn({ prompt }, ctx)) as { appendSystemContext?: string; prependContext?: string } | undefined;
-        if (res?.appendSystemContext) sysParts.push(res.appendSystemContext);
+        const res = (await fn({ prompt }, ctx)) as {
+          prependSystemContext?: string;
+          appendSystemContext?: string;
+          prependContext?: string;
+        } | undefined;
+        assert.equal(res?.appendSystemContext, undefined, 'hooks must not mutate appendSystemContext');
+        if (res?.prependSystemContext) sysParts.push(res.prependSystemContext);
         if (res?.prependContext) preParts.push(res.prependContext);
       }
       return {

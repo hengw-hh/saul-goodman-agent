@@ -307,6 +307,7 @@ export {
   COMPACT_TURN_BILINGUAL_REMINDER,
   hashStableContent,
   pruneToolResultMessage,
+  pruneUserMessageForTranscript,
   registerSaulContextHygiene,
 } from './context-hygiene.js';
 export { registerSaulVision } from './vision.js';

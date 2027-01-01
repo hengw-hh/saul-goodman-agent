@@ -8,7 +8,6 @@ import { chatKind } from './remember.js';
 import { saulTelemetry } from './telemetry.js';
 import { resolveRagMcpConfig } from './rag-mcp-client.js';
 import {
-  DEFAULT_RAG_TOP_K,
   isPgRagConfigured,
   MAX_RAG_TOP_K,
   resolveAllowedNamespaces,
@@ -26,18 +25,13 @@ const RecallParameters = Type.Object(
     query: Type.String({
       minLength: 1,
       maxLength: 200,
-      description: '简短的检索问题或关键词（例如剧集人物/事件，或本群/私聊较早之前的某件事）。',
+      description: 'Topic or keywords.',
     }),
-    source: Type.Optional(
-      Type.Union([Type.Literal('all'), Type.Literal('canon'), Type.Literal('memory')], {
-        description: '默认 all；仅查《风骚律师》/《绝命毒师》经历用 canon，仅查当前会话历史冷记忆用 memory。',
-      }),
-    ),
+    source: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('canon'), Type.Literal('memory')])),
     topK: Type.Optional(
       Type.Integer({
         minimum: 1,
         maximum: MAX_RAG_TOP_K,
-        description: `最多返回条数（默认 ${DEFAULT_RAG_TOP_K}，上限 ${MAX_RAG_TOP_K}，仅返回达到相似度阈值的结果）。`,
       }),
     ),
   },
@@ -170,8 +164,7 @@ export function registerSaulRecall(api: OpenClawPluginApi, dependencies: RecallD
     (context) => ({
       name: RECALL_TOOL_NAME,
       label: RECALL_TOOL_NAME,
-      description:
-        '按高相似度阈值按需召回《风骚律师》/《绝命毒师》角色经历，以及当前会话隔离的历史冷记忆（默认最多 2 条，不相关返回空）。',
+      description: 'Recall BCS/BB canon or scoped archived memory.',
       parameters: RecallParameters,
       async execute(_toolCallId, rawParams) {
         try {
