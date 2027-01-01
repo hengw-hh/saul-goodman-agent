@@ -307,6 +307,7 @@ export {
   COMPACT_TURN_BILINGUAL_REMINDER,
   hashStableContent,
   pruneToolResultMessage,
+  pruneUserMessageForTranscript,
   registerSaulContextHygiene,
 } from './context-hygiene.js';
 export { registerSaulVision } from './vision.js';
@@ -314,7 +315,9 @@ export { registerSaulRemember } from './remember.js';
 export {
   buildOtlpTracePayload,
   registerSaulTelemetry,
+  resolveContextUtilization,
   SaulTelemetry,
+  splitRelocatableSystemPrompt,
 } from './telemetry.js';
 export {
   createPgPool,

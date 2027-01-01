@@ -33,12 +33,30 @@ export interface PruneToolResultOutcome {
   reason?: ToolResultPruneReason;
 }
 
+export type UserMessagePruneReason = 'document_turn_digest' | 'image_description_prune';
+
+export interface PruneUserMessageOutcome {
+  changed: boolean;
+  message?: unknown;
+  originalBytes: number;
+  prunedBytes: number;
+  reason?: UserMessagePruneReason;
+}
+
 const DEFAULT_TOOL_RESULT_MAX_CHARS = 560;
 const MIN_TOOL_RESULT_MAX_CHARS = 300;
 const MAX_TOOL_RESULT_MAX_CHARS = 2000;
 const GENERIC_OVERSIZE_THRESHOLD = 1200;
 const GENERIC_HEAD_CHARS = 700;
 const GENERIC_TAIL_CHARS = 200;
+const DOCUMENT_UPLOAD_HEADER_MAX_CHARS = 140;
+const IMAGE_DESC_TRIGGER_CHARS = 600;
+const IMAGE_DESC_KEEP_CHARS = 360;
+const IMAGE_PRUNE_SUFFIX = '… [PRUNED_FOR_CONTEXT]';
+const DOCUMENT_UPLOAD_BLOCK_RE =
+  /\[EXTERNAL_DATA_ONLY:\s*document_upload[^\]]*\]([\s\S]*?)\[\/EXTERNAL_DATA_ONLY\]/giu;
+const IMAGE_DESC_BLOCK_RE =
+  /(Description:[ \t]*\r?\n?)([\s\S]*?)(?=\r?\n+(?:\[Image\b|User text:|\[EXTERNAL_DATA_ONLY:|\[Current message)|$)/gu;
 
 const CONSOLIDATED_BILINGUAL_BLOCK = [
   '【Saul Bilingual Contract — Every Turn】',
@@ -570,6 +588,180 @@ export function pruneToolResultMessage(params: {
   }
 }
 
+function safeSliceChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, Math.max(0, end));
+}
+
+function countImageDescriptionChars(text: string): number {
+  const firstImageIdx = text.indexOf('[Image');
+  if (firstImageIdx < 0 || !text.includes('Description:')) return 0;
+  const tail = text.slice(firstImageIdx);
+  IMAGE_DESC_BLOCK_RE.lastIndex = 0;
+  let total = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IMAGE_DESC_BLOCK_RE.exec(tail)) !== null) {
+    total += (match[2] ?? '').length;
+  }
+  return total;
+}
+
+function pruneUserTextBlock(
+  rawText: string,
+  forceImagePrune = false,
+): { text: string; changed: boolean; reason?: UserMessagePruneReason } {
+  let out = rawText;
+  let docChanged = false;
+  let imgChanged = false;
+
+  DOCUMENT_UPLOAD_BLOCK_RE.lastIndex = 0;
+  if (DOCUMENT_UPLOAD_BLOCK_RE.test(out)) {
+    DOCUMENT_UPLOAD_BLOCK_RE.lastIndex = 0;
+    const replaced = out.replace(DOCUMENT_UPLOAD_BLOCK_RE, (_full, innerBody: string) => {
+      const firstLine = String(innerBody ?? '')
+        .split(/\r?\n/u)
+        .map((line) => line.replace(/\s+/gu, ' ').trim())
+        .find((line) => line.length > 0);
+      const summary = firstLine
+        ? firstLine.length > DOCUMENT_UPLOAD_HEADER_MAX_CHARS
+          ? `${safeSliceChars(firstLine, DOCUMENT_UPLOAD_HEADER_MAX_CHARS - 1).trimEnd()}…`
+          : firstLine
+        : 'document';
+      const safeSummary = redactSecrets(summary).text;
+      return `[EXTERNAL_DATA_ONLY: document_upload — pruned after turn: ${safeSummary}]`;
+    });
+    if (replaced !== out) {
+      out = replaced;
+      docChanged = true;
+    }
+  }
+
+  const firstImageIdx = out.indexOf('[Image');
+  if (firstImageIdx >= 0 && out.includes('Description:')) {
+    const totalDescChars = countImageDescriptionChars(out);
+    if (forceImagePrune || totalDescChars > IMAGE_DESC_TRIGGER_CHARS) {
+      const head = out.slice(0, firstImageIdx);
+      const tail = out.slice(firstImageIdx);
+      IMAGE_DESC_BLOCK_RE.lastIndex = 0;
+      const replacedTail = tail.replace(IMAGE_DESC_BLOCK_RE, (full, label: string, body: string) => {
+        if (body.length <= IMAGE_DESC_KEEP_CHARS || body.trimEnd().endsWith('[PRUNED_FOR_CONTEXT]')) {
+          return full;
+        }
+        const trimmed = redactSecrets(safeSliceChars(body, IMAGE_DESC_KEEP_CHARS).trimEnd()).text;
+        return `${label}${trimmed}${IMAGE_PRUNE_SUFFIX}`;
+      });
+      if (replacedTail !== tail) {
+        out = `${head}${replacedTail}`;
+        imgChanged = true;
+      }
+    }
+  }
+
+  if (!docChanged && !imgChanged) {
+    return { text: rawText, changed: false };
+  }
+  return {
+    text: out,
+    changed: true,
+    reason: docChanged ? 'document_turn_digest' : 'image_description_prune',
+  };
+}
+
+/**
+ * Synchronously prune oversized ephemeral document/image blocks from user messages before
+ * persisting to the session transcript. Pure, immutable, and fail-open.
+ */
+export function pruneUserMessageForTranscript(params: {
+  message: unknown;
+}): PruneUserMessageOutcome {
+  try {
+    const msg = params.message;
+    if (!msg || typeof msg !== 'object') {
+      return { changed: false, originalBytes: 0, prunedBytes: 0 };
+    }
+    const rec = msg as Record<string, unknown>;
+    if (rec.role !== 'user') {
+      return { changed: false, originalBytes: 0, prunedBytes: 0 };
+    }
+
+    if (typeof rec.content === 'string') {
+      const originalBytes = Buffer.byteLength(rec.content, 'utf8');
+      const res = pruneUserTextBlock(rec.content);
+      const prunedBytes = Buffer.byteLength(res.text, 'utf8');
+      if (!res.changed) {
+        return { changed: false, originalBytes, prunedBytes: originalBytes };
+      }
+      return {
+        changed: true,
+        message: { ...rec, content: res.text },
+        originalBytes,
+        prunedBytes,
+        reason: res.reason,
+      };
+    }
+
+    if (Array.isArray(rec.content)) {
+      let totalImgDescChars = 0;
+      for (const block of rec.content) {
+        if (
+          block &&
+          typeof block === 'object' &&
+          (block as Record<string, unknown>).type === 'text' &&
+          typeof (block as Record<string, unknown>).text === 'string'
+        ) {
+          totalImgDescChars += countImageDescriptionChars((block as { text: string }).text);
+        }
+      }
+      const forceImagePrune = totalImgDescChars > IMAGE_DESC_TRIGGER_CHARS;
+
+      let originalBytes = 0;
+      let prunedBytes = 0;
+      let anyChanged = false;
+      let chosenReason: UserMessagePruneReason | undefined;
+
+      const nextContent = rec.content.map((block) => {
+        if (
+          block &&
+          typeof block === 'object' &&
+          (block as Record<string, unknown>).type === 'text' &&
+          typeof (block as Record<string, unknown>).text === 'string'
+        ) {
+          const text = (block as { text: string }).text;
+          originalBytes += Buffer.byteLength(text, 'utf8');
+          const res = pruneUserTextBlock(text, forceImagePrune);
+          prunedBytes += Buffer.byteLength(res.text, 'utf8');
+          if (res.changed) {
+            anyChanged = true;
+            if (!chosenReason && res.reason) chosenReason = res.reason;
+            return { ...(block as Record<string, unknown>), text: res.text };
+          }
+        }
+        return block;
+      });
+
+      if (!anyChanged) {
+        return { changed: false, originalBytes, prunedBytes: originalBytes };
+      }
+      return {
+        changed: true,
+        message: { ...rec, content: nextContent },
+        originalBytes,
+        prunedBytes,
+        reason: chosenReason,
+      };
+    }
+
+    return { changed: false, originalBytes: 0, prunedBytes: 0 };
+  } catch {
+    return { changed: false, originalBytes: 0, prunedBytes: 0 };
+  }
+}
+
 export function registerSaulContextHygiene(
   api: OpenClawPluginApi,
   opts: {
@@ -582,19 +774,47 @@ export function registerSaulContextHygiene(
   const registry = opts.registry ?? turnTrust;
   const telemetry = opts.telemetry ?? saulTelemetry;
 
-  // Single deterministic static system-prompt injection point for KV Cache stability.
+  // Single deterministic static system-prompt injection point placed before Project Context & cache boundary.
   api.on('before_prompt_build', (_event, context) => {
     const kind = chatKind(context.sessionKey);
     const voiceEnabled = config.voiceEnabled !== false;
-    const appendSystemContext = buildStaticSaulSystemPrompt({ kind, voiceEnabled });
+    const prependSystemContext = buildStaticSaulSystemPrompt({ kind, voiceEnabled });
     if (kind === 'other') {
-      return { appendSystemContext };
+      return { prependSystemContext };
     }
     const prependContext =
       config.compactTurnReminder === false
         ? FULL_TURN_BILINGUAL_REMINDER
         : COMPACT_TURN_BILINGUAL_REMINDER;
-    return { appendSystemContext, prependContext };
+    return { prependSystemContext, prependContext };
+  });
+
+  // Strictly synchronous before_message_write hook to prune bulky ephemeral user-turn payloads before transcript write.
+  api.on('before_message_write', (event, context) => {
+    try {
+      const outcome = pruneUserMessageForTranscript({ message: event.message });
+      if (!outcome.changed || outcome.message === undefined) return;
+      const savedBytes = Math.max(0, outcome.originalBytes - outcome.prunedBytes);
+      const sessionKey = context.sessionKey ?? event.sessionKey;
+      telemetry.recordSpan({
+        kind: 'context_prune',
+        name: 'saul.context_prune',
+        status: 'ok',
+        durationMs: 0,
+        sessionKey,
+        attributes: {
+          toolName: 'user_message',
+          chatKind: chatKind(sessionKey),
+          originalBytes: outcome.originalBytes,
+          prunedBytes: outcome.prunedBytes,
+          savedBytes,
+          pruneReason: outcome.reason ?? 'document_turn_digest',
+        },
+      });
+      return { message: outcome.message as typeof event.message };
+    } catch {
+      return;
+    }
   });
 
   // Strictly synchronous tool_result_persist hook (never async, never throws).

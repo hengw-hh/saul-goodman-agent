@@ -11,19 +11,17 @@ const DailyBriefingParameters = Type.Object(
     city: Type.String({
       minLength: 1,
       maxLength: 80,
-      description: 'Target city or district name (Chinese or English, e.g., "上海", "北京海淀区", "Haidian, Beijing") or "lat,lon".',
+      description: 'City/district or "lat,lon".',
     }),
     date: Type.Optional(
       Type.String({
         pattern: '^\\d{4}-\\d{2}-\\d{2}$',
-        description: 'Optional YYYY-MM-DD date override (defaults to today in Asia/Shanghai).',
       }),
     ),
     timezone: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 40,
-        description: 'Optional IANA timezone (defaults to Asia/Shanghai).',
       }),
     ),
   },
@@ -83,8 +81,7 @@ export function registerSaulDailyBriefing(
   api.registerTool({
     name: DAILY_BRIEFING_TOOL_NAME,
     label: 'Saul Daily Briefing',
-    description:
-      'Fetch live daily weather via Open-Meteo and compute the exact Gregorian-to-Ganzhi Five-Elements (五行) outfit color guide for a city/district.',
+    description: 'Live weather and Ganzhi Five-Elements (五行) outfit guide.',
     parameters: DailyBriefingParameters,
     async execute(_toolCallId: string, rawParams: DailyBriefingParams) {
       const data = await runDailyBriefing(rawParams, opts);

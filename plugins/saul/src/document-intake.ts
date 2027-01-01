@@ -66,13 +66,13 @@ const ParseDocumentParameters = Type.Object(
     filePath: Type.String({
       minLength: 1,
       maxLength: 512,
-      description: '已通过入站通道保存在允许媒体目录内的 PDF 或 DOCX 文件路径。',
+      description: 'Inbound PDF/DOCX path.',
     }),
     clauseQuery: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 120,
-        description: '可选：要重点定位的条款编号或关键词（例如 "第五条" 或 "违约金"）。',
+        description: 'Clause keyword.',
       }),
     ),
   },
@@ -434,8 +434,7 @@ export function registerSaulDocumentIntake(
     (context) => ({
       name: PARSE_DOCUMENT_TOOL_NAME,
       label: PARSE_DOCUMENT_TOOL_NAME,
-      description:
-        '本地纯 JS 解析允许入站目录内的 PDF/DOCX 合同文档并按条款分块提取风险摘要（扫描件自动降级提示转截图识图；严禁写入记忆）。',
+      description: 'Parse inbound PDF/DOCX into risk-tagged clause digest.',
       parameters: ParseDocumentParameters,
       async execute(_toolCallId, rawParams) {
         try {

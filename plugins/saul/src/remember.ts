@@ -48,18 +48,10 @@ const RememberParameters = Type.Object(
     text: Type.String({
       minLength: 1,
       maxLength: 600,
-      description: '一条简短的客户偏好或长期事实（一句话，不超过 300 字）。forget 时填要删除的关键词或原句。',
+      description: 'Durable fact/preference or forget keyword.',
     }),
-    scope: Type.Optional(
-      Type.Union([Type.Literal('private'), Type.Literal('public')], {
-        description: '默认 private（仅 Owner 私聊写入 MEMORY.md）。群聊或公开偏好使用 public。',
-      }),
-    ),
-    action: Type.Optional(
-      Type.Union([Type.Literal('add'), Type.Literal('forget')], {
-        description: '默认 add；删除旧记忆用 forget。',
-      }),
-    ),
+    scope: Type.Optional(Type.Union([Type.Literal('private'), Type.Literal('public')])),
+    action: Type.Optional(Type.Union([Type.Literal('add'), Type.Literal('forget')])),
   },
   { additionalProperties: false },
 );
@@ -1045,8 +1037,7 @@ export function registerSaulRemember(
     (context) => ({
       name: REMEMBER_TOOL_NAME,
       label: REMEMBER_TOOL_NAME,
-      description:
-        '写入或删除客户长期记忆（Owner 私聊→MEMORY.md，群聊 scope="public"→该群专属记忆文件，私聊 scope="public"→USER.md）。仅在返回 ok:true 时才能声称已记住；若返回 status="pending_approval" 必须告知审批编号。',
+      description: 'Save or forget scoped client memory (DM private, public, or per-group).',
       parameters: RememberParameters,
       async execute(_toolCallId, rawParams) {
         try {

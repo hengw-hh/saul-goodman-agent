@@ -1010,6 +1010,10 @@ function renderMetricsData(m) {
     (m.kvCache?.maxHistoryMessages ?? 0) > 0
       ? ` · 历史均 ${m.kvCache.avgHistoryMessages ?? 0}/峰 ${m.kvCache.maxHistoryMessages} 条`
       : '';
+  const kvRelocSuffix =
+    (m.kvCache?.relocatableMutations ?? 0) > 0
+      ? ` · 动态块变更 ${m.kvCache.relocatableMutations}`
+      : '';
   const docStats = m.documents ?? {};
   const docSub = docStats.count
     ? `正常 ${docStats.okCount ?? 0} · 扫描降级 ${docStats.scannedCount ?? 0} · 均页 ${docStats.pageCountAvg ?? 0} · P50 ${docStats.latencyMs?.p50 ?? 0}ms`
@@ -1048,7 +1052,7 @@ function renderMetricsData(m) {
     card(
       'KV CACHE & PREFIX',
       `${m.kvCache?.llmCalls ?? 0} 次 · 命中 ${fmtPct(m.kvCache?.cacheHitRate)}`,
-      `前缀稳定 ${fmtPct(m.kvCache?.prefixStableRate)} (变异 ${m.kvCache?.prefixMutations ?? 0}) · 均长 ${m.kvCache?.avgSystemPromptChars ?? 0}c${kvHistSuffix}`,
+      `前缀稳定 ${fmtPct(m.kvCache?.prefixStableRate)} (变异 ${m.kvCache?.prefixMutations ?? 0}) · 均长 ${m.kvCache?.avgSystemPromptChars ?? 0}c${kvHistSuffix}${kvRelocSuffix}`,
     ),
     card(
       'CONTEXT & COMPACTION',

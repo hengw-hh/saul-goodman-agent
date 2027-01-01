@@ -29,28 +29,20 @@ const WebLookupParameters = Type.Object(
     query: Type.String({
       minLength: 1,
       maxLength: 200,
-      description:
-        'Search keywords to verify online when local saul_recall has no hits or lacks exact quotes/details. Prefer concise English keywords for Better Call Saul / Breaking Bad quotes and scenes (e.g., "Better Call Saul lightning bolts fingertips", "Squat Cobbler", "Howard Hamlin Plan and Execution").',
+      description: 'Keywords (EN for BCS/BB quotes).',
     }),
     scope: Type.Optional(
-      Type.Union(
-        [
-          Type.Literal('auto'),
-          Type.Literal('quotes'),
-          Type.Literal('bcs_wiki'),
-          Type.Literal('general'),
-        ],
-        {
-          description:
-            'auto (default) chooses the best public sources; quotes prioritizes Wikiquote + Breaking Bad Wiki; bcs_wiki prioritizes Breaking Bad Wiki + Wikipedia; general searches Wikipedia + DuckDuckGo.',
-        },
-      ),
+      Type.Union([
+        Type.Literal('auto'),
+        Type.Literal('quotes'),
+        Type.Literal('bcs_wiki'),
+        Type.Literal('general'),
+      ]),
     ),
     maxResults: Type.Optional(
       Type.Integer({
         minimum: 1,
         maximum: 4,
-        description: 'Maximum number of verified web reference snippets to return (default 3, max 4).',
       }),
     ),
   },
@@ -639,8 +631,7 @@ export function registerSaulWebLookup(
     () => ({
       name: WEB_LOOKUP_TOOL_NAME,
       label: WEB_LOOKUP_TOOL_NAME,
-      description:
-        'Controlled public-web lookup (Wikiquote, Breaking Bad/Better Call Saul Wiki, English & Chinese Wikipedia, DuckDuckGo) for verifying quotes, iconic scenes, minor episode details, or external facts when local saul_recall has no hits or lacks detail.',
+      description: 'Public-web lookup (Wikiquote, BB Wiki, Wikipedia, DDG) for quotes/facts.',
       parameters: WebLookupParameters,
       async execute(_toolCallId, rawParams) {
         try {

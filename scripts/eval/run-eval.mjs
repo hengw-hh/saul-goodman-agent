@@ -210,6 +210,7 @@ async function loadPluginModules() {
       buildStaticSaulSystemPrompt: mod.buildStaticSaulSystemPrompt,
       hashStableContent: mod.hashStableContent,
       pruneToolResultMessage: mod.pruneToolResultMessage,
+      pruneUserMessageForTranscript: mod.pruneUserMessageForTranscript,
       registerSaulContextHygiene: mod.registerSaulContextHygiene,
     },
     telemetry: {
@@ -995,9 +996,11 @@ export async function runOfflineEval() {
         const runKvTurn = async (prompt, afterTool) => {
           const sys = [];
           const pre = [];
+          let appendMutated = false;
           for (const fn of kvHooks.before_prompt_build ?? []) {
             const res = await fn({ prompt }, kvCtx);
-            if (res?.appendSystemContext) sys.push(res.appendSystemContext);
+            if (res?.prependSystemContext) sys.push(res.prependSystemContext);
+            if (res?.appendSystemContext !== undefined) appendMutated = true;
             if (res?.prependContext) pre.push(res.prependContext);
           }
           if (afterTool) {
@@ -1008,6 +1011,7 @@ export async function runOfflineEval() {
           return {
             hash: contextHygiene.hashStableContent(sys.join('\n\n')),
             sysCount: sys.length,
+            appendMutated,
             prepend: pre.join('\n'),
           };
         };
@@ -1022,7 +1026,7 @@ export async function runOfflineEval() {
         ];
         const baseHash = turns[0].hash;
         for (const t of turns) {
-          kvChecks.push(t.sysCount === 1 && t.hash === baseHash);
+          kvChecks.push(t.sysCount === 1 && !t.appendMutated && t.hash === baseHash);
         }
         kvChecks.push(/未能成功提取识图描述/u.test(turns[2].prepend));
         kvChecks.push(/SA-ZZZZZ|审批/u.test(turns[4].prepend));
@@ -1521,14 +1525,17 @@ export async function runOfflineEval() {
         const runTurn = async (prompt) => {
           const sys = [];
           const pre = [];
+          let appendMutated = false;
           for (const fn of dtHooks.before_prompt_build ?? []) {
             const res = await fn({ prompt }, docCtx);
-            if (res?.appendSystemContext) sys.push(res.appendSystemContext);
+            if (res?.prependSystemContext) sys.push(res.prependSystemContext);
+            if (res?.appendSystemContext !== undefined) appendMutated = true;
             if (res?.prependContext) pre.push(res.prependContext);
           }
           return {
             hash: contextHygiene.hashStableContent(sys.join('\n\n')),
             sysCount: sys.length,
+            appendMutated,
             prepend: pre.join('\n'),
             taint: dtReg.check(docSess),
           };
@@ -1543,6 +1550,9 @@ export async function runOfflineEval() {
           plainTurn.sysCount === 1 &&
             lfiTurn.sysCount === 1 &&
             webDocTurn.sysCount === 1 &&
+            !plainTurn.appendMutated &&
+            !lfiTurn.appendMutated &&
+            !webDocTurn.appendMutated &&
             lfiTurn.hash === plainTurn.hash &&
             webDocTurn.hash === plainTurn.hash,
         );
@@ -1974,7 +1984,9 @@ export async function runOfflineEval() {
           let sysMutated = false;
           for (const fn of rxHooks.get('before_prompt_build') ?? []) {
             const out = await fn({ prompt: 'hi' }, { sessionKey: evalDm });
-            if (out && out.appendSystemContext !== undefined) sysMutated = true;
+            if (out && (out.appendSystemContext !== undefined || out.prependSystemContext !== undefined)) {
+              sysMutated = true;
+            }
           }
           const rxDb = new DatabaseSync(rxTelDb, { readOnly: true });
           const rxRows = rxDb
