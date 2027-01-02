@@ -11,6 +11,7 @@ import {
   redactDatabaseUrl,
   resolveDatabaseBackend,
   resolveDatabaseUrl,
+  type PgClientLike,
   type PgQueryable,
   type PgQueryResult,
 } from '../src/pg-client.js';
@@ -41,10 +42,32 @@ class FakePgPool implements PgQueryable {
   nextDocRowid = 1;
   nextSpanId = 1;
   forceApprovalCollisionOnce = false;
+  failHnswIterativeScan = false;
+  executedSql: string[] = [];
   closed = false;
+
+  async connect(): Promise<PgClientLike> {
+    return {
+      query: <R = Record<string, unknown>>(text: string, values?: readonly unknown[]) =>
+        this.query<R>(text, values),
+      release: () => {
+        // no-op for in-memory fake
+      },
+    };
+  }
 
   async query<R = Record<string, unknown>>(text: string, values: readonly unknown[] = []): Promise<PgQueryResult<R>> {
     const sql = text.trim();
+    this.executedSql.push(sql);
+    if (/^(?:BEGIN(?:\s+READ\s+ONLY)?|COMMIT|ROLLBACK|SAVEPOINT\s+\w+|RELEASE\s+SAVEPOINT\s+\w+|ROLLBACK\s+TO\s+SAVEPOINT\s+\w+)$/iu.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/^SET\s+LOCAL\s+/iu.test(sql)) {
+      if (this.failHnswIterativeScan && /hnsw\.iterative_scan/iu.test(sql)) {
+        throw new Error('unrecognized configuration parameter "hnsw.iterative_scan"');
+      }
+      return { rows: [], rowCount: 0 };
+    }
     if (/^(?:CREATE\s+(?:TABLE|INDEX|EXTENSION)|ALTER\s+TABLE)/iu.test(sql)) {
       return { rows: [], rowCount: 0 };
     }
@@ -906,4 +929,59 @@ test('PgRagStore + rag-runtime hybrid pgvector search enforces namespace isolati
   }
 
   await pgRagStore.close();
+});
+
+test('P1-1: PgRagStore uses pg_trgm GIN operators (%/<%) + SET LOCAL thresholds and SAVEPOINT-guarded hnsw.iterative_scan', async () => {
+  const pool = new FakePgPool();
+  const store = new PgRagStore({ pool });
+  await store.ensureModelCompatible({ model: 'bge-m3', dim: 4, baseUrlHint: 'http://mock/v1' });
+  await store.upsertDocument(
+    {
+      id: 'canon:p1-1-test',
+      namespace: 'canon',
+      docType: 'episode',
+      title: 'Magna Carta 1216 Hearing',
+      content: 'Chuck insists the Mesa Verde address was 1261, one after Magna Carta.',
+    },
+    new Float32Array([1, 0, 0, 0]),
+  );
+
+  pool.executedSql = [];
+  const hits = await store.search({
+    queryText: 'Magna Carta 1216',
+    queryVector: new Float32Array([1, 0, 0, 0]),
+    namespaces: ['canon'],
+    topK: 2,
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]!.id, 'canon:p1-1-test');
+
+  // Verify transaction-scoped pg_trgm thresholds and GIN operators % / <%
+  assert.ok(pool.executedSql.some((s) => s === 'SET LOCAL pg_trgm.similarity_threshold = 0.18'));
+  assert.ok(pool.executedSql.some((s) => s === 'SET LOCAL pg_trgm.word_similarity_threshold = 0.25'));
+  const lexSql = pool.executedSql.find((s) => /SELECT d\.rowid.*trgm_sim/isu.test(s));
+  assert.ok(lexSql, 'expected lexical branch SQL');
+  assert.match(lexSql, /lower\(d\.title\)\s+%\s+lower\(\$2::text\)/u);
+  assert.match(lexSql, /lower\(\$2::text\)\s+<%\s+lower\(d\.content\)/u);
+  assert.doesNotMatch(lexSql, /WHERE[\s\S]*similarity\(lower\(d\.title\),\s*lower\(\$2::text\)\)\s*>=\s*0\.18/u);
+
+  // Verify SAVEPOINT + SET LOCAL hnsw.iterative_scan = relaxed_order
+  assert.ok(pool.executedSql.some((s) => s === 'SAVEPOINT hnsw_scan_cfg'));
+  assert.ok(pool.executedSql.some((s) => s === 'SET LOCAL hnsw.iterative_scan = relaxed_order'));
+  assert.ok(pool.executedSql.some((s) => s === 'RELEASE SAVEPOINT hnsw_scan_cfg'));
+
+  // Simulate older pgvector lacking hnsw.iterative_scan: SAVEPOINT rollback must prevent query crash
+  pool.executedSql = [];
+  pool.failHnswIterativeScan = true;
+  const fallbackHits = await store.search({
+    queryText: 'Magna Carta 1216',
+    queryVector: new Float32Array([1, 0, 0, 0]),
+    namespaces: ['canon'],
+    topK: 2,
+  });
+  assert.equal(fallbackHits.length, 1);
+  assert.ok(pool.executedSql.some((s) => s === 'ROLLBACK TO SAVEPOINT hnsw_scan_cfg'));
+  assert.ok(pool.executedSql.some((s) => s === 'COMMIT'));
+
+  await store.close();
 });

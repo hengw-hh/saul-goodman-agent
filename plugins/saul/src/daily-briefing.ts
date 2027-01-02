@@ -1,6 +1,6 @@
 import { Type, type Static } from 'typebox';
 import { jsonResult, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
-import { saulTelemetry } from './telemetry.js';
+import { saulTelemetry, type SaulTelemetry } from './telemetry.js';
 import { fetchDailyWeather, type DailyWeatherFailure, type DailyWeatherResult, type WeatherFetchDeps } from './weather.js';
 import { computeDailyWuXing, type DailyWuXingGuide } from './wuxing.js';
 
@@ -44,7 +44,13 @@ export interface DailyBriefingData {
 
 export async function runDailyBriefing(
   params: DailyBriefingParams,
-  opts: { timezoneOffsetHours?: number; now?: Date; weatherDeps?: WeatherFetchDeps } = {},
+  opts: {
+    timezoneOffsetHours?: number;
+    now?: Date;
+    weatherDeps?: WeatherFetchDeps;
+    sessionKey?: string;
+    telemetry?: SaulTelemetry;
+  } = {},
 ): Promise<DailyBriefingData> {
   const started = Date.now();
   const wuxing = computeDailyWuXing({
@@ -57,12 +63,14 @@ export async function runDailyBriefing(
     timezone: params.timezone ?? 'Asia/Shanghai',
     deps: opts.weatherDeps,
   });
-  saulTelemetry.recordSpan({
+  const telemetry = opts.telemetry ?? saulTelemetry;
+  telemetry.recordSpan({
     kind: 'tool_call',
     name: DAILY_BRIEFING_TOOL_NAME,
     status: weather.ok ? 'ok' : 'fallback',
     startTimeMs: started,
     durationMs: Date.now() - started,
+    ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}),
     attributes: { toolName: DAILY_BRIEFING_TOOL_NAME, weatherOk: weather.ok },
   });
   return { ok: true, wuxing, weather };
@@ -70,7 +78,12 @@ export async function runDailyBriefing(
 
 export function registerSaulDailyBriefing(
   api: OpenClawPluginApi,
-  opts: { timezoneOffsetHours?: number; weatherDeps?: WeatherFetchDeps; skipSystemPromptRule?: boolean } = {},
+  opts: {
+    timezoneOffsetHours?: number;
+    weatherDeps?: WeatherFetchDeps;
+    skipSystemPromptRule?: boolean;
+    telemetry?: SaulTelemetry;
+  } = {},
 ): void {
   if (!opts.skipSystemPromptRule) {
     api.on('before_prompt_build', () => ({
@@ -78,14 +91,20 @@ export function registerSaulDailyBriefing(
     }));
   }
 
-  api.registerTool({
-    name: DAILY_BRIEFING_TOOL_NAME,
-    label: 'Saul Daily Briefing',
-    description: 'Live weather and Ganzhi Five-Elements (五行) outfit guide.',
-    parameters: DailyBriefingParameters,
-    async execute(_toolCallId: string, rawParams: DailyBriefingParams) {
-      const data = await runDailyBriefing(rawParams, opts);
-      return jsonResult(data);
-    },
-  });
+  api.registerTool(
+    (context) => ({
+      name: DAILY_BRIEFING_TOOL_NAME,
+      label: 'Saul Daily Briefing',
+      description: 'Live weather and Ganzhi Five-Elements (五行) outfit guide.',
+      parameters: DailyBriefingParameters,
+      async execute(_toolCallId: string, rawParams: DailyBriefingParams) {
+        const data = await runDailyBriefing(rawParams, {
+          ...opts,
+          sessionKey: context?.sessionKey,
+        });
+        return jsonResult(data);
+      },
+    }),
+    { name: DAILY_BRIEFING_TOOL_NAME },
+  );
 }

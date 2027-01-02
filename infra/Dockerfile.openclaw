@@ -30,6 +30,8 @@ COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js /app/dist/extens
 COPY --from=builder /src/plugins/saul/dist/approvals-runtime.js.map /app/dist/extensions/saul/dist/approvals-runtime.js.map
 COPY --from=builder /src/plugins/saul/dist/document-runtime.js /app/dist/extensions/saul/dist/document-runtime.js
 COPY --from=builder /src/plugins/saul/dist/document-runtime.js.map /app/dist/extensions/saul/dist/document-runtime.js.map
+COPY --from=builder /src/plugins/saul/dist/document-parser-worker.js /app/dist/extensions/saul/dist/document-parser-worker.js
+COPY --from=builder /src/plugins/saul/dist/document-parser-worker.js.map /app/dist/extensions/saul/dist/document-parser-worker.js.map
 COPY plugins/saul/openclaw.plugin.json /app/dist/extensions/saul/openclaw.plugin.json
 COPY plugins/saul/package.json /app/dist/extensions/saul/package.json
 COPY plugins/saul/skills /app/dist/extensions/saul/skills
@@ -45,8 +47,6 @@ RUN cp /opt/saul/openclaw/ffmpeg-clean-env.cjs /usr/bin/ffmpeg \
     && node /opt/saul/openclaw/patch-whatsapp-delivery-plan.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-image-burst.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && node /opt/saul/openclaw/patch-whatsapp-reactions.mjs --whatsapp-root /app/dist/extensions/whatsapp \
+    && node /opt/saul/openclaw/patch-whatsapp-anti-loop.mjs --whatsapp-root /app/dist/extensions/whatsapp \
     && chown -R node:node /home/node/.openclaw /app/dist/extensions/saul /app/dist/extensions/whatsapp
-# Temporarily disabled per owner request (keep files for later reuse; uncomment below + SAUL_WHATSAPP_BLOCKED_SENDERS in compose.yaml to re-enable):
-# RUN node /opt/saul/openclaw/patch-whatsapp-anti-loop.mjs --whatsapp-root /app/dist/extensions/whatsapp \
-#     && chown -R node:node /app/dist/extensions/whatsapp
 USER node

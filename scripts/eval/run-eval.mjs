@@ -2150,20 +2150,20 @@ export async function runOfflineEval() {
   }
 }
 
-export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) {
-  const { rag, voice } = await loadPluginModules();
-  const envFile = path.join(REPO_ROOT, 'infra', '.env');
-  const fileEnv = existsSync(envFile) ? parseEnvFile(readFileSync(envFile, 'utf8')) : {};
-  const getVar = (k, fallback) => process.env[k] || fileEnv[k] || fallback;
-
-  const ragDbPath = getVar('SAUL_RAG_DB_PATH', path.join(REPO_ROOT, '.local', 'rag', 'saul-rag.sqlite'));
+export function buildLiveEvalRagConfigs({
+  env = process.env,
+  fileEnv = {},
+  repoRoot = REPO_ROOT,
+} = {}) {
+  const getVar = (k, fallback) => env[k] || fileEnv[k] || fallback;
+  const ragDbPath = getVar('SAUL_RAG_DB_PATH', path.join(repoRoot, '.local', 'rag', 'saul-rag.sqlite'));
   const dbBackend = String(getVar('SAUL_DB_BACKEND', 'sqlite')).trim().toLowerCase();
   const embedBaseUrl = getVar('SAUL_EMBEDDING_BASE_URL', 'http://127.0.0.1:11434/v1').replace(
     'host.docker.internal',
     '127.0.0.1',
   );
   const embedModel = getVar('SAUL_EMBEDDING_MODEL', 'bge-m3');
-  const liveEnv = { ...fileEnv, ...process.env, SAUL_POSTGRES_HOST: '127.0.0.1' };
+  const liveEnv = { ...fileEnv, ...env, SAUL_POSTGRES_HOST: '127.0.0.1' };
   const liveRagConfig = {
     embeddingBaseUrl: embedBaseUrl,
     embeddingModel: embedModel,
@@ -2171,6 +2171,35 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
       ? { dbBackend: 'postgres' }
       : {}),
   };
+  const rerankBaseUrl = getVar(
+    'SAUL_RERANK_BASE_URL',
+    `http://127.0.0.1:${getVar('SAUL_RERANK_BRIDGE_PORT', '20131')}/v1/reranks`,
+  );
+  const rerankApiKey = getVar('SAUL_RERANK_API_KEY', getVar('SAUL_RERANK_BRIDGE_KEY', ''));
+  const rerankModel = getVar('SAUL_RERANK_MODEL', 'qwen3-rerank');
+  const rerankTimeoutMs = Number(getVar('SAUL_RERANK_TIMEOUT_MS', '1800')) || 1800;
+  const trConfig = {
+    ...liveRagConfig,
+    rerankEnabled: true,
+    rerankBaseUrl,
+    rerankApiKey,
+    rerankModel,
+    rerankTimeoutMs,
+  };
+  return { ragDbPath, dbBackend, embedBaseUrl, embedModel, liveEnv, liveRagConfig, trConfig, rerankModel };
+}
+
+export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) {
+  const { rag, voice } = await loadPluginModules();
+  const envFile = path.join(REPO_ROOT, 'infra', '.env');
+  const fileEnv = existsSync(envFile) ? parseEnvFile(readFileSync(envFile, 'utf8')) : {};
+  const getVar = (k, fallback) => process.env[k] || fileEnv[k] || fallback;
+
+  const { ragDbPath, liveEnv, liveRagConfig, trConfig, rerankModel } = buildLiveEvalRagConfigs({
+    env: process.env,
+    fileEnv,
+    repoRoot: REPO_ROOT,
+  });
   const nineRouterPort = getVar('NINE_ROUTER_PORT', '20138');
   const nineRouterUrl = getVar('NINE_ROUTER_URL', `http://127.0.0.1:${nineRouterPort}`).replace(/\/+$/u, '');
   const nineRouterKey = getVar('SAUL_9ROUTER_API_KEY', '');
@@ -2320,11 +2349,6 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
 
   let rerankAbReport;
   if (rerankAb) {
-    const rerankBaseUrl = getVar('SAUL_RERANK_BASE_URL', `http://127.0.0.1:${getVar('SAUL_RERANK_BRIDGE_PORT', '20131')}/v1/reranks`);
-    const rerankApiKey = getVar('SAUL_RERANK_API_KEY', getVar('SAUL_RERANK_BRIDGE_KEY', ''));
-    const rerankModel = getVar('SAUL_RERANK_MODEL', 'qwen3-rerank');
-    const rerankTimeoutMs = Number(getVar('SAUL_RERANK_TIMEOUT_MS', '1800')) || 1800;
-
     let trHitsAt2 = 0;
     let trMrrSum = 0;
     let trNegFp = 0;
@@ -2334,16 +2358,6 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
     const trLatencies = [];
     const rerankOnlyLatencies = [];
 
-    const trConfig = {
-      embeddingBaseUrl: embedBaseUrl,
-      embeddingModel: embedModel,
-      rerankEnabled: true,
-      rerankBaseUrl,
-      rerankApiKey,
-      rerankModel,
-      rerankTimeoutMs,
-    };
-
     for (const item of positives) {
       const t0 = Date.now();
       const res = await rag.searchRagDatabase({
@@ -2352,6 +2366,7 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
         namespaces: ['canon'],
         topK: 2,
         config: trConfig,
+        env: liveEnv,
       });
       trLatencies.push(Date.now() - t0);
       if (!res.ok) {
@@ -2376,6 +2391,7 @@ export async function runLiveEval({ contractLimit = 5, rerankAb = false } = {}) 
         namespaces: ['canon'],
         topK: 2,
         config: trConfig,
+        env: liveEnv,
       });
       trLatencies.push(Date.now() - t0);
       if (!res.ok) {

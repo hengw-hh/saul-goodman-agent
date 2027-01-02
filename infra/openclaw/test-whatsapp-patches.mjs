@@ -12,7 +12,10 @@ import { patchDeliveryPlanSource,MARKER as PLAN_MARKER } from './patch-whatsapp-
 import { patch as patchAntiLoop, MARKER as ANTI_LOOP_MARKER } from './patch-whatsapp-anti-loop.mjs';
 import { MARKER as IMAGE_BURST_MARKER, patchWhatsAppImageBurstSource } from './patch-whatsapp-image-burst.mjs';
 import * as reactionsPatch from './patch-whatsapp-reactions.mjs';
-import { createWhatsAppGroupAntiLoopGuard } from './whatsapp-group-anti-loop.mjs';
+import {
+  createWhatsAppGroupAntiLoopGuard,
+  isWhatsAppAntiLoopEnabled,
+} from './whatsapp-group-anti-loop.mjs';
 const liveSource=['//#region extensions/whatsapp/src/session.runtime.ts',"import { fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from 'baileys';",'const x={fetchLatestBaileysVersion: () => fetchLatestBaileysVersion};','export { fetchLatestBaileysVersion as r };'].join('\n');
 const reconnectSource=['function resolveReconnectPolicy(){','\t\t...DEFAULT_RECONNECT_POLICY,','\t\t...overrideConfig','}','if (normalized.isLoggedOut) return { done: true };','if (this.isNonRetryableStatus(normalized.statusCode)) return { done: true };','if (this.reconnectPolicy.maxAttempts > 0 && this.reconnectAttempts >= this.reconnectPolicy.maxAttempts) return { done: true };'].join('\n');
 const voiceFailureSource=['function prepareWhatsAppInboundContext(){','\tconst msgForAgent = audioTranscript !== void 0 ? {','return msgForAgent;','}'].join('\n');
@@ -232,6 +235,63 @@ test('anti-loop guard blocks self-echo, blocked bot senders, and two-agent ping-
   assert.equal(
     guard.evaluate({ groupId, senderE164: '+8613900004444', explicitMention: false, isOwner: false, body: '炸鸡叔真狠' }).allow,
     true,
+  );
+});
+
+test('P1-6: WhatsApp anti-loop guard is enabled by default, runtime-toggleable via SAUL_WHATSAPP_ANTI_LOOP=false, and wired in Dockerfile.openclaw', async () => {
+  assert.equal(isWhatsAppAntiLoopEnabled({}), true);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: 'true' }), true);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: '1' }), true);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: 'false' }), false);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: '0' }), false);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: 'off' }), false);
+  assert.equal(isWhatsAppAntiLoopEnabled({ SAUL_WHATSAPP_ANTI_LOOP: 'NO' }), false);
+
+  let now = 2_000_000;
+  const env = { SAUL_WHATSAPP_ANTI_LOOP: 'false', SAUL_WHATSAPP_BLOCKED_SENDERS: '+8619900001111' };
+  const guard = createWhatsAppGroupAntiLoopGuard({ nowFn: () => now, env });
+  const groupId = '120363000000000001@g.us';
+
+  assert.equal(guard.isEnabled(), false);
+  for (let i = 0; i < 4; i += 1) {
+    now += 1_000;
+    const res = guard.evaluate({
+      groupId,
+      senderE164: '+8619900001111',
+      explicitMention: true,
+      isOwner: false,
+      body: `@Saul turn ${i}`,
+    });
+    assert.equal(res.allow, true);
+    assert.equal(res.reason, 'anti_loop_disabled');
+  }
+
+  // Re-enabling at runtime immediately restores protection
+  env.SAUL_WHATSAPP_ANTI_LOOP = 'true';
+  assert.equal(guard.isEnabled(), true);
+  const blockedRes = guard.evaluate({
+    groupId,
+    senderE164: '+8619900001111',
+    explicitMention: true,
+    isOwner: false,
+    body: '@Saul blocked again',
+  });
+  assert.equal(blockedRes.allow, false);
+  assert.equal(blockedRes.reason, 'blocked_sender');
+
+  // Verify Dockerfile.openclaw actively runs patch-whatsapp-anti-loop.mjs (not commented out) and copies document-parser-worker.js
+  const dockerfile = await readFile(new URL('../Dockerfile.openclaw', import.meta.url), 'utf8');
+  const activeLines = dockerfile
+    .split(/\r?\n/u)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+  assert.ok(
+    activeLines.some((l) => l.includes('patch-whatsapp-anti-loop.mjs')),
+    'Dockerfile.openclaw must actively run patch-whatsapp-anti-loop.mjs',
+  );
+  assert.ok(
+    activeLines.some((l) => l.includes('document-parser-worker.js')),
+    'Dockerfile.openclaw must copy dist/document-parser-worker.js for worker_threads PDF/DOCX parsing',
   );
 });
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { deflateRawSync } from 'node:zlib';
 import {
   countMeaningfulChars,
   detectDocumentFormat,
@@ -362,7 +363,7 @@ test('parseDocumentBuffer handles encrypted PDF, watermarked scanned PDF, DOCX Z
 
   // 3. Synthetic DOCX ZIP bomb blocked BEFORE mammoth decompression
   const bombBuf = buildSyntheticZipBombHeader(50 * 1024 * 1024);
-  const bounds = inspectDocxZipBounds(bombBuf);
+  const bounds = await inspectDocxZipBounds(bombBuf);
   assert.equal(bounds.ok, false);
   if (!bounds.ok) assert.equal(bounds.status, 'too_large');
   const bombRes = await parseDocumentBuffer({
@@ -384,4 +385,91 @@ test('parseDocumentBuffer handles encrypted PDF, watermarked scanned PDF, DOCX Z
   assert.equal(truncRes.ok, true);
   assert.equal(truncRes.textTruncated, true);
   assert.ok((truncRes.pages[0]?.text.length ?? 0) <= MAX_EXTRACTED_CHARS);
+});
+
+/** Build a real DEFLATE ZIP whose Central Directory & Local File Header LIE about uncompressedSize (spoofed ZIP bomb). */
+function buildSpoofedHeaderZipBomb(actualBytes: number, claimedBytes = 64): Buffer {
+  const nameBuf = Buffer.from('word/document.xml', 'utf8');
+  const rawPayload = Buffer.alloc(actualBytes, 0x41);
+  const compressed = deflateRawSync(rawPayload);
+
+  const local = Buffer.alloc(30 + nameBuf.length);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8); // DEFLATE
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(claimedBytes, 22); // SPOOFED tiny size!
+  local.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(local, 30);
+
+  const cdOffset = local.length + compressed.length;
+  const central = Buffer.alloc(46 + nameBuf.length);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10); // DEFLATE
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(claimedBytes, 24); // SPOOFED tiny size!
+  central.writeUInt16LE(nameBuf.length, 28);
+  central.writeUInt32LE(0, 42);
+  nameBuf.copy(central, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(central.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+
+  return Buffer.concat([local, compressed, central, eocd]);
+}
+
+test('P1-4: inspectDocxZipBounds catches spoofed-header ZIP bombs via streaming inflateRaw byte limits', async () => {
+  // Claims 64 bytes in Central Directory, actually inflates to 2 MiB (tiny ~2 KiB compressed)
+  const spoofed2MiB = buildSpoofedHeaderZipBomb(2 * 1024 * 1024, 64);
+  assert.ok(spoofed2MiB.length < 16 * 1024, 'compressed bomb should be tiny');
+
+  // With 512 KiB limit -> streaming inflateRaw must abort and reject as too_large
+  const resSmallCap = await inspectDocxZipBounds(spoofed2MiB, 512 * 1024, 512 * 1024);
+  assert.equal(resSmallCap.ok, false);
+  if (!resSmallCap.ok) assert.equal(resSmallCap.status, 'too_large');
+
+  // Full-scale 18 MiB spoofed single-entry bomb exceeds default 16 MiB single-entry limit via parseDocumentBuffer
+  const spoofed18MiB = buildSpoofedHeaderZipBomb(18 * 1024 * 1024, 128);
+  assert.ok(spoofed18MiB.length < 64 * 1024);
+  const parseRes = await parseDocumentBuffer({
+    buffer: spoofed18MiB,
+    filename: 'spoofed-bomb.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  assert.equal(parseRes.ok, false);
+  assert.equal(parseRes.status, 'too_large');
+});
+
+test('P1-4: parseDocumentBuffer isolates CPU spin in worker_threads and terminates cleanly on timeout without blocking main thread', async () => {
+  const samplePdf = buildMinimalPdf([
+    'Article 1 CPU isolation verification text with enough meaningful characters to pass validation.',
+  ]);
+  let mainTicks = 0;
+  const heartbeat = setInterval(() => {
+    mainTicks += 1;
+  }, 40);
+
+  const startedAt = Date.now();
+  try {
+    const res = await parseDocumentBuffer({
+      buffer: samplePdf,
+      filename: 'cpu-spin.pdf',
+      mimeType: 'application/pdf',
+      timeoutMs: 1_000,
+      _testBusySpinMs: 4_500,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'timeout');
+    assert.ok(elapsedMs < 3_000, `worker.terminate() must kill spinning worker near 1s timeout, got ${elapsedMs}ms`);
+    assert.ok(mainTicks >= 8, `main thread event loop must stay responsive while worker spins, got ${mainTicks} ticks`);
+  } finally {
+    clearInterval(heartbeat);
+  }
 });

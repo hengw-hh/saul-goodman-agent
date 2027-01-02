@@ -706,6 +706,31 @@ export class PgRagStore {
     }));
   }
 
+  private async runInReadTransaction<T>(
+    pool: PgQueryable,
+    fn: (client: PgQueryable, inTransaction: boolean) => Promise<T>,
+  ): Promise<T> {
+    if (typeof pool.connect === 'function') {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN READ ONLY');
+        const result = await fn(client, true);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+    return fn(pool, false);
+  }
+
   private async queryVectorBranch(
     pool: PgQueryable,
     vecLiteral: string,
@@ -739,8 +764,21 @@ export class PgRagStore {
       ORDER BY ${vecExpr} ASC
       LIMIT $${limitParam}
     `;
-    const res = await pool.query<RawDocRow>(sql, values);
-    return res.rows;
+    return this.runInReadTransaction(pool, async (client, inTx) => {
+      if (inTx) {
+        // Enable pgvector >= 0.8 iterative HNSW scan inside a savepoint so older pgvector versions degrade cleanly.
+        await client.query('SAVEPOINT hnsw_scan_cfg');
+        try {
+          await client.query('SET LOCAL hnsw.iterative_scan = relaxed_order');
+          await client.query('RELEASE SAVEPOINT hnsw_scan_cfg');
+        } catch {
+          await client.query('ROLLBACK TO SAVEPOINT hnsw_scan_cfg');
+          await client.query('RELEASE SAVEPOINT hnsw_scan_cfg');
+        }
+      }
+      const res = await client.query<RawDocRow>(sql, values);
+      return res.rows;
+    });
   }
 
   private async queryLexicalBranch(
@@ -763,7 +801,7 @@ export class PgRagStore {
     values.push(limit);
     const limitParam = values.length;
 
-    // Query both weighted tsvector (title A + content B) and legacy search_tsv fallback plus pg_trgm similarity.
+    // Query both weighted tsvector (title A + content B) and legacy search_tsv fallback plus pg_trgm GIN operators (% / <% ).
     const sql = `
       SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at,
              CASE
@@ -781,8 +819,10 @@ export class PgRagStore {
       WHERE d.namespace = ANY($3::text[])${docTypeClause}
         AND (
           ($1::text <> '' AND (d.search_weighted_tsv @@ to_tsquery('simple', $1::text) OR d.search_tsv @@ to_tsquery('simple', $1::text)))
-          OR similarity(lower(d.title), lower($2::text)) >= 0.18
-          OR word_similarity(lower($2::text), lower(d.content)) >= 0.25
+          OR ($2::text <> '' AND (
+            lower(d.title) % lower($2::text)
+            OR lower($2::text) <% lower(d.content)
+          ))
         )
       ORDER BY (
         CASE
@@ -798,8 +838,14 @@ export class PgRagStore {
       ) DESC
       LIMIT $${limitParam}
     `;
-    const res = await pool.query<RawDocRow>(sql, values);
-    return res.rows;
+    return this.runInReadTransaction(pool, async (client, inTx) => {
+      if (inTx) {
+        await client.query('SET LOCAL pg_trgm.similarity_threshold = 0.18');
+        await client.query('SET LOCAL pg_trgm.word_similarity_threshold = 0.25');
+      }
+      const res = await client.query<RawDocRow>(sql, values);
+      return res.rows;
+    });
   }
 
   /**

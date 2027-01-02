@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { createInflateRaw } from 'node:zlib';
 import mammoth from 'mammoth';
 import { extractText, getDocumentProxy } from 'unpdf';
 
@@ -44,8 +48,10 @@ export interface ParseDocumentOptions {
   maxBytes?: number;
   maxPages?: number;
   timeoutMs?: number;
-  /** Internal test hook to simulate slow/hanging parsers deterministically. */
+  /** Internal test hook to simulate async hanging parsers deterministically. */
   _testDelayMs?: number;
+  /** Internal test hook to simulate synchronous CPU-bound infinite/long loops inside worker_threads. */
+  _testBusySpinMs?: number;
 }
 
 export const DEFAULT_MAX_DOC_BYTES = 10 * 1024 * 1024;
@@ -59,10 +65,12 @@ export const MIN_DOC_PARSE_TIMEOUT_MS = 1_000;
 export const MAX_DOC_PARSE_TIMEOUT_MS = 30_000;
 export const MAX_EXTRACTED_CHARS = 300_000;
 export const MAX_DOCX_UNCOMPRESSED_BYTES = 24 * 1024 * 1024;
+export const MAX_DOCX_SINGLE_ENTRY_BYTES = 16 * 1024 * 1024;
 export const MAX_DOCX_ZIP_ENTRIES = 2_048;
 
 const ZIP_EOCD_SIG = 0x06054b50;
 const ZIP_CDH_SIG = 0x02014b50;
+const ZIP_LFH_SIG = 0x04034b50;
 
 const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
 const OLE2_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
@@ -124,14 +132,55 @@ function hasZipMagic(buf: Buffer): boolean {
   );
 }
 
+function inflateEntryWithByteLimit(
+  compressed: Buffer,
+  maxEntryBytes: number,
+  remainingTotalBytes: number,
+): Promise<{ ok: true; bytes: number } | { ok: false; status: 'too_large' | 'corrupted' }> {
+  const limit = Math.max(0, Math.min(maxEntryBytes, remainingTotalBytes));
+  return new Promise((resolve) => {
+    let entryBytes = 0;
+    let settled = false;
+    const finish = (res: { ok: true; bytes: number } | { ok: false; status: 'too_large' | 'corrupted' }) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    const inflater = createInflateRaw({ chunkSize: 16 * 1024, maxOutputLength: limit + 1 });
+    inflater.on('data', (chunk: Buffer) => {
+      entryBytes += chunk.length;
+      if (entryBytes > limit) {
+        inflater.destroy();
+        finish({ ok: false, status: 'too_large' });
+      }
+    });
+    inflater.on('end', () => {
+      finish({ ok: true, bytes: entryBytes });
+    });
+    inflater.on('error', (err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ERR_BUFFER_TOO_LARGE' || entryBytes > limit) {
+        finish({ ok: false, status: 'too_large' });
+      } else {
+        finish({ ok: false, status: 'corrupted' });
+      }
+    });
+    inflater.end(compressed);
+  });
+}
+
 /**
- * Inspect ZIP Central Directory uncompressed sizes BEFORE invoking `mammoth` to stop DOCX ZIP bombs
- * without allocating decompressed XML buffers in memory.
+ * Inspect ZIP Central Directory headers AND stream-inflate every DEFLATE entry via `zlib.createInflateRaw()`
+ * with strict per-entry and cumulative decompressed byte limits. Blocks both header-declared ZIP bombs
+ * and spoofed Central Directory `uncompressedSize` bypasses without buffering inflated XML in RAM.
  */
-export function inspectDocxZipBounds(
+export async function inspectDocxZipBounds(
   buf: Buffer,
   maxUncompressedBytes = MAX_DOCX_UNCOMPRESSED_BYTES,
-): { ok: true; totalUncompressedBytes: number; entryCount: number } | { ok: false; status: 'too_large' | 'corrupted' } {
+  maxSingleEntryBytes = MAX_DOCX_SINGLE_ENTRY_BYTES,
+): Promise<
+  { ok: true; totalUncompressedBytes: number; entryCount: number } | { ok: false; status: 'too_large' | 'corrupted' }
+> {
   if (buf.length < 22) return { ok: false, status: 'corrupted' };
   const minOffset = Math.max(0, buf.length - 65_557);
   let eocdOffset = -1;
@@ -154,29 +203,69 @@ export function inspectDocxZipBounds(
     return { ok: false, status: 'corrupted' };
   }
 
+  const effectiveSingleEntryLimit = Math.min(maxSingleEntryBytes, maxUncompressedBytes);
   let cursor = cdOffset;
-  let totalUncompressed = 0;
+  let declaredTotal = 0;
+  let actualTotal = 0;
   let parsedEntries = 0;
+
   while (cursor + 46 <= cdOffset + cdSize && parsedEntries < entryCount) {
     if (buf.readUInt32LE(cursor) !== ZIP_CDH_SIG) {
       return { ok: false, status: 'corrupted' };
     }
+    const compressionMethod = buf.readUInt16LE(cursor + 10);
     const compressedSize = buf.readUInt32LE(cursor + 20);
     const uncompressedSize = buf.readUInt32LE(cursor + 24);
     const nameLen = buf.readUInt16LE(cursor + 28);
     const extraLen = buf.readUInt16LE(cursor + 30);
     const commentLen = buf.readUInt16LE(cursor + 32);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
 
-    // Reject ZIP64 overflow sentinels (0xFFFFFFFF) or excessive uncompressed size/ratio.
-    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff) {
+    // Reject ZIP64 overflow sentinels (0xFFFFFFFF) or excessive declared uncompressed size/ratio.
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
       return { ok: false, status: 'too_large' };
     }
-    totalUncompressed += uncompressedSize;
-    if (totalUncompressed > maxUncompressedBytes) {
+    declaredTotal += uncompressedSize;
+    if (uncompressedSize > effectiveSingleEntryLimit || declaredTotal > maxUncompressedBytes) {
       return { ok: false, status: 'too_large' };
     }
     if (uncompressedSize > 2 * 1024 * 1024 && compressedSize > 0 && uncompressedSize / compressedSize > 100) {
       return { ok: false, status: 'too_large' };
+    }
+
+    // Validate local file header bounds and stream-count actual decompressed bytes.
+    if (localHeaderOffset + 30 > cdOffset || buf.readUInt32LE(localHeaderOffset) !== ZIP_LFH_SIG) {
+      return { ok: false, status: 'corrupted' };
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataStart > cdOffset || dataEnd > cdOffset) {
+      return { ok: false, status: 'corrupted' };
+    }
+
+    const remainingTotal = maxUncompressedBytes - actualTotal;
+    if (compressionMethod === 0) {
+      // Stored (uncompressed) entry
+      if (compressedSize > effectiveSingleEntryLimit || compressedSize > remainingTotal) {
+        return { ok: false, status: 'too_large' };
+      }
+      actualTotal += compressedSize;
+    } else if (compressionMethod === 8) {
+      // Deflate entry — stream-inflate via zlib.createInflateRaw() to defeat spoofed Central Directory headers
+      const compressedSlice = buf.subarray(dataStart, dataEnd);
+      const inflated = await inflateEntryWithByteLimit(
+        compressedSlice,
+        effectiveSingleEntryLimit,
+        remainingTotal,
+      );
+      if (!inflated.ok) {
+        return inflated;
+      }
+      actualTotal += inflated.bytes;
+    } else {
+      return { ok: false, status: 'corrupted' };
     }
 
     cursor += 46 + nameLen + extraLen + commentLen;
@@ -184,7 +273,7 @@ export function inspectDocxZipBounds(
   }
 
   if (parsedEntries === 0) return { ok: false, status: 'corrupted' };
-  return { ok: true, totalUncompressedBytes: totalUncompressed, entryCount: parsedEntries };
+  return { ok: true, totalUncompressedBytes: actualTotal, entryCount: parsedEntries };
 }
 
 /** Zero-allocation oversize refusal helper (preserves real file byte size & safe metadata hash). */
@@ -367,8 +456,242 @@ function buildStatusMessages(status: DocumentParseStatus, opts: {
 }
 
 /**
- * Pure-JS PDF (`unpdf`) & DOCX (`mammoth`) parser with magic-byte validation,
- * size/page/character/timeout hard limits, scanned-PDF detection, and graceful degradation.
+ * In-process PDF (`unpdf`) & DOCX (`mammoth`) extraction executed inside the isolated parser worker.
+ * Validates magic bytes, streaming ZIP decompression bounds, page/character caps, and scanned/encrypted PDFs.
+ */
+export async function parseDocumentBufferInProcess(options: ParseDocumentOptions): Promise<ParsedRawDocument> {
+  const rawBuf = Buffer.isBuffer(options.buffer)
+    ? options.buffer
+    : Buffer.from(options.buffer.buffer, options.buffer.byteOffset, options.buffer.byteLength);
+  const maxBytes = clampInt(options.maxBytes, DEFAULT_MAX_DOC_BYTES, MIN_MAX_DOC_BYTES, MAX_MAX_DOC_BYTES);
+  const maxPages = clampInt(options.maxPages, DEFAULT_MAX_PDF_PAGES, MIN_MAX_PDF_PAGES, MAX_MAX_PDF_PAGES);
+  const displayName = sanitizeDisplayFilename(options.filename);
+  const docHash = createHash('sha256').update(rawBuf).digest('hex').slice(0, 12);
+  const bytes = rawBuf.length;
+
+  const makeFailure = (
+    status: DocumentParseStatus,
+    format: DocumentFormat,
+    extra: {
+      legacyDoc?: boolean;
+      pageCount?: number;
+      truncatedPages?: boolean;
+      meaningfulChars?: number;
+      pages?: RawDocumentPage[];
+    } = {},
+  ): ParsedRawDocument => {
+    const msgs = buildStatusMessages(status, {
+      legacyDoc: extra.legacyDoc,
+      pageCount: extra.pageCount,
+      maxPages,
+      truncatedPages: extra.truncatedPages,
+      maxBytes,
+    });
+    return {
+      ok: false,
+      status,
+      format,
+      displayName,
+      docHash,
+      bytes,
+      pageCount: extra.pageCount ?? 0,
+      truncatedPages: extra.truncatedPages ?? false,
+      meaningfulChars: extra.meaningfulChars ?? 0,
+      pages: extra.pages ?? [],
+      textTruncated: false,
+      userMessageZh: msgs.zh,
+      userMessageEn: msgs.en,
+    };
+  };
+
+  if (bytes === 0) {
+    return makeFailure('empty', 'unsupported');
+  }
+  if (bytes > maxBytes) {
+    return makeFailure('too_large', 'unsupported');
+  }
+
+  const detected = detectDocumentFormat(rawBuf, options.filename, options.mimeType);
+  if (detected.format === 'unsupported') {
+    return makeFailure('unsupported_format', 'unsupported', { legacyDoc: detected.legacyDoc });
+  }
+  if (detected.mismatch) {
+    return makeFailure('corrupted', detected.format);
+  }
+
+  if (options._testBusySpinMs && options._testBusySpinMs > 0) {
+    const endAt = Date.now() + options._testBusySpinMs;
+    while (Date.now() < endAt) {
+      // Intentional synchronous CPU spin for worker_threads kill regression tests.
+    }
+  }
+  if (options._testDelayMs && options._testDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, options._testDelayMs));
+  }
+
+  if (detected.format === 'pdf') {
+    let pdf: Awaited<ReturnType<typeof getDocumentProxy>> | undefined;
+    try {
+      pdf = await getDocumentProxy(new Uint8Array(rawBuf));
+      const totalPages = Number(pdf.numPages ?? 0);
+      if (!Number.isFinite(totalPages) || totalPages <= 0) {
+        return makeFailure('empty', 'pdf');
+      }
+      const pagesToRead = Math.min(totalPages, maxPages);
+      const truncatedPages = totalPages > maxPages;
+      const pageNumbers = Array.from({ length: pagesToRead }, (_, i) => i + 1);
+      const extracted = await extractText(pdf, { mergePages: false, pages: pageNumbers });
+      const rawPageTexts = Array.isArray(extracted.text) ? extracted.text : [String(extracted.text ?? '')];
+
+      let remainingChars = MAX_EXTRACTED_CHARS;
+      let textTruncated = false;
+      const pages: RawDocumentPage[] = [];
+
+      for (let i = 0; i < pagesToRead; i += 1) {
+        let pageText = normalizeExtractedText(rawPageTexts[i] ?? '');
+        if (pageText.length > remainingChars) {
+          pageText = pageText.slice(0, remainingChars);
+          textTruncated = true;
+        }
+        remainingChars = Math.max(0, remainingChars - pageText.length);
+        pages.push({
+          pageNumber: i + 1,
+          text: pageText,
+          meaningfulChars: countMeaningfulChars(pageText),
+        });
+      }
+
+      const meaningfulChars = pages.reduce((sum, p) => sum + p.meaningfulChars, 0);
+      if (isLikelyScannedPdf(pages)) {
+        return makeFailure('scanned_pdf', 'pdf', {
+          pageCount: totalPages,
+          truncatedPages,
+          meaningfulChars,
+          pages,
+        });
+      }
+
+      const msgs = buildStatusMessages('ok', { pageCount: totalPages, maxPages, truncatedPages });
+      return {
+        ok: true,
+        status: 'ok',
+        format: 'pdf',
+        displayName,
+        docHash,
+        bytes,
+        pageCount: totalPages,
+        truncatedPages,
+        meaningfulChars,
+        pages,
+        textTruncated,
+        userMessageZh: msgs.zh,
+        userMessageEn: msgs.en,
+      };
+    } catch (error) {
+      if (isEncryptedPdfError(error)) {
+        return makeFailure('encrypted_pdf', 'pdf');
+      }
+      return makeFailure('corrupted', 'pdf');
+    } finally {
+      const closable = pdf as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> } | undefined;
+      if (typeof closable?.destroy === 'function') {
+        await closable.destroy().catch(() => undefined);
+      } else if (typeof closable?.cleanup === 'function') {
+        await closable.cleanup().catch(() => undefined);
+      }
+    }
+  }
+
+  // DOCX extraction via mammoth (pure JS) — stream-validate ZIP decompression bounds first to block ZIP bombs.
+  const zipBounds = await inspectDocxZipBounds(rawBuf);
+  if (!zipBounds.ok) {
+    return makeFailure(zipBounds.status, 'docx');
+  }
+
+  try {
+    const result = await mammoth.extractRawText({ buffer: rawBuf });
+    let text = normalizeExtractedText(result?.value ?? '');
+    let textTruncated = false;
+    if (text.length > MAX_EXTRACTED_CHARS) {
+      text = text.slice(0, MAX_EXTRACTED_CHARS);
+      textTruncated = true;
+    }
+    const meaningfulChars = countMeaningfulChars(text);
+    if (meaningfulChars === 0) {
+      return makeFailure('empty', 'docx');
+    }
+    const pages: RawDocumentPage[] = [{ pageNumber: 1, text, meaningfulChars }];
+    const msgs = buildStatusMessages('ok', { pageCount: 1, maxPages, truncatedPages: false });
+    return {
+      ok: true,
+      status: 'ok',
+      format: 'docx',
+      displayName,
+      docHash,
+      bytes,
+      pageCount: 1,
+      truncatedPages: false,
+      meaningfulChars,
+      pages,
+      textTruncated,
+      userMessageZh: msgs.zh,
+      userMessageEn: msgs.en,
+    };
+  } catch {
+    return makeFailure('corrupted', 'docx');
+  }
+}
+
+function extractLoaderExecArgv(argv: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if ((arg === '--require' || arg === '-r' || arg === '--import' || arg === '--loader') && i + 1 < argv.length) {
+      out.push(arg, argv[i + 1]!);
+      i += 1;
+    } else if (/^--(?:require|import|loader)=/u.test(arg)) {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+function resolveDocumentParserWorkerSpec(): { url: URL; execArgv: string[] } | null {
+  const jsSiblingUrl = new URL('./document-parser-worker.js', import.meta.url);
+  if (existsSync(fileURLToPath(jsSiblingUrl))) {
+    return { url: jsSiblingUrl, execArgv: [] };
+  }
+
+  const distFallbackUrl = new URL('../dist/document-parser-worker.js', import.meta.url);
+  const distPath = fileURLToPath(distFallbackUrl);
+  const tsWorkerUrl = new URL('./document-parser-worker.ts', import.meta.url);
+  const tsWorkerPath = fileURLToPath(tsWorkerUrl);
+  const selfPath = fileURLToPath(import.meta.url);
+
+  if (existsSync(distPath)) {
+    let distFresh = true;
+    try {
+      const distMtime = statSync(distPath).mtimeMs;
+      const selfMtime = existsSync(selfPath) ? statSync(selfPath).mtimeMs : 0;
+      const tsWorkerMtime = existsSync(tsWorkerPath) ? statSync(tsWorkerPath).mtimeMs : 0;
+      distFresh = distMtime >= Math.max(selfMtime, tsWorkerMtime);
+    } catch {
+      distFresh = true;
+    }
+    if (distFresh || !existsSync(tsWorkerPath)) {
+      return { url: distFallbackUrl, execArgv: [] };
+    }
+  }
+
+  if (existsSync(tsWorkerPath)) {
+    return { url: tsWorkerUrl, execArgv: extractLoaderExecArgv(process.execArgv) };
+  }
+  return null;
+}
+
+/**
+ * Pure-JS PDF (`unpdf`) & DOCX (`mammoth`) parser isolated in a dedicated `worker_threads` Worker.
+ * Guarantees the main event loop stays unblocked and hard-kills runaway/malicious parsers via `worker.terminate()` on timeout.
  */
 export async function parseDocumentBuffer(options: ParseDocumentOptions): Promise<ParsedRawDocument> {
   const rawBuf = Buffer.isBuffer(options.buffer)
@@ -436,130 +759,85 @@ export async function parseDocumentBuffer(options: ParseDocumentOptions): Promis
     return makeFailure('corrupted', detected.format);
   }
 
-  const runExtraction = async (): Promise<ParsedRawDocument> => {
-    if (options._testDelayMs && options._testDelayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, options._testDelayMs));
-    }
-
-    if (detected.format === 'pdf') {
-      let pdf: Awaited<ReturnType<typeof getDocumentProxy>> | undefined;
-      try {
-        pdf = await getDocumentProxy(new Uint8Array(rawBuf));
-        const totalPages = Number(pdf.numPages ?? 0);
-        if (!Number.isFinite(totalPages) || totalPages <= 0) {
-          return makeFailure('empty', 'pdf');
-        }
-        const pagesToRead = Math.min(totalPages, maxPages);
-        const truncatedPages = totalPages > maxPages;
-        const pageNumbers = Array.from({ length: pagesToRead }, (_, i) => i + 1);
-        const extracted = await extractText(pdf, { mergePages: false, pages: pageNumbers });
-        const rawPageTexts = Array.isArray(extracted.text) ? extracted.text : [String(extracted.text ?? '')];
-
-        let remainingChars = MAX_EXTRACTED_CHARS;
-        let textTruncated = false;
-        const pages: RawDocumentPage[] = [];
-
-        for (let i = 0; i < pagesToRead; i += 1) {
-          let pageText = normalizeExtractedText(rawPageTexts[i] ?? '');
-          if (pageText.length > remainingChars) {
-            pageText = pageText.slice(0, remainingChars);
-            textTruncated = true;
-          }
-          remainingChars = Math.max(0, remainingChars - pageText.length);
-          pages.push({
-            pageNumber: i + 1,
-            text: pageText,
-            meaningfulChars: countMeaningfulChars(pageText),
-          });
-        }
-
-        const meaningfulChars = pages.reduce((sum, p) => sum + p.meaningfulChars, 0);
-        if (isLikelyScannedPdf(pages)) {
-          return makeFailure('scanned_pdf', 'pdf', {
-            pageCount: totalPages,
-            truncatedPages,
-            meaningfulChars,
-            pages,
-          });
-        }
-
-        const msgs = buildStatusMessages('ok', { pageCount: totalPages, maxPages, truncatedPages });
-        return {
-          ok: true,
-          status: 'ok',
-          format: 'pdf',
-          displayName,
-          docHash,
-          bytes,
-          pageCount: totalPages,
-          truncatedPages,
-          meaningfulChars,
-          pages,
-          textTruncated,
-          userMessageZh: msgs.zh,
-          userMessageEn: msgs.en,
-        };
-      } catch (error) {
-        if (isEncryptedPdfError(error)) {
-          return makeFailure('encrypted_pdf', 'pdf');
-        }
-        return makeFailure('corrupted', 'pdf');
-      } finally {
-        const closable = pdf as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> } | undefined;
-        if (typeof closable?.destroy === 'function') {
-          await closable.destroy().catch(() => undefined);
-        } else if (typeof closable?.cleanup === 'function') {
-          await closable.cleanup().catch(() => undefined);
-        }
+  const workerSpec = resolveDocumentParserWorkerSpec();
+  if (!workerSpec) {
+    try {
+      return await runWithTimeout(parseDocumentBufferInProcess(options), timeoutMs);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'DocumentParseTimeoutError') {
+        return makeFailure('timeout', detected.format);
       }
+      return makeFailure('corrupted', detected.format);
     }
+  }
 
-    // DOCX extraction via mammoth (pure JS) — pre-validate ZIP Central Directory bounds first to block ZIP bombs.
-    const zipBounds = inspectDocxZipBounds(rawBuf);
-    if (!zipBounds.ok) {
-      return makeFailure(zipBounds.status, 'docx');
-    }
+  return new Promise<ParsedRawDocument>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let worker: Worker;
+
+    const settle = (result: ParsedRawDocument) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
 
     try {
-      const result = await mammoth.extractRawText({ buffer: rawBuf });
-      let text = normalizeExtractedText(result?.value ?? '');
-      let textTruncated = false;
-      if (text.length > MAX_EXTRACTED_CHARS) {
-        text = text.slice(0, MAX_EXTRACTED_CHARS);
-        textTruncated = true;
-      }
-      const meaningfulChars = countMeaningfulChars(text);
-      if (meaningfulChars === 0) {
-        return makeFailure('empty', 'docx');
-      }
-      const pages: RawDocumentPage[] = [{ pageNumber: 1, text, meaningfulChars }];
-      const msgs = buildStatusMessages('ok', { pageCount: 1, maxPages, truncatedPages: false });
-      return {
-        ok: true,
-        status: 'ok',
-        format: 'docx',
-        displayName,
-        docHash,
-        bytes,
-        pageCount: 1,
-        truncatedPages: false,
-        meaningfulChars,
-        pages,
-        textTruncated,
-        userMessageZh: msgs.zh,
-        userMessageEn: msgs.en,
-      };
+      worker = new Worker(workerSpec.url, {
+        workerData: {
+          buffer: rawBuf,
+          filename: options.filename,
+          mimeType: options.mimeType,
+          maxBytes,
+          maxPages,
+          timeoutMs,
+          ...(options._testDelayMs ? { _testDelayMs: options._testDelayMs } : {}),
+          ...(options._testBusySpinMs ? { _testBusySpinMs: options._testBusySpinMs } : {}),
+        },
+        ...(workerSpec.execArgv !== undefined ? { execArgv: workerSpec.execArgv } : {}),
+      });
     } catch {
-      return makeFailure('corrupted', 'docx');
+      void runWithTimeout(parseDocumentBufferInProcess(options), timeoutMs)
+        .then(settle)
+        .catch((error) => {
+          if (error instanceof Error && error.name === 'DocumentParseTimeoutError') {
+            settle(makeFailure('timeout', detected.format));
+          } else {
+            settle(makeFailure('corrupted', detected.format));
+          }
+        });
+      return;
     }
-  };
 
-  try {
-    return await runWithTimeout(runExtraction(), timeoutMs);
-  } catch (error) {
-    if (error instanceof Error && error.name === 'DocumentParseTimeoutError') {
-      return makeFailure('timeout', detected.format);
-    }
-    return makeFailure('corrupted', detected.format);
-  }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void worker.terminate().catch(() => undefined);
+      settle(makeFailure('timeout', detected.format));
+    }, timeoutMs);
+    timer.unref?.();
+
+    worker.on('message', (msg: ParsedRawDocument | { __workerError?: string }) => {
+      clearTimeout(timer);
+      void worker.terminate().catch(() => undefined);
+      if (msg && typeof msg === 'object' && '__workerError' in msg) {
+        settle(makeFailure('corrupted', detected.format));
+        return;
+      }
+      settle(msg as ParsedRawDocument);
+    });
+
+    worker.on('error', () => {
+      clearTimeout(timer);
+      void worker.terminate().catch(() => undefined);
+      settle(makeFailure(timedOut ? 'timeout' : 'corrupted', detected.format));
+    });
+
+    worker.on('exit', () => {
+      clearTimeout(timer);
+      if (!settled) {
+        settle(makeFailure(timedOut ? 'timeout' : 'corrupted', detected.format));
+      }
+    });
+  });
 }
