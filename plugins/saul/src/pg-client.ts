@@ -7,8 +7,13 @@ export interface PgQueryResult<R = Record<string, unknown>> {
   rowCount: number | null;
 }
 
+export interface PgClientLike extends PgQueryable {
+  release: () => void;
+}
+
 export interface PgQueryable {
   query<R = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<PgQueryResult<R>>;
+  connect?: () => Promise<PgClientLike>;
   end?: () => Promise<void>;
 }
 
@@ -129,6 +134,18 @@ export function createPgPool(databaseUrl: string, opts: CreatePgPoolOptions = {}
     async query<R = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<PgQueryResult<R>> {
       const res = await pool.query(text, values ? [...values] : undefined);
       return { rows: res.rows as R[], rowCount: res.rowCount };
+    },
+    async connect(): Promise<PgClientLike> {
+      const client = await pool.connect();
+      return {
+        async query<R = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<PgQueryResult<R>> {
+          const res = await client.query(text, values ? [...values] : undefined);
+          return { rows: res.rows as R[], rowCount: res.rowCount };
+        },
+        release(): void {
+          client.release();
+        },
+      };
     },
     async end(): Promise<void> {
       await pool.end();

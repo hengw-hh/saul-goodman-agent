@@ -218,45 +218,80 @@ test('runDailyBriefing still returns valid Wu-Xing guide when weather network fa
   assert.equal(result.weather.ok, false);
 });
 
-test('registerSaulDailyBriefing registers tool and prompt rule cleanly', async () => {
+test('registerSaulDailyBriefing registers tool factory, prompt rule, and links W3C trace sessionKey/parentSpanId', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { SaulTelemetry, hashSessionKey } = await import('../src/telemetry.js');
+
+  const dir = mkdtempSync(join(tmpdir(), 'saul-briefing-trace-'));
+  const dbPath = join(dir, 'tel.sqlite');
+  const tel = new SaulTelemetry({ dbPath });
   const hooks: Record<string, () => { appendSystemContext: string }> = {};
-  const tools: Array<{ name: string; execute: (id: string, params: { city: string; date?: string }) => Promise<unknown> }> = [];
+  type ToolDef = { name: string; execute: (id: string, params: { city: string; date?: string }) => Promise<unknown> };
+  const toolFactories: Array<(ctx: { sessionKey?: string }) => ToolDef> = [];
   const fakeApi = {
     on(event: string, fn: () => { appendSystemContext: string }) {
       hooks[event] = fn;
     },
-    registerTool(def: (typeof tools)[number]) {
-      tools.push(def);
+    registerTool(factory: ((ctx: { sessionKey?: string }) => ToolDef) | ToolDef) {
+      toolFactories.push(typeof factory === 'function' ? factory : () => factory);
     },
   };
 
-  registerSaulDailyBriefing(fakeApi as never, {
-    weatherDeps: {
-      fetchImpl: (async () =>
-        makeJsonResponse({
-          current: { temperature_2m: 15, apparent_temperature: 14, weather_code: 0, wind_speed_10m: 8 },
-          daily: {
-            time: ['2026-12-16'],
-            weather_code: [0],
-            temperature_2m_max: [18],
-            temperature_2m_min: [7],
-            precipitation_probability_max: [10],
-            precipitation_sum: [0],
-            wind_speed_10m_max: [14],
-          },
-        })) as typeof globalThis.fetch,
-    },
-  });
+  try {
+    registerSaulDailyBriefing(fakeApi as never, {
+      telemetry: tel,
+      weatherDeps: {
+        fetchImpl: (async () =>
+          makeJsonResponse({
+            current: { temperature_2m: 15, apparent_temperature: 14, weather_code: 0, wind_speed_10m: 8 },
+            daily: {
+              time: ['2026-12-16'],
+              weather_code: [0],
+              temperature_2m_max: [18],
+              temperature_2m_min: [7],
+              precipitation_probability_max: [10],
+              precipitation_sum: [0],
+              wind_speed_10m_max: [14],
+            },
+          })) as typeof globalThis.fetch,
+      },
+    });
 
-  assert.equal(tools.length, 1);
-  assert.equal(tools[0]?.name, DAILY_BRIEFING_TOOL_NAME);
-  assert.equal(hooks.before_prompt_build?.().appendSystemContext, DAILY_BRIEFING_RULE);
+    assert.equal(toolFactories.length, 1);
+    const sessionKey = 'agent:main:whatsapp:direct:+15055034455';
+    const turn = tel.beginTurn(sessionKey, { chatKind: 'direct' });
+    const tool = toolFactories[0]!({ sessionKey });
+    assert.equal(tool.name, DAILY_BRIEFING_TOOL_NAME);
+    assert.equal(hooks.before_prompt_build?.().appendSystemContext, DAILY_BRIEFING_RULE);
 
-  const res = (await tools[0]!.execute('call-1', { city: '31.23,121.47', date: '2026-12-16' })) as {
-    details?: { ok: boolean; wuxing: { date: string }; weather: { ok: boolean; maxTempC: number } };
-  };
-  assert.equal(res.details?.ok, true);
-  assert.equal(res.details?.wuxing.date, '2026-12-16');
-  assert.equal(res.details?.weather.ok, true);
-  assert.equal(res.details?.weather.maxTempC, 18);
+    const res = (await tool.execute('call-1', { city: '31.23,121.47', date: '2026-12-16' })) as {
+      details?: { ok: boolean; wuxing: { date: string }; weather: { ok: boolean; maxTempC: number } };
+    };
+    assert.equal(res.details?.ok, true);
+    assert.equal(res.details?.wuxing.date, '2026-12-16');
+    assert.equal(res.details?.weather.ok, true);
+    assert.equal(res.details?.weather.maxTempC, 18);
+
+    tel.endTurn(sessionKey, 'ok');
+    tel.flushSync();
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT trace_id, parent_span_id, session_hash FROM telemetry_spans WHERE name = 'saul_daily_briefing'")
+        .get() as { trace_id: string; parent_span_id: string | null; session_hash: string | null } | undefined;
+      assert.ok(row, 'expected saul_daily_briefing telemetry span');
+      assert.equal(row.trace_id, turn.traceId);
+      assert.equal(row.parent_span_id, turn.spanId);
+      assert.equal(row.session_hash, hashSessionKey(sessionKey));
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

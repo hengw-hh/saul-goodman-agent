@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 import { Type, type Static } from 'typebox';
 import { jsonResult, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { chatKind } from './remember.js';
-import { saulTelemetry } from './telemetry.js';
+import { saulTelemetry, type SaulTelemetry } from './telemetry.js';
 
 export const WEB_LOOKUP_TOOL_NAME = 'saul_web_lookup';
 
@@ -331,6 +331,8 @@ export interface WebLookupDependencies {
   lookupImpl?: (hostname: string) => Promise<{ address: string }>;
   timeoutMs?: number;
   skipSystemPromptRule?: boolean;
+  sessionKey?: string;
+  telemetry?: SaulTelemetry;
 }
 
 async function safeFetchJson(
@@ -561,13 +563,17 @@ export async function runWebLookup(
     }
   }
 
+  const telemetry = deps.telemetry ?? saulTelemetry;
+  const sessionKey = deps.sessionKey;
+
   if (succeededCount === 0) {
-    saulTelemetry.recordSpan({
+    telemetry.recordSpan({
       kind: 'tool_call',
       name: WEB_LOOKUP_TOOL_NAME,
       status: 'error',
       startTimeMs: started,
       durationMs: Date.now() - started,
+      ...(sessionKey ? { sessionKey } : {}),
       attributes: { toolName: WEB_LOOKUP_TOOL_NAME, scope, reason: 'unavailable' },
     });
     api.logger.warn(`saul_web_lookup unavailable scope=${scope} sources=${sources.join(',')}`);
@@ -600,12 +606,13 @@ export async function runWebLookup(
         ? "The returned search results have weak or uncertain relevance to the user's question. Honestly tell the user the match looks uncertain or tangential in 1-2 crisp sentences, do not speculate beyond the snippet, and paste the returned source URLs at the very end under a separate `参考链接：` block (after **中文：** and **English:**, never inside **English:**) so the user can check them directly."
         : 'Answer directly and concisely, staying strictly on-topic based on the verified text without padding. You may append the source URL(s) at the very end under `参考链接：` (never inside **English:**) if helpful.';
 
-  saulTelemetry.recordSpan({
+  telemetry.recordSpan({
     kind: 'tool_call',
     name: WEB_LOOKUP_TOOL_NAME,
     status: 'ok',
     startTimeMs: started,
     durationMs: Date.now() - started,
+    ...(sessionKey ? { sessionKey } : {}),
     attributes: { toolName: WEB_LOOKUP_TOOL_NAME, scope, hitCount: hits.length, confidence },
   });
   api.logger.info(
@@ -628,14 +635,17 @@ export function registerSaulWebLookup(
   deps: WebLookupDependencies = {},
 ): void {
   api.registerTool(
-    () => ({
+    (context) => ({
       name: WEB_LOOKUP_TOOL_NAME,
       label: WEB_LOOKUP_TOOL_NAME,
       description: 'Public-web lookup (Wikiquote, BB Wiki, Wikipedia, DDG) for quotes/facts.',
       parameters: WebLookupParameters,
       async execute(_toolCallId, rawParams) {
         try {
-          const outcome = await runWebLookup(api, rawParams as Static<typeof WebLookupParameters>, deps);
+          const outcome = await runWebLookup(api, rawParams as Static<typeof WebLookupParameters>, {
+            ...deps,
+            sessionKey: context?.sessionKey ?? deps.sessionKey,
+          });
           return jsonResult(outcome);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);

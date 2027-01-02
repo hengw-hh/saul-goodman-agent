@@ -33,12 +33,19 @@ export function parseBlockedSenders(raw) {
   return set;
 }
 
+export function isWhatsAppAntiLoopEnabled(env = process.env) {
+  const raw = String(env?.SAUL_WHATSAPP_ANTI_LOOP ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  return raw !== 'false' && raw !== '0' && raw !== 'off' && raw !== 'no';
+}
+
 export function looksLikeSaulBilingualEcho(body) {
   return BILINGUAL_BOT_ECHO_RE.test(String(body ?? ''));
 }
 
 export function createWhatsAppGroupAntiLoopGuard(opts = {}) {
   const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
+  const envRef = opts.env ?? process.env;
   const minSenderGapMs = opts.minSenderGapMs ?? DEFAULT_MIN_SENDER_GAP_MS;
   const passiveCooldownMs = opts.passiveCooldownMs ?? DEFAULT_PASSIVE_COOLDOWN_MS;
   const chainWindowMs = opts.chainWindowMs ?? DEFAULT_CHAIN_WINDOW_MS;
@@ -49,7 +56,12 @@ export function createWhatsAppGroupAntiLoopGuard(opts = {}) {
   const blockedSenders =
     opts.blockedSenders !== undefined
       ? parseBlockedSenders(opts.blockedSenders)
-      : parseBlockedSenders(process.env.SAUL_WHATSAPP_BLOCKED_SENDERS ?? '');
+      : parseBlockedSenders(envRef.SAUL_WHATSAPP_BLOCKED_SENDERS ?? '');
+
+  function isEnabled() {
+    if (typeof opts.enabled === 'boolean') return opts.enabled;
+    return isWhatsAppAntiLoopEnabled(envRef);
+  }
 
   const groups = new Map();
 
@@ -96,6 +108,9 @@ export function createWhatsAppGroupAntiLoopGuard(opts = {}) {
   }
 
   function evaluate(event) {
+    if (!isEnabled()) {
+      return { allow: true, reason: 'anti_loop_disabled', storeHistory: true };
+    }
     const now = nowFn();
     const groupId = String(event?.groupId ?? '').trim() || 'default-group';
 
@@ -177,6 +192,7 @@ export function createWhatsAppGroupAntiLoopGuard(opts = {}) {
   return {
     evaluate,
     noteOwnerActivity,
+    isEnabled,
     blockedCount: blockedSenders.size,
   };
 }

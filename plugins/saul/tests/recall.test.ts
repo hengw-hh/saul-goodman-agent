@@ -153,6 +153,52 @@ test('runRecall enforces similarity threshold, strict isolation, and graceful mo
     );
     assert.equal(mismatch.ok, false);
     if (!mismatch.ok) assert.equal(mismatch.status, 'model_mismatch');
+
+    // 5. P1-2: Embedding offline in SQLite path degrades gracefully to FTS5/lexical fallback with isolation preserved.
+    const offlineConfig = {
+      ...ragConfig,
+      fetchImpl: (async () => {
+        throw new Error('ECONNREFUSED');
+      }) as typeof globalThis.fetch,
+    };
+    const offlineCanon = await runRecall(
+      { logger: noopLogger },
+      { query: 'Chuck McGill 1216 battery', source: 'canon' },
+      { senderIsOwner: false, sessionKey: groupB },
+      { ragConfig: offlineConfig },
+    );
+    assert.equal(offlineCanon.ok, true);
+    if (offlineCanon.ok) {
+      assert.equal(offlineCanon.fallbackReason, 'embedding_offline_lexical');
+      assert.equal(offlineCanon.hits.length, 1);
+      assert.equal(offlineCanon.hits[0]?.namespace, 'canon');
+    }
+
+    const offlineGroupA = await runRecall(
+      { logger: noopLogger },
+      { query: '阿尔法群 火锅', source: 'memory' },
+      { senderIsOwner: false, sessionKey: groupA },
+      { ragConfig: offlineConfig },
+    );
+    assert.equal(offlineGroupA.ok, true);
+    if (offlineGroupA.ok) {
+      assert.equal(offlineGroupA.fallbackReason, 'embedding_offline_lexical');
+      assert.equal(offlineGroupA.hits.length, 1);
+      assert.equal(offlineGroupA.hits[0]?.namespace, groupRagNamespace(groupA));
+    }
+
+    // Group B still cannot see Group A or Owner private memories even in lexical fallback mode
+    const offlineCrossGroup = await runRecall(
+      { logger: noopLogger },
+      { query: '阿尔法群 火锅 owner-secret', source: 'memory' },
+      { senderIsOwner: true, sessionKey: groupB },
+      { ragConfig: offlineConfig },
+    );
+    assert.equal(offlineCrossGroup.ok, true);
+    if (offlineCrossGroup.ok) {
+      assert.equal(offlineCrossGroup.fallbackReason, 'embedding_offline_lexical');
+      assert.equal(offlineCrossGroup.hits.length, 0);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

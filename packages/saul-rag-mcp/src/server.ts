@@ -140,7 +140,7 @@ export function createSaulRagMcpServer(options: CreateSaulRagMcpServerOptions): 
         );
       }
 
-      const stats = engine.stats({
+      const stats = await engine.statsAsync({
         namespace: args.namespace,
         canonOnly: scopeMode === 'canon_readonly',
       });
@@ -261,9 +261,10 @@ export function createSaulRagMcpServer(options: CreateSaulRagMcpServerOptions): 
       mimeType: 'application/json',
     },
     async (uri) => {
-      const stats = engine.stats({ canonOnly: scopeMode === 'canon_readonly' });
+      const stats = await engine.statsAsync({ canonOnly: scopeMode === 'canon_readonly' });
       const payload = {
         ok: true,
+        backend: engine.backend,
         scopeMode,
         configuredModel: engine.embeddingModel,
         rerankEnabled: engine.rerankConfig.enabled,
@@ -298,7 +299,7 @@ export function createSaulRagMcpServer(options: CreateSaulRagMcpServerOptions): 
       mimeType: 'application/json',
     },
     async (uri) => {
-      const scenes = engine.listCanonScenes(100);
+      const scenes = await engine.listCanonScenesAsync(100);
       return {
         contents: [
           {

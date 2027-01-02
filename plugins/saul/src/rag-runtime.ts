@@ -232,6 +232,159 @@ function dotProduct(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+const SQLITE_LEXICAL_ONLY_MIN_TEXT_SCORE = 0.55;
+
+function extractRuntimeLexicalTokens(raw: string, maxTokens = 16): string[] {
+  const cleaned = String(raw ?? '')
+    .toLowerCase()
+    .replace(/["'^*():;{}[\]\\|<>?!.,，。！？、；：“”‘’（）【】《》/+\-=~`@#$%&]+/gu, ' ')
+    .trim();
+  if (!cleaned) return [];
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  const add = (t: string) => {
+    if (!t || seen.has(t) || tokens.length >= maxTokens) return;
+    seen.add(t);
+    tokens.push(t);
+  };
+  for (const part of cleaned.split(/\s+/u)) {
+    for (const m of part.matchAll(/[a-z0-9]{2,}/gu)) add(m[0]);
+    for (const m of part.matchAll(/[\u4e00-\u9fff]{2,}/gu)) {
+      const run = m[0];
+      if (run.length <= 4) add(run);
+      for (let i = 0; i <= run.length - 2; i += 1) {
+        add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+function computeRuntimeTokenCoverage(
+  queryTokens: readonly string[],
+  title: string,
+  content: string,
+): { coverage: number; titleHits: number } {
+  if (queryTokens.length === 0) return { coverage: 0, titleHits: 0 };
+  const lowerTitle = title.toLowerCase();
+  const lowerContent = content.toLowerCase();
+  let matched = 0;
+  let titleHits = 0;
+  for (const tok of queryTokens) {
+    if (lowerTitle.includes(tok)) {
+      matched += 1;
+      titleHits += 1;
+    } else if (lowerContent.includes(tok)) {
+      matched += 1;
+    }
+  }
+  return { coverage: matched / queryTokens.length, titleHits };
+}
+
+function searchSqliteLexicalOnly(
+  db: DatabaseSync,
+  queryText: string,
+  namespaces: string[],
+  minScore: number,
+  nowMs: number,
+): RagHit[] {
+  const placeholders = namespaces.map(() => '?').join(', ');
+  const queryTokens = extractRuntimeLexicalTokens(queryText, 16);
+  const ftsQuery = buildSafeFtsQuery(queryText);
+
+  type LexicalRow = {
+    rowid: number | bigint;
+    id: string;
+    namespace: string;
+    doc_type: string;
+    title: string;
+    content: string;
+    metadata_json: string;
+    created_at: number | bigint;
+    rank?: number;
+  };
+
+  const candidates = new Map<number, { row: LexicalRow; ftsRankNorm: number; lexicalRank: number }>();
+
+  if (ftsQuery) {
+    try {
+      const ftsRows = db
+        .prepare(
+          `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at,
+                  bm25(documents_fts) AS rank
+           FROM documents_fts
+           INNER JOIN documents d ON d.rowid = documents_fts.rowid
+           WHERE documents_fts MATCH ? AND d.namespace IN (${placeholders})
+           ORDER BY rank
+           LIMIT 30`,
+        )
+        .all(ftsQuery, ...namespaces) as LexicalRow[];
+      ftsRows.forEach((row, idx) => {
+        const raw = Math.abs(Number(row.rank ?? 0));
+        candidates.set(Number(row.rowid), {
+          row,
+          ftsRankNorm: raw / (raw + 1),
+          lexicalRank: idx + 1,
+        });
+      });
+    } catch {
+      // Ignore FTS syntax errors and fall back to token scan below.
+    }
+  }
+
+  // Fallback token scan for unspaced CJK text under SQLite unicode61 when FTS5 yields 0 matches.
+  if (candidates.size === 0 && queryTokens.length > 0) {
+    const allRows = db
+      .prepare(
+        `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at
+         FROM documents d
+         WHERE d.namespace IN (${placeholders})`,
+      )
+      .all(...namespaces) as LexicalRow[];
+    let rankCounter = 0;
+    for (const row of allRows) {
+      const { coverage, titleHits } = computeRuntimeTokenCoverage(queryTokens, row.title, row.content);
+      if (coverage >= 0.5 || (titleHits > 0 && coverage >= 0.35)) {
+        rankCounter += 1;
+        candidates.set(Number(row.rowid), { row, ftsRankNorm: 0, lexicalRank: rankCounter });
+      }
+    }
+  }
+
+  const hits: RagHit[] = [];
+  for (const { row, ftsRankNorm, lexicalRank } of candidates.values()) {
+    const { coverage, titleHits } = computeRuntimeTokenCoverage(queryTokens, row.title, row.content);
+    const titleBoost = titleHits > 0 ? Math.min(0.18, titleHits * 0.09) : 0;
+    const lexicalSignal = Math.min(1, Math.max(ftsRankNorm, coverage * 0.85) + titleBoost);
+    const textScore = Number(lexicalSignal.toFixed(4));
+    if (textScore < SQLITE_LEXICAL_ONLY_MIN_TEXT_SCORE) continue;
+
+    const rrfNorm = Math.min(1, (1 / (60 + lexicalRank)) / (2 / 61));
+    let combined = textScore * 0.88 + rrfNorm * 0.12;
+    if (row.namespace !== 'canon') {
+      const ageDays = Math.max(0, (nowMs - Number(row.created_at)) / 86_400_000);
+      const decay = Math.pow(0.5, ageDays / COLD_MEMORY_HALF_LIFE_DAYS);
+      combined *= 0.7 + 0.3 * decay;
+    }
+    if (combined < minScore) continue;
+
+    hits.push({
+      id: row.id,
+      namespace: row.namespace,
+      docType: row.doc_type,
+      title: row.title,
+      content: row.content,
+      score: Number(Math.min(1, combined).toFixed(4)),
+      vectorScore: 0,
+      textScore,
+      metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
+    });
+  }
+
+  hits.sort((a, b) => b.score - a.score || b.textScore - a.textScore);
+  return hits;
+}
+
 function buildSafeFtsQuery(raw: string): string {
   const cleaned = raw
     .replace(/["'^*():;{}[\]\\|<>?!.,，。！？、；：“”‘’（）【】《》/+\-=~`@#$%&]+/gu, ' ')
@@ -496,14 +649,15 @@ export async function searchRagDatabase(params: {
         };
       }
 
-      let queryVector: Float32Array;
+      let queryVector: Float32Array | undefined;
       try {
         [queryVector] = await embedTexts([queryText], config, env);
       } catch {
-        return { ok: false, status: 'unavailable', message: '本地/在线 Embedding 服务暂时不可用，无法执行语义检索。' };
+        queryVector = undefined;
+        fallbackReason = 'embedding_offline_lexical';
       }
 
-      if (dimRow?.value && Number(dimRow.value) !== queryVector.length) {
+      if (queryVector && dimRow?.value && Number(dimRow.value) !== queryVector.length) {
         return {
           ok: false,
           status: 'model_mismatch',
@@ -511,87 +665,91 @@ export async function searchRagDatabase(params: {
         };
       }
 
-      const placeholders = namespaces.map(() => '?').join(', ');
-      const candidates = db
-        .prepare(
-          `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at, v.embedding
-           FROM documents d
-           INNER JOIN document_vectors v ON v.doc_rowid = d.rowid
-           WHERE d.namespace IN (${placeholders})`,
-        )
-        .all(...namespaces) as Array<{
-        rowid: number | bigint;
-        id: string;
-        namespace: string;
-        doc_type: string;
-        title: string;
-        content: string;
-        metadata_json: string;
-        created_at: number | bigint;
-        embedding: Uint8Array;
-      }>;
+      if (!queryVector) {
+        localHits = searchSqliteLexicalOnly(db, queryText, namespaces, minScore, nowMs);
+      } else {
+        const placeholders = namespaces.map(() => '?').join(', ');
+        const candidates = db
+          .prepare(
+            `SELECT d.rowid, d.id, d.namespace, d.doc_type, d.title, d.content, d.metadata_json, d.created_at, v.embedding
+             FROM documents d
+             INNER JOIN document_vectors v ON v.doc_rowid = d.rowid
+             WHERE d.namespace IN (${placeholders})`,
+          )
+          .all(...namespaces) as Array<{
+          rowid: number | bigint;
+          id: string;
+          namespace: string;
+          doc_type: string;
+          title: string;
+          content: string;
+          metadata_json: string;
+          created_at: number | bigint;
+          embedding: Uint8Array;
+        }>;
 
-      if (candidates.length === 0) {
-        return { ok: true, hits: [], namespacesSearched: namespaces, note: '未找到高相关度记录，无需强行引用。' };
-      }
+        if (candidates.length === 0) {
+          return { ok: true, hits: [], namespacesSearched: namespaces, note: '未找到高相关度记录，无需强行引用。' };
+        }
 
-      const ftsScores = new Map<number, number>();
-      const ftsQuery = buildSafeFtsQuery(queryText);
-      if (ftsQuery) {
-        try {
-          const ftsRows = db
-            .prepare(
-              `SELECT d.rowid, bm25(documents_fts) AS rank
-               FROM documents_fts
-               INNER JOIN documents d ON d.rowid = documents_fts.rowid
-               WHERE documents_fts MATCH ? AND d.namespace IN (${placeholders})
-               ORDER BY rank
-               LIMIT 30`,
-            )
-            .all(ftsQuery, ...namespaces) as Array<{ rowid: number | bigint; rank: number }>;
-          for (const r of ftsRows) {
-            const raw = Math.abs(Number(r.rank));
-            ftsScores.set(Number(r.rowid), raw / (raw + 1));
+        const ftsScores = new Map<number, number>();
+        const ftsQuery = buildSafeFtsQuery(queryText);
+        if (ftsQuery) {
+          try {
+            const ftsRows = db
+              .prepare(
+                `SELECT d.rowid, bm25(documents_fts) AS rank
+                 FROM documents_fts
+                 INNER JOIN documents d ON d.rowid = documents_fts.rowid
+                 WHERE documents_fts MATCH ? AND d.namespace IN (${placeholders})
+                 ORDER BY rank
+                 LIMIT 30`,
+              )
+              .all(ftsQuery, ...namespaces) as Array<{ rowid: number | bigint; rank: number }>;
+            for (const r of ftsRows) {
+              const raw = Math.abs(Number(r.rank));
+              ftsScores.set(Number(r.rowid), raw / (raw + 1));
+            }
+          } catch {
+            // Fall back to pure vector score if FTS syntax cannot parse input.
           }
-        } catch {
-          // Fall back to pure vector score if FTS syntax cannot parse input.
-        }
-      }
-
-      const hits: RagHit[] = [];
-      for (const row of candidates) {
-        const vec = blobToVector(row.embedding);
-        if (vec.length !== queryVector.length) continue;
-        const vectorScore = Math.max(0, dotProduct(queryVector, vec));
-        if (vectorScore < minVectorScore) continue;
-
-        const textScore = ftsScores.get(Number(row.rowid)) ?? 0;
-        let combined = DEFAULT_VECTOR_WEIGHT * vectorScore + DEFAULT_TEXT_WEIGHT * textScore;
-        if (textScore === 0) combined = Math.max(combined, vectorScore * 0.92);
-
-        if (row.namespace !== 'canon') {
-          const ageDays = Math.max(0, (nowMs - Number(row.created_at)) / 86_400_000);
-          const decay = Math.pow(0.5, ageDays / COLD_MEMORY_HALF_LIFE_DAYS);
-          combined *= 0.7 + 0.3 * decay;
         }
 
-        if (combined < minScore) continue;
+        const hits: RagHit[] = [];
+        for (const row of candidates) {
+          const vec = blobToVector(row.embedding);
+          if (vec.length !== queryVector.length) continue;
+          const vectorScore = Math.max(0, dotProduct(queryVector, vec));
+          if (vectorScore < minVectorScore) continue;
 
-        hits.push({
-          id: row.id,
-          namespace: row.namespace,
-          docType: row.doc_type,
-          title: row.title,
-          content: row.content,
-          score: Number(combined.toFixed(4)),
-          vectorScore: Number(vectorScore.toFixed(4)),
-          textScore: Number(textScore.toFixed(4)),
-          metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
-        });
+          const textScore = ftsScores.get(Number(row.rowid)) ?? 0;
+          let combined = DEFAULT_VECTOR_WEIGHT * vectorScore + DEFAULT_TEXT_WEIGHT * textScore;
+          if (textScore === 0) combined = Math.max(combined, vectorScore * 0.92);
+
+          if (row.namespace !== 'canon') {
+            const ageDays = Math.max(0, (nowMs - Number(row.created_at)) / 86_400_000);
+            const decay = Math.pow(0.5, ageDays / COLD_MEMORY_HALF_LIFE_DAYS);
+            combined *= 0.7 + 0.3 * decay;
+          }
+
+          if (combined < minScore) continue;
+
+          hits.push({
+            id: row.id,
+            namespace: row.namespace,
+            docType: row.doc_type,
+            title: row.title,
+            content: row.content,
+            score: Number(combined.toFixed(4)),
+            vectorScore: Number(vectorScore.toFixed(4)),
+            textScore: Number(textScore.toFixed(4)),
+            metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
+          });
+        }
+
+        hits.sort((a, b) => b.score - a.score);
+        localHits = hits;
       }
-
-      hits.sort((a, b) => b.score - a.score);
-      localHits = hits;
     } finally {
       db.close();
     }

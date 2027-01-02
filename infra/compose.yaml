@@ -50,7 +50,7 @@ services:
       - saul-nine-router-data:/app/data
     networks: [saul-backend]
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:20128/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "/opt/saul/start-9router.mjs", "--healthcheck"]
       interval: 30s
       timeout: 6s
       retries: 5
@@ -135,8 +135,9 @@ services:
       SAUL_WHATSAPP_THINKING_REACTION: ${SAUL_WHATSAPP_THINKING_REACTION:-🤔}
       SAUL_WHATSAPP_REACTIONS_ENABLED: ${SAUL_WHATSAPP_REACTIONS_ENABLED:-1}
       SAUL_WHATSAPP_PASSIVE_GROUP_REACTION: ${SAUL_WHATSAPP_PASSIVE_GROUP_REACTION:-0}
-      # Temporarily disabled alongside patch-whatsapp-anti-loop.mjs; uncomment when re-enabling multi-agent anti-loop:
-      # SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
+      # Multi-bot group anti-loop protection (enabled by default; set SAUL_WHATSAPP_ANTI_LOOP=false to disable at runtime):
+      SAUL_WHATSAPP_ANTI_LOOP: ${SAUL_WHATSAPP_ANTI_LOOP:-true}
+      SAUL_WHATSAPP_BLOCKED_SENDERS: ${SAUL_WHATSAPP_BLOCKED_SENDERS:-}
       NODE_ENV: production
       TZ: ${TIMEZONE:-Asia/Shanghai}
     extra_hosts:

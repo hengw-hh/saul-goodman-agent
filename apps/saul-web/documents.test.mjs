@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
+import { createServer } from 'node:http';
 import {
   DOC_MAX_BYTES,
   MAX_CONCURRENT_DOC_PARSES,
   SECURITY_HEADERS,
   createSaulWebServer,
+  createWebDocumentChunkCache,
   readTelemetryMetrics,
 } from './server.mjs';
 
@@ -358,4 +360,180 @@ test('readTelemetryMetrics reports rerankUsedRate, rerankLatencyMs, and document
   assert.equal(metrics.documents.pageCountAvg, 4);
   assert.equal(metrics.documents.byStatus.ok, 1);
   assert.equal(metrics.documents.byStatus.scanned_pdf, 1);
+});
+
+test('P1-4: web contract follow-up recalls truncated clauses per case with [EXTERNAL_DATA_ONLY] fence, strict case isolation, and TTL expiry', async () => {
+  const seenChatBodies = [];
+  const fakeGateway = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seenChatBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+    });
+  });
+  const gwPort = await listen(fakeGateway);
+
+  let fakeNow = 1_700_000_000_000;
+  const app = await startApp({
+    openclawUrl: `http://127.0.0.1:${gwPort}`,
+    now: () => fakeNow,
+    docCacheTtlMs: 30 * 60 * 1000,
+    parseDocument: async (input) => ({
+      ok: true,
+      status: 'ok',
+      format: 'pdf',
+      displayName: input.filename,
+      docHash: 'c0ffee123456',
+      pageCount: 25,
+      truncatedPages: false,
+      selectedChunkCount: 2,
+      truncatedChunks: true,
+      outline: ['第一条 总则', '第十二条 违约责任与赔偿上限', 'Section 8 Governing Law and Arbitration'],
+      riskTagsSummary: ['liquidated_damages', 'jurisdiction_arbitration'],
+      turnDigest: '[EXTERNAL_DATA_ONLY: document_upload]\n第一条 总则（其余条款被截断）\n[/EXTERNAL_DATA_ONLY]',
+      chunks: [
+        {
+          chunkIndex: 0,
+          heading: '第一条 总则',
+          pageStart: 1,
+          pageEnd: 1,
+          text: '第一条 总则：本服务协议适用于甲乙双方年度软件外包合作。',
+          riskTags: [],
+        },
+        {
+          chunkIndex: 11,
+          heading: '第十二条 违约责任与赔偿上限',
+          pageStart: 18,
+          pageEnd: 19,
+          text: '第十二条 违约责任：如乙方逾期交付超过五日，须向甲方支付合同总额150%的违约金并承担全部律师费。',
+          riskTags: ['liquidated_damages'],
+        },
+        {
+          chunkIndex: 14,
+          heading: 'Section 8 Governing Law and Arbitration',
+          pageStart: 22,
+          pageEnd: 22,
+          text: 'Section 8: Any dispute shall be resolved exclusively by binding arbitration in Albuquerque under New Mexico law.',
+          riskTags: ['jurisdiction_arbitration'],
+        },
+      ],
+      userMessageZh: '已解析大合同（部分条款已截断）',
+      userMessageEn: 'Large contract parsed.',
+    }),
+  });
+
+  try {
+    const caseA = 'agent:main:web:case-alpha';
+    const caseB = 'agent:main:web:case-beta';
+
+    // 1. Upload large contract in Case A
+    const uploadRes = await fetch(`${app.base}/api/documents/parse`, {
+      method: 'POST',
+      headers: {
+        Origin: app.base,
+        'Content-Type': PDF_MIME,
+        'X-Saul-Filename': 'big-msa.pdf',
+        'X-Saul-Session-Key': caseA,
+      },
+      body: Buffer.from('%PDF-1.4\nbig-contract'),
+    });
+    assert.equal(uploadRes.status, 200);
+
+    // 2. Next turn in Case A asks about truncated "第12条" (Arabic digit matches Chinese heading "第十二条")
+    const followZh = await fetch(`${app.base}/api/chat`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: caseA,
+        historyMode: 'session_delta',
+        messages: [{ role: 'user', content: '帮我看看第12条具体写了什么违约责任？' }],
+      }),
+    });
+    assert.equal(followZh.status, 200);
+    await followZh.text();
+    const sent1 = seenChatBodies.at(-1)?.messages?.[0]?.content ?? '';
+    assert.match(sent1, /\[EXTERNAL_DATA_ONLY: document_upload\]/u);
+    assert.match(sent1, /\[\/EXTERNAL_DATA_ONLY\]/u);
+    assert.match(sent1, /合同总额150%的违约金/u);
+
+    // 3. Follow-up in Case A asking about English "Section 8" recalls Section 8 chunk
+    const followEn = await fetch(`${app.base}/api/chat`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: caseA,
+        historyMode: 'session_delta',
+        messages: [{ role: 'user', content: 'What does Section 8 say about arbitration?' }],
+      }),
+    });
+    assert.equal(followEn.status, 200);
+    await followEn.text();
+    const sent2 = seenChatBodies.at(-1)?.messages?.[0]?.content ?? '';
+    assert.match(sent2, /binding arbitration in Albuquerque/u);
+
+    // 4. Case isolation: Case B asking about "第12条" MUST NOT see Case A's contract chunks
+    const crossCase = await fetch(`${app.base}/api/chat`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: caseB,
+        historyMode: 'session_delta',
+        messages: [{ role: 'user', content: '第12条违约责任是什么？' }],
+      }),
+    });
+    assert.equal(crossCase.status, 200);
+    await crossCase.text();
+    const sentCross = seenChatBodies.at(-1)?.messages?.[0]?.content ?? '';
+    assert.doesNotMatch(sentCross, /EXTERNAL_DATA_ONLY/u);
+    assert.doesNotMatch(sentCross, /150%/u);
+
+    // 5. Unrelated chat in Case A does not spuriously inject contract chunks
+    const unrelated = await fetch(`${app.base}/api/chat`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: caseA,
+        historyMode: 'session_delta',
+        messages: [{ role: 'user', content: '今晚吃拉面还是汉堡？' }],
+      }),
+    });
+    assert.equal(unrelated.status, 200);
+    await unrelated.text();
+    const sentUnrelated = seenChatBodies.at(-1)?.messages?.[0]?.content ?? '';
+    assert.doesNotMatch(sentUnrelated, /EXTERNAL_DATA_ONLY/u);
+
+    // 6. TTL expiry (advance clock > 30 min) evicts cached chunks cleanly
+    fakeNow += 31 * 60 * 1000;
+    const afterTtl = await fetch(`${app.base}/api/chat`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: caseA,
+        historyMode: 'session_delta',
+        messages: [{ role: 'user', content: '第12条违约责任' }],
+      }),
+    });
+    assert.equal(afterTtl.status, 200);
+    await afterTtl.text();
+    const sentExpired = seenChatBodies.at(-1)?.messages?.[0]?.content ?? '';
+    assert.doesNotMatch(sentExpired, /150%/u);
+
+    // 7. Bounded LRU capacity test
+    const smallCache = createWebDocumentChunkCache({ maxDocs: 2, maxPerCase: 2, ttlMs: 60_000, nowMs: () => fakeNow });
+    for (let i = 0; i < 3; i += 1) {
+      smallCache.put(`case:${i}`, {
+        docHash: `h${i}`,
+        displayName: `d${i}.pdf`,
+        format: 'pdf',
+        pageCount: 1,
+        chunks: [{ chunkIndex: 0, heading: `第${i + 1}条`, pageStart: 1, pageEnd: 1, text: `第${i + 1}条内容`, riskTags: [] }],
+      });
+    }
+    assert.equal(smallCache.size(), 2);
+  } finally {
+    await app.stop();
+    await close(fakeGateway);
+  }
 });

@@ -550,6 +550,7 @@ async function uploadContractFile(file) {
     const headers = {
       'Content-Type': file.type || 'application/octet-stream',
       'X-Saul-Filename': encodeURIComponent(file.name || 'document'),
+      'X-Saul-Session-Key': activeCase().sessionKey,
     };
     const token = getToken();
     if (token) headers['x-saul-gateway-token'] = token;

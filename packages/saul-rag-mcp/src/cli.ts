@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createLoopbackMcpHttpServer } from './http-transport.js';
-import { RagEngine } from './rag-engine.js';
+import { RagEngine, resolveMcpDatabaseBackend, type RagDbBackend } from './rag-engine.js';
 import { createSaulRagMcpServer, resolveScopeMode, type RagMcpScopeMode } from './server.js';
 
 export interface ParsedCliArgs {
@@ -12,6 +12,8 @@ export interface ParsedCliArgs {
   host: string;
   port: number;
   dbPath: string;
+  dbBackend: RagDbBackend;
+  databaseUrl?: string;
   scopeMode: RagMcpScopeMode;
   token: string;
   embeddingBaseUrl?: string;
@@ -27,6 +29,8 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
   let host = env.SAUL_RAG_MCP_HOST || '127.0.0.1';
   let port = Number(env.SAUL_RAG_MCP_PORT || 20145);
   let dbPath = env.SAUL_RAG_DB_PATH || resolve(process.cwd(), '.local', 'rag', 'saul-rag.sqlite');
+  let dbBackend: RagDbBackend = resolveMcpDatabaseBackend(undefined, env);
+  let databaseUrl = env.SAUL_DATABASE_URL;
   let scopeMode = resolveScopeMode(env.SAUL_RAG_MCP_SCOPE_MODE);
   let token = env.SAUL_RAG_MCP_TOKEN || '';
   let embeddingBaseUrl = env.SAUL_EMBEDDING_BASE_URL;
@@ -54,6 +58,15 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
       port = p;
     } else if (arg === '--db' && argv[i + 1]) {
       dbPath = resolve(argv[++i]!);
+    } else if (arg === '--backend' && argv[i + 1]) {
+      const raw = argv[++i]!.toLowerCase();
+      if (raw !== 'sqlite' && raw !== 'postgres' && raw !== 'postgresql' && raw !== 'pg') {
+        throw new Error(`invalid_backend: ${raw}`);
+      }
+      dbBackend = resolveMcpDatabaseBackend(raw, env);
+    } else if (arg === '--database-url' && argv[i + 1]) {
+      databaseUrl = argv[++i]!;
+      dbBackend = 'postgres';
     } else if (arg === '--scope-mode' && argv[i + 1]) {
       const raw = argv[++i]!;
       if (raw !== 'canon_readonly' && raw !== 'scoped_full') throw new Error(`invalid_scope_mode: ${raw}`);
@@ -83,6 +96,8 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
     host,
     port: Number.isFinite(port) ? port : 20145,
     dbPath,
+    dbBackend,
+    ...(databaseUrl ? { databaseUrl } : {}),
     scopeMode,
     token,
     embeddingBaseUrl,
@@ -115,6 +130,8 @@ export async function runCli(argv: string[] = process.argv.slice(2), env: NodeJS
 
   const engine = new RagEngine({
     dbPath: args.dbPath,
+    dbBackend: args.dbBackend,
+    ...(args.databaseUrl ? { databaseUrl: args.databaseUrl } : {}),
     embeddingBaseUrl: args.embeddingBaseUrl,
     embeddingModel: args.embeddingModel,
     ...(args.rerankEnabled !== undefined ? { rerankEnabled: args.rerankEnabled } : {}),

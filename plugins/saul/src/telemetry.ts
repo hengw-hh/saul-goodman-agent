@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import {
+  redactDatabaseUrl,
   resolveDatabaseBackend,
   resolveDatabaseUrl,
   type DatabaseBackend,
@@ -41,6 +42,17 @@ export interface TelemetrySpanRecord {
   attributes: Record<string, TelemetryPrimitive>;
 }
 
+export interface SaulTelemetryLogger {
+  warn: (message: string) => void;
+}
+
+export interface SaulTelemetryStats {
+  droppedSpans: number;
+  queuedSpans: number;
+  deferredSpans: number;
+  prefixHydrated: boolean;
+}
+
 export interface SaulTelemetryOptions {
   dbPath?: string;
   dbBackend?: DatabaseBackend;
@@ -51,6 +63,9 @@ export interface SaulTelemetryOptions {
   maxRows?: number;
   maxQueue?: number;
   otlpTimeoutMs?: number;
+  llmSpanCommitDelayMs?: number;
+  warnIntervalMs?: number;
+  logger?: SaulTelemetryLogger;
   fetchImpl?: typeof globalThis.fetch;
   nowMs?: () => number;
   env?: NodeJS.ProcessEnv;
@@ -60,6 +75,8 @@ export const DEFAULT_RETENTION_DAYS = 7;
 export const DEFAULT_MAX_ROWS = 10_000;
 const DEFAULT_MAX_QUEUE = 256;
 const DEFAULT_OTLP_TIMEOUT_MS = 2_000;
+const DEFAULT_LLM_SPAN_COMMIT_DELAY_MS = 50;
+const DEFAULT_WARN_INTERVAL_MS = 30_000;
 const PRUNE_EVERY_N_WRITES = 50;
 const TURN_TTL_MS = 10 * 60_000;
 const TURN_MAX = 256;
@@ -397,6 +414,18 @@ interface PendingLlmInput {
   requestBytes?: number;
   outputRecorded: boolean;
   spanRef?: TelemetrySpanRecord;
+  deferredCommitTimer?: ReturnType<typeof setTimeout>;
+  deferredCommitted?: boolean;
+}
+
+interface UnreconciledFirstTurn {
+  sessionKey?: string;
+  runId?: string;
+  systemPromptHash: string;
+  toolsHash: string;
+  systemPromptChars: number;
+  pendingRef?: PendingLlmInput;
+  spanRef?: TelemetrySpanRecord;
 }
 
 interface PendingCompaction {
@@ -434,6 +463,9 @@ export class SaulTelemetry {
   private maxRows: number;
   private maxQueue: number;
   private otlpTimeoutMs: number;
+  private llmSpanCommitDelayMs: number;
+  private warnIntervalMs: number;
+  private logger: SaulTelemetryLogger;
   private fetchImpl: typeof globalThis.fetch;
   private nowMs: () => number;
 
@@ -447,10 +479,13 @@ export class SaulTelemetry {
   private pgHydratePromise: Promise<number> | null = null;
   private writeCount = 0;
   private pgWriteCount = 0;
+  private droppedSpansCount = 0;
+  private lastFlushWarnAt = -Infinity;
   private readonly queue: TelemetrySpanRecord[] = [];
   private drainScheduled = false;
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly sessionPrefixState = new Map<string, SessionPrefixState>();
+  private readonly unreconciledFirstTurns = new Map<string, UnreconciledFirstTurn>();
   private readonly pendingLlmInputs = new Map<string, PendingLlmInput>();
   private readonly completedLlmRuns = new Map<string, number>();
   private readonly pendingCompactions = new Map<string, PendingCompaction>();
@@ -468,8 +503,45 @@ export class SaulTelemetry {
     this.maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
     this.maxQueue = options.maxQueue ?? DEFAULT_MAX_QUEUE;
     this.otlpTimeoutMs = options.otlpTimeoutMs ?? DEFAULT_OTLP_TIMEOUT_MS;
+    this.llmSpanCommitDelayMs = Math.max(0, options.llmSpanCommitDelayMs ?? DEFAULT_LLM_SPAN_COMMIT_DELAY_MS);
+    this.warnIntervalMs = Math.max(0, options.warnIntervalMs ?? DEFAULT_WARN_INTERVAL_MS);
+    this.logger = options.logger ?? { warn: (msg: string) => console.warn(msg) };
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.nowMs = options.nowMs ?? (() => Date.now());
+    if (this.hasPgTarget()) {
+      void this.hydratePrefixState().catch(() => 0);
+    }
+  }
+
+  get droppedSpans(): number {
+    return this.droppedSpansCount;
+  }
+
+  getStats(): SaulTelemetryStats {
+    let deferredSpans = 0;
+    for (const p of this.pendingLlmInputs.values()) {
+      if (p.spanRef && !p.deferredCommitted) deferredSpans += 1;
+    }
+    return {
+      droppedSpans: this.droppedSpansCount,
+      queuedSpans: this.queue.length,
+      deferredSpans,
+      prefixHydrated: this.prefixHydrated,
+    };
+  }
+
+  private warnRateLimited(reason: string, droppedCount: number): void {
+    const now = this.nowMs();
+    if (now - this.lastFlushWarnAt < this.warnIntervalMs) return;
+    this.lastFlushWarnAt = now;
+    const safeReason = redactDatabaseUrl(String(reason ?? 'unknown')).slice(0, 180);
+    try {
+      this.logger.warn(
+        `[saul-telemetry] flush failed (dropped=${droppedCount}, totalDropped=${this.droppedSpansCount}): ${safeReason}`,
+      );
+    } catch {
+      // Never throw from logger.
+    }
   }
 
   configure(options: SaulTelemetryOptions): void {
@@ -496,12 +568,21 @@ export class SaulTelemetry {
     if (options.maxRows !== undefined) this.maxRows = options.maxRows;
     if (options.maxQueue !== undefined) this.maxQueue = options.maxQueue;
     if (options.otlpTimeoutMs !== undefined) this.otlpTimeoutMs = options.otlpTimeoutMs;
+    if (options.llmSpanCommitDelayMs !== undefined) {
+      this.llmSpanCommitDelayMs = Math.max(0, options.llmSpanCommitDelayMs);
+    }
+    if (options.warnIntervalMs !== undefined) {
+      this.warnIntervalMs = Math.max(0, options.warnIntervalMs);
+    }
+    if (options.logger) this.logger = options.logger;
     if (options.fetchImpl) this.fetchImpl = options.fetchImpl;
     if (options.nowMs) this.nowMs = options.nowMs;
     this.dbInitFailed = false;
     this.pgInitFailed = false;
     this.prefixHydrated = false;
     this.pgHydratePromise = null;
+    this.droppedSpansCount = 0;
+    this.lastFlushWarnAt = -Infinity;
     if (this.hasPgTarget()) {
       void this.hydratePrefixState().catch(() => 0);
     }
@@ -645,6 +726,7 @@ export class SaulTelemetry {
       let prefixDeltaChars = 0;
       let relocatableChanged = false;
       let toolsChanged = false;
+      let awaitingPgHydration = false;
       if (sessionHash) {
         const prev = this.sessionPrefixState.get(sessionHash);
         if (prev) {
@@ -654,6 +736,8 @@ export class SaulTelemetry {
             prev.relocatableHash && relocatableHash && prev.relocatableHash !== relocatableHash,
           );
           toolsChanged = prev.toolsHash !== toolsHash;
+        } else if (!this.prefixHydrated && this.hasPgTarget()) {
+          awaitingPgHydration = true;
         }
         this.sessionPrefixState.delete(sessionHash);
         this.sessionPrefixState.set(sessionHash, {
@@ -667,12 +751,19 @@ export class SaulTelemetry {
       }
 
       const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
+      if (sessionKey) {
+        this.commitDeferredSpansForSession(sessionKey);
+      }
+      let pendingEntry: PendingLlmInput | undefined;
       if (runId) {
         const existing = this.pendingLlmInputs.get(runId);
+        if (existing?.spanRef && !existing.deferredCommitted) {
+          this.commitDeferredLlmSpan(runId);
+        }
         const llmStepCount = existing && !existing.outputRecorded ? existing.llmStepCount + 1 : 1;
         this.completedLlmRuns.delete(runId);
         this.pendingLlmInputs.delete(runId);
-        this.pendingLlmInputs.set(runId, {
+        pendingEntry = {
           startTimeMs: now,
           sessionKey,
           systemPromptHash,
@@ -686,8 +777,21 @@ export class SaulTelemetry {
           imagesCount,
           llmStepCount,
           outputRecorded: false,
-        });
+        };
+        this.pendingLlmInputs.set(runId, pendingEntry);
         trimBoundedMap(this.pendingLlmInputs, MAX_TRACKED_SESSIONS);
+      }
+
+      if (sessionHash && awaitingPgHydration && !this.unreconciledFirstTurns.has(sessionHash)) {
+        this.unreconciledFirstTurns.set(sessionHash, {
+          sessionKey,
+          ...(runId ? { runId } : {}),
+          systemPromptHash,
+          toolsHash,
+          systemPromptChars,
+          ...(pendingEntry ? { pendingRef: pendingEntry } : {}),
+        });
+        trimBoundedMap(this.unreconciledFirstTurns, MAX_TRACKED_SESSIONS);
       }
 
       if (sessionKey) {
@@ -770,10 +874,17 @@ export class SaulTelemetry {
         (event.provider && event.model ? `${event.provider}/${event.model}` : event.model || event.provider || '');
 
       const durationMs = pending ? Math.max(0, now - pending.startTimeMs) : 0;
-      const emittedSpan = this.recordSpanAndReturn({
-        kind: 'llm_call',
+      const shouldDeferForEnrichment = Boolean(
+        runId &&
+          pending &&
+          this.llmSpanCommitDelayMs > 0 &&
+          pending.ttfbMs === undefined &&
+          pending.requestBytes === undefined,
+      );
+      const spanInput = {
+        kind: 'llm_call' as const,
         name: 'saul.llm_call',
-        status: 'ok',
+        status: 'ok' as const,
         ...(pending ? { startTimeMs: pending.startTimeMs } : {}),
         durationMs,
         sessionKey,
@@ -806,9 +917,30 @@ export class SaulTelemetry {
           cacheHitRatio,
           ...(contextBudget > 0 ? { contextBudget, contextUtilization } : { contextUtilization: 0 }),
         },
-      });
+      };
+
+      const emittedSpan = shouldDeferForEnrichment
+        ? this.buildSpanRecord(spanInput)
+        : this.recordSpanAndReturn(spanInput);
+
       if (pending && emittedSpan) {
         pending.spanRef = emittedSpan;
+        pending.deferredCommitted = !shouldDeferForEnrichment;
+        if (shouldDeferForEnrichment) {
+          if (pending.deferredCommitTimer) clearTimeout(pending.deferredCommitTimer);
+          pending.deferredCommitTimer = setTimeout(() => {
+            this.commitDeferredLlmSpan(runId);
+          }, this.llmSpanCommitDelayMs);
+          pending.deferredCommitTimer.unref?.();
+        }
+      }
+
+      const sessionHash = hashSessionKey(sessionKey);
+      if (sessionHash && emittedSpan) {
+        const unreconciled = this.unreconciledFirstTurns.get(sessionHash);
+        if (unreconciled && (!unreconciled.runId || !runId || unreconciled.runId === runId)) {
+          unreconciled.spanRef = emittedSpan;
+        }
       }
     } catch {
       // Telemetry must never disrupt chat execution.
@@ -848,6 +980,9 @@ export class SaulTelemetry {
           : undefined;
 
       if (event.outcome === 'error') {
+        if (sessionKey) {
+          this.commitDeferredSpansForSession(sessionKey);
+        }
         if (!alreadyRecorded) {
           const providerModel =
             event.provider && event.model ? `${event.provider}/${event.model}` : event.model || event.provider || '';
@@ -900,6 +1035,9 @@ export class SaulTelemetry {
               ...(requestBytes !== undefined ? { requestBytes } : {}),
             });
             Object.assign(pending.spanRef.attributes, patch);
+            if (!pending.deferredCommitted && runId) {
+              this.commitDeferredLlmSpan(runId);
+            }
           }
           if (sessionKey && ttfbMs !== undefined) {
             this.annotateTurn(sessionKey, { ttfbMs });
@@ -994,10 +1132,16 @@ export class SaulTelemetry {
     if (!key) return;
     this.activeTurns.delete(key);
     const sessionHash = hashSessionKey(key);
-    if (sessionHash) this.sessionPrefixState.delete(sessionHash);
+    if (sessionHash) {
+      this.sessionPrefixState.delete(sessionHash);
+      this.unreconciledFirstTurns.delete(sessionHash);
+    }
     this.pendingCompactions.delete(key);
     for (const [runId, pending] of this.pendingLlmInputs) {
-      if (pending.sessionKey === key) this.pendingLlmInputs.delete(runId);
+      if (pending.sessionKey === key) {
+        if (pending.deferredCommitTimer) clearTimeout(pending.deferredCommitTimer);
+        this.pendingLlmInputs.delete(runId);
+      }
     }
   }
 
@@ -1053,7 +1197,8 @@ export class SaulTelemetry {
 
   /**
    * Hydrate per-session KV cache prefix baselines from PostgreSQL (or SQLite).
-   * Fail-open: never throws and never overwrites fresher in-memory session entries.
+   * Reconciles any first-turn LLM snapshots captured while async PG hydration was in flight,
+   * preventing false-negative first-turn prefix drift after restarts.
    */
   async hydratePrefixState(limit = 128): Promise<number> {
     if (this.hasPgTarget()) {
@@ -1061,6 +1206,7 @@ export class SaulTelemetry {
       const store = this.ensurePgStore();
       if (!store) {
         this.prefixHydrated = true;
+        this.unreconciledFirstTurns.clear();
         return 0;
       }
       this.pgHydratePromise = store
@@ -1068,21 +1214,126 @@ export class SaulTelemetry {
         .then((loadedMap) => {
           let added = 0;
           for (const [sessionHash, baseline] of loadedMap) {
+            const firstTurn = this.unreconciledFirstTurns.get(sessionHash);
+            if (firstTurn) {
+              this.unreconciledFirstTurns.delete(sessionHash);
+              const prefixChanged = baseline.systemPromptHash !== firstTurn.systemPromptHash;
+              const prefixDeltaChars = firstTurn.systemPromptChars - baseline.systemPromptChars;
+              const toolsChanged = baseline.toolsHash !== firstTurn.toolsHash;
+              if (firstTurn.pendingRef) {
+                firstTurn.pendingRef.prefixChanged = prefixChanged;
+                firstTurn.pendingRef.prefixDeltaChars = prefixDeltaChars;
+                firstTurn.pendingRef.toolsChanged = toolsChanged;
+              }
+              if (firstTurn.spanRef) {
+                const patch = sanitizeSpanAttributes({
+                  prefixChanged,
+                  ...(prefixChanged || prefixDeltaChars !== 0 ? { prefixDeltaChars } : {}),
+                  toolsChanged,
+                });
+                Object.assign(firstTurn.spanRef.attributes, patch);
+              }
+              if (firstTurn.sessionKey) {
+                this.annotateTurn(firstTurn.sessionKey, {
+                  prefixChanged,
+                  ...(prefixChanged || prefixDeltaChars !== 0 ? { prefixDeltaChars } : {}),
+                  toolsChanged,
+                });
+              }
+              added += 1;
+              continue;
+            }
             if (this.sessionPrefixState.has(sessionHash)) continue;
             this.sessionPrefixState.set(sessionHash, baseline);
             added += 1;
           }
+          this.unreconciledFirstTurns.clear();
           trimBoundedMap(this.sessionPrefixState, MAX_TRACKED_SESSIONS);
           this.prefixHydrated = true;
           return added;
         })
         .catch(() => {
+          this.unreconciledFirstTurns.clear();
           this.prefixHydrated = true;
           return 0;
         });
       return await this.pgHydratePromise;
     }
     return this.hydratePrefixStateFromSqliteSync();
+  }
+
+  private commitDeferredLlmSpan(runId: string): void {
+    const pending = this.pendingLlmInputs.get(runId);
+    if (!pending) return;
+    if (pending.deferredCommitTimer) {
+      clearTimeout(pending.deferredCommitTimer);
+      pending.deferredCommitTimer = undefined;
+    }
+    if (pending.spanRef && !pending.deferredCommitted) {
+      pending.deferredCommitted = true;
+      this.enqueueSpan(pending.spanRef);
+    }
+  }
+
+  private commitDeferredSpansForSession(sessionKey: string): void {
+    for (const [runId, pending] of this.pendingLlmInputs) {
+      if (pending.sessionKey === sessionKey && pending.spanRef && !pending.deferredCommitted) {
+        this.commitDeferredLlmSpan(runId);
+      }
+    }
+  }
+
+  private commitAllDeferredLlmSpans(): void {
+    for (const runId of [...this.pendingLlmInputs.keys()]) {
+      this.commitDeferredLlmSpan(runId);
+    }
+  }
+
+  private buildSpanRecord(input: {
+    kind: TelemetrySpanKind;
+    name: string;
+    status: TelemetrySpanStatus;
+    startTimeMs?: number;
+    durationMs: number;
+    sessionKey?: string;
+    sessionHash?: string;
+    traceId?: string;
+    spanId?: string;
+    parentSpanId?: string;
+    attributes?: Record<string, unknown>;
+  }): TelemetrySpanRecord | undefined {
+    if (!this.isEnabled()) return undefined;
+    const now = this.nowMs();
+    const active = input.sessionKey ? this.getActiveTurn(input.sessionKey) : undefined;
+    const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0));
+    const startTimeMs = Math.round(
+      Number.isFinite(input.startTimeMs) ? (input.startTimeMs as number) : now - durationMs,
+    );
+    return {
+      traceId: input.traceId ?? active?.traceId ?? generateTraceId(),
+      spanId: input.spanId ?? generateSpanId(),
+      ...(input.parentSpanId ?? (input.kind !== 'turn' ? active?.spanId : undefined)
+        ? { parentSpanId: input.parentSpanId ?? (input.kind !== 'turn' ? active?.spanId : undefined) }
+        : {}),
+      kind: input.kind,
+      name: String(input.name).slice(0, 64),
+      status: input.status,
+      startTimeMs,
+      durationMs,
+      ...(input.sessionHash ?? active?.sessionHash ?? hashSessionKey(input.sessionKey)
+        ? { sessionHash: input.sessionHash ?? active?.sessionHash ?? hashSessionKey(input.sessionKey) }
+        : {}),
+      attributes: sanitizeSpanAttributes(input.attributes),
+    };
+  }
+
+  private enqueueSpan(span: TelemetrySpanRecord): void {
+    if (this.queue.length >= this.maxQueue) {
+      this.queue.shift();
+      this.droppedSpansCount += 1;
+    }
+    this.queue.push(span);
+    this.scheduleDrain();
   }
 
   recordSpan(input: {
@@ -1115,35 +1366,9 @@ export class SaulTelemetry {
     attributes?: Record<string, unknown>;
   }): TelemetrySpanRecord | undefined {
     try {
-      if (!this.isEnabled()) return undefined;
-      const now = this.nowMs();
-      const active = input.sessionKey ? this.getActiveTurn(input.sessionKey) : undefined;
-      const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0));
-      const startTimeMs = Math.round(
-        Number.isFinite(input.startTimeMs) ? (input.startTimeMs as number) : now - durationMs,
-      );
-      const span: TelemetrySpanRecord = {
-        traceId: input.traceId ?? active?.traceId ?? generateTraceId(),
-        spanId: input.spanId ?? generateSpanId(),
-        ...(input.parentSpanId ?? (input.kind !== 'turn' ? active?.spanId : undefined)
-          ? { parentSpanId: input.parentSpanId ?? (input.kind !== 'turn' ? active?.spanId : undefined) }
-          : {}),
-        kind: input.kind,
-        name: String(input.name).slice(0, 64),
-        status: input.status,
-        startTimeMs,
-        durationMs,
-        ...(input.sessionHash ?? active?.sessionHash ?? hashSessionKey(input.sessionKey)
-          ? { sessionHash: input.sessionHash ?? active?.sessionHash ?? hashSessionKey(input.sessionKey) }
-          : {}),
-        attributes: sanitizeSpanAttributes(input.attributes),
-      };
-
-      if (this.queue.length >= this.maxQueue) {
-        this.queue.shift();
-      }
-      this.queue.push(span);
-      this.scheduleDrain();
+      const span = this.buildSpanRecord(input);
+      if (!span) return undefined;
+      this.enqueueSpan(span);
       return span;
     } catch {
       // Telemetry must NEVER disrupt chat or tool execution.
@@ -1156,7 +1381,7 @@ export class SaulTelemetry {
     this.drainScheduled = true;
     setImmediate(() => {
       this.drainScheduled = false;
-      this.flushSync();
+      this.drainQueueOnly();
     }).unref?.();
   }
 
@@ -1194,8 +1419,13 @@ export class SaulTelemetry {
     }
   }
 
-  /** Synchronously flush pending spans to SQLite (or enqueue async batch to PostgreSQL) and fire-and-forget OTLP export. */
+  /** Synchronously flush all deferred + queued spans to SQLite (or enqueue async batch to PG) and fire-and-forget OTLP export. */
   flushSync(): number {
+    this.commitAllDeferredLlmSpans();
+    return this.drainQueueOnly();
+  }
+
+  private drainQueueOnly(): number {
     if (this.queue.length === 0) return 0;
     const batch = this.queue.splice(0, this.queue.length);
 
@@ -1226,7 +1456,11 @@ export class SaulTelemetry {
             await pgStore.prune(retentionDays, maxRows, now);
           }
         })
-        .catch(() => undefined);
+        .catch((err) => {
+          this.droppedSpansCount += inputs.length;
+          const reason = err instanceof Error ? err.message : String(err);
+          this.warnRateLimited(`pg_flush_error: ${reason}`, inputs.length);
+        });
     } else {
       try {
         const db = this.ensureDb();
@@ -1256,8 +1490,10 @@ export class SaulTelemetry {
             this.pruneDatabase(db);
           }
         }
-      } catch {
-        // Never propagate SQLite failures to callers.
+      } catch (err) {
+        this.droppedSpansCount += batch.length;
+        const reason = err instanceof Error ? err.message : String(err);
+        this.warnRateLimited(`sqlite_flush_error: ${reason}`, batch.length);
       }
     }
 
@@ -1281,8 +1517,11 @@ export class SaulTelemetry {
     return batch.length;
   }
 
-  /** Flush queued spans and await any pending PostgreSQL batch writes (safe no-op in SQLite mode). */
+  /** Wait for any in-flight PG prefix hydration, flush queued/deferred spans, and await pending PG batch writes. */
   async flushPg(): Promise<void> {
+    if (this.pgHydratePromise && !this.prefixHydrated) {
+      await this.pgHydratePromise.catch(() => 0);
+    }
     this.flushSync();
     await this.pgFlushChain;
   }
@@ -1331,6 +1570,10 @@ export class SaulTelemetry {
     }
     this.activeTurns.clear();
     this.sessionPrefixState.clear();
+    this.unreconciledFirstTurns.clear();
+    for (const pending of this.pendingLlmInputs.values()) {
+      if (pending.deferredCommitTimer) clearTimeout(pending.deferredCommitTimer);
+    }
     this.pendingLlmInputs.clear();
     this.completedLlmRuns.clear();
     this.pendingCompactions.clear();

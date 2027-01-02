@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   authorizeRemember,
   TurnTrustRegistry,
   registerSaulRemember,
 } from '../src/remember.js';
+import { hashSessionKey, SaulTelemetry } from '../src/telemetry.js';
 import {
   extractKeywordWindow,
   isBlockedHostOrIp,
+  registerSaulWebLookup,
   runWebLookup,
   scoreHitRelevance,
   stripWikitext,
@@ -360,4 +366,53 @@ test('WEB_LOOKUP_RULE encodes honesty, no-padding, and low-relevance URL placeme
   assert.match(WEB_LOOKUP_RULE, /confidence: "low"/);
   assert.match(WEB_LOOKUP_RULE, /参考链接：/);
   assert.match(WEB_LOOKUP_RULE, /NEVER inside `\*\*English:\*\*`/);
+});
+
+test('P1-5: registerSaulWebLookup passes context.sessionKey to telemetry span for W3C parentSpanId and sessionHash linking', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saul-weblookup-trace-'));
+  const dbPath = join(dir, 'tel.sqlite');
+  const tel = new SaulTelemetry({ dbPath });
+  type ToolDef = { name: string; execute: (id: string, params: { query: string; scope?: string }) => Promise<unknown> };
+  const factories: Array<(ctx: { sessionKey?: string }) => ToolDef> = [];
+  const fakeApi = {
+    logger: silentApi.logger,
+    on: () => {},
+    registerTool(factory: (ctx: { sessionKey?: string }) => ToolDef) {
+      factories.push(factory);
+    },
+  };
+
+  try {
+    registerSaulWebLookup(fakeApi as never, {
+      telemetry: tel,
+      skipSystemPromptRule: true,
+      lookupImpl: async () => ({ address: '208.80.154.224' }),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ query: { search: [] } }), { status: 200 })) as typeof globalThis.fetch,
+    });
+
+    assert.equal(factories.length, 1);
+    const sessionKey = 'agent:main:whatsapp:direct:+15055034455';
+    const turn = tel.beginTurn(sessionKey, { chatKind: 'direct' });
+    const tool = factories[0]!({ sessionKey });
+    await tool.execute('call-web-1', { query: 'Better Call Saul', scope: 'general' });
+    tel.endTurn(sessionKey, 'ok');
+    tel.flushSync();
+    tel.close();
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT trace_id, parent_span_id, session_hash FROM telemetry_spans WHERE name = 'saul_web_lookup'")
+        .get() as { trace_id: string; parent_span_id: string | null; session_hash: string | null } | undefined;
+      assert.ok(row, 'expected saul_web_lookup telemetry span');
+      assert.equal(row.trace_id, turn.traceId);
+      assert.equal(row.parent_span_id, turn.spanId);
+      assert.equal(row.session_hash, hashSessionKey(sessionKey));
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
