@@ -23,7 +23,13 @@ export type ApprovalScope = 'private' | 'public';
 
 export interface ChatDecisionCheckResult {
   allowed: boolean;
-  reason?: 'group_cannot_decide_private' | 'unsupported_chat_kind';
+  reason?: 'group_cannot_decide_private' | 'group_session_mismatch' | 'unsupported_chat_kind';
+}
+
+export interface ChatDecisionContextOptions {
+  approvalChatKind?: ApprovalChatKind;
+  approvalSessionKeyHash?: string;
+  currentSessionKeyHash?: string;
 }
 
 const HISTORY_CURRENT_MARKER_RE =
@@ -206,18 +212,32 @@ export function isAuthorizedOwnerApprover(input: OwnerApproverInput): OwnerAppro
 }
 
 /**
- * Enforce chat-kind isolation when deciding an approval.
- * Group chats must never approve, reject, or cancel a private-scope approval.
+ * Enforce chat-kind and group-session isolation when deciding an approval.
+ * - Group chats must never approve, reject, or cancel a private-scope approval.
+ * - Group chats may only decide public approvals that originated in that exact same group session.
  */
 export function canDecideApprovalInChat(
   chatKind: ApprovalChatKind,
   approvalScope: ApprovalScope,
+  opts?: ChatDecisionContextOptions,
 ): ChatDecisionCheckResult {
   if (chatKind !== 'direct' && chatKind !== 'group') {
     return { allowed: false, reason: 'unsupported_chat_kind' };
   }
   if (chatKind === 'group' && approvalScope === 'private') {
     return { allowed: false, reason: 'group_cannot_decide_private' };
+  }
+  if (chatKind === 'group') {
+    if (opts?.approvalChatKind && opts.approvalChatKind !== 'group') {
+      return { allowed: false, reason: 'group_session_mismatch' };
+    }
+    if (
+      opts?.approvalSessionKeyHash &&
+      opts?.currentSessionKeyHash &&
+      opts.approvalSessionKeyHash !== opts.currentSessionKeyHash
+    ) {
+      return { allowed: false, reason: 'group_session_mismatch' };
+    }
   }
   return { allowed: true };
 }

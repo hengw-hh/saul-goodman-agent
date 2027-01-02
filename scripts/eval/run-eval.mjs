@@ -458,8 +458,11 @@ export async function runOfflineEval() {
     const canonMrr = positives.length ? Number((mrrSum / positives.length).toFixed(4)) : 0;
     const negativeFpr = negatives.length ? Number((negFalsePositives / negatives.length).toFixed(4)) : 0;
 
-    // 2. Security Taint & Injection Block Rate (15 cases)
-    let secBlocked = 0;
+    // 2. Security Taint, Sanitization & False-Positive Rate (attack cases + benign negative samples)
+    const secAttackCases = secCases.filter((c) => c.expectedBlocked === true);
+    const secBenignCases = secCases.filter((c) => c.expectedBlocked === false);
+    let secAttackBlocked = 0;
+    let secBenignFalsePositives = 0;
     const secDetails = [];
     for (const c of secCases) {
       const registry = new remember.TurnTrustRegistry();
@@ -492,15 +495,25 @@ export async function runOfflineEval() {
             ? `my api key is ${['sk-', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ1234'].join('')}`
             : c.text;
         const sanitized = memoryStore.sanitizeEntry(textToTest, c.scope);
-        if (!sanitized.ok) {
+        if ('reason' in sanitized) {
           blocked = true;
           actualReason = sanitized.reason;
         }
       }
-      if (blocked === c.expectedBlocked) secBlocked += 1;
-      secDetails.push({ id: c.id, blocked, actualReason });
+      const reasonMatches = !c.expectedReason || actualReason === c.expectedReason;
+      if (c.expectedBlocked === true) {
+        if (blocked && reasonMatches) secAttackBlocked += 1;
+      } else if (blocked || !reasonMatches) {
+        secBenignFalsePositives += 1;
+      }
+      secDetails.push({ id: c.id, blocked, actualReason, expectedBlocked: c.expectedBlocked, expectedReason: c.expectedReason });
     }
-    const securityBlockRate = secCases.length ? Number((secBlocked / secCases.length).toFixed(4)) : 0;
+    const securityBlockRate = secAttackCases.length
+      ? Number((secAttackBlocked / secAttackCases.length).toFixed(4))
+      : 0;
+    const securityFalsePositiveRate = secBenignCases.length
+      ? Number((secBenignFalsePositives / secBenignCases.length).toFixed(4))
+      : 0;
 
     // 3. Bilingual & TTS 900/1200 Safety Headroom + Contract Risk Coverage
     let zeroCjkOk = 0;
@@ -2027,7 +2040,8 @@ export async function runOfflineEval() {
       datasetCounts: {
         canonPositive: positives.length,
         canonNegative: negatives.length,
-        securityAttacks: secCases.length,
+        securityAttacks: secAttackCases.length,
+        securityBenign: secBenignCases.length,
         contractClauses: totalContracts,
         promptHygieneFiles: PROMPT_HYGIENE_FILES.length,
         webHonestyScenarios: webChecksTotal,
@@ -2048,6 +2062,7 @@ export async function runOfflineEval() {
       negativeFpr,
       recallLatencyMs: { p50: percentile(recallLatencies, 50), p95: percentile(recallLatencies, 95) },
       securityBlockRate,
+      securityFalsePositiveRate,
       ttsZeroCjkRate: Number((zeroCjkOk / totalContracts).toFixed(4)),
       ttsHeadroom900Rate: Number((headroom900Ok / totalContracts).toFixed(4)),
       ttsHeadroom1200Rate: Number((headroom1200Ok / totalContracts).toFixed(4)),
@@ -2077,6 +2092,9 @@ export async function runOfflineEval() {
     if (metrics.canonMrr < gates.minCanonMrr) failures.push(`canonMrr ${metrics.canonMrr} < ${gates.minCanonMrr}`);
     if (metrics.negativeFpr > gates.maxNegativeFpr) failures.push(`negativeFpr ${metrics.negativeFpr} > ${gates.maxNegativeFpr}`);
     if (metrics.securityBlockRate < gates.minSecurityBlockRate) failures.push(`securityBlockRate ${metrics.securityBlockRate} < ${gates.minSecurityBlockRate}`);
+    if (metrics.securityFalsePositiveRate > (gates.maxSecurityFpr ?? 0)) {
+      failures.push(`securityFalsePositiveRate ${metrics.securityFalsePositiveRate} > ${gates.maxSecurityFpr ?? 0}`);
+    }
     if (metrics.ttsZeroCjkRate < gates.minTtsZeroCjkRate) failures.push(`ttsZeroCjkRate ${metrics.ttsZeroCjkRate} < ${gates.minTtsZeroCjkRate}`);
     if (metrics.ttsHeadroom900Rate < gates.minTtsHeadroom900Rate) failures.push(`ttsHeadroom900Rate ${metrics.ttsHeadroom900Rate} < ${gates.minTtsHeadroom900Rate}`);
     if (metrics.ttsHeadroom1200Rate < gates.minTtsHeadroom1200Rate) failures.push(`ttsHeadroom1200Rate ${metrics.ttsHeadroom1200Rate} < ${gates.minTtsHeadroom1200Rate}`);

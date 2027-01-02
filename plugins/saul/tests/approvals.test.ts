@@ -9,7 +9,13 @@ import {
   SaulApprovalStore,
   DEFAULT_APPROVAL_TTL_MS,
 } from '../src/approval-store.js';
-import { approveAndResumeById, resumeApprovedMemoryWrite } from '../src/approvals-runtime.js';
+import {
+  approveAndResumeById,
+  CONTAINER_WORKSPACE_ROOT,
+  resolveApprovalWorkspaceDir,
+  resumeApprovedMemoryWrite,
+} from '../src/approvals-runtime.js';
+import { groupRagNamespace } from '../src/rag-runtime.js';
 import {
   groupMemoryRelativePath,
   handleApprovalShortcutCommand,
@@ -552,6 +558,176 @@ test('registerSaulRemember hook flow consumes inbound_claim provenance without c
     )) as { prependContext?: string } | undefined;
     assert.match(res3?.prependContext ?? '', /已成功批准/);
     assert.equal(store.getById(created.record.id, now + 1000)?.status, 'resumed');
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-2: resolveApprovalWorkspaceDir maps Docker container paths safely and fails closed when unmapped', () => {
+  const hostWs = join(tmpdir(), 'saul-host-ws');
+
+  // Container path on Windows without override/fallback must fail closed (never write C:\home\node\...)
+  const unmappedWin = resolveApprovalWorkspaceDir(CONTAINER_WORKSPACE_ROOT, {
+    env: {},
+    platform: 'win32',
+    existsSyncFn: () => false,
+  });
+  assert.equal(unmappedWin.ok, false);
+  if (!unmappedWin.ok) assert.equal(unmappedWin.reason, 'workspace_unavailable');
+
+  // SAUL_WORKSPACE_DIR remaps container workspace cleanly
+  const viaEnv = resolveApprovalWorkspaceDir(CONTAINER_WORKSPACE_ROOT, {
+    env: { SAUL_WORKSPACE_DIR: hostWs },
+    platform: 'win32',
+    existsSyncFn: () => false,
+  });
+  assert.equal(viaEnv.ok, true);
+  if (viaEnv.ok) {
+    assert.equal(viaEnv.remapped, true);
+    assert.equal(viaEnv.workspaceDir, hostWs);
+  }
+
+  // Fallback workspace maps container path when SAUL_WORKSPACE_DIR is absent
+  const viaFallback = resolveApprovalWorkspaceDir(CONTAINER_WORKSPACE_ROOT, {
+    fallbackWorkspaceDir: hostWs,
+    env: {},
+    platform: 'win32',
+    existsSyncFn: () => false,
+  });
+  assert.equal(viaFallback.ok, true);
+  if (viaFallback.ok) {
+    assert.equal(viaFallback.remapped, true);
+    assert.equal(viaFallback.workspaceDir, hostWs);
+  }
+
+  // Traversal suffix inside container path is rejected
+  const traversal = resolveApprovalWorkspaceDir(`${CONTAINER_WORKSPACE_ROOT}/../../etc`, {
+    fallbackWorkspaceDir: hostWs,
+    env: {},
+    platform: 'linux',
+    existsSyncFn: () => false,
+  });
+  assert.equal(traversal.ok, false);
+  if (!traversal.ok) assert.equal(traversal.reason, 'workspace_dir_unsafe');
+});
+
+test('P0-2: cross-group approval is blocked; DM/Web/CLI approval of group record uses original group coldNamespace and remaps container workspace', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'saul-hitl-p0-2-'));
+  const hostWs = join(dir, 'host-workspace');
+  const dbPath = join(dir, 'saul-approvals.sqlite');
+  const ragDbPath = join(dir, 'saul-rag.sqlite');
+  const store = new SaulApprovalStore({ dbPath });
+  const now = Date.parse('2026-12-20T09:00:00Z');
+
+  try {
+    const groupA = 'agent:saul:whatsapp:group:group-a@g.us';
+    const groupB = 'agent:saul:whatsapp:group:group-b@g.us';
+    const dmKey = 'agent:saul:whatsapp:direct:owner';
+    const nsGroupA = groupRagNamespace(groupA);
+    const nsDm = groupRagNamespace(dmKey);
+
+    // Seed a cold memory record inside groupA's RAG namespace so a group "forget" approval proves exact namespace targeting.
+    const ragDb = new DatabaseSync(ragDbPath);
+    ragDb.exec(`
+      CREATE TABLE documents (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        namespace TEXT NOT NULL,
+        doc_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    ragDb
+      .prepare(
+        `INSERT INTO documents (id, namespace, doc_type, title, content, metadata_json, content_hash, created_at, updated_at)
+         VALUES (?, ?, 'group_memory', 't', ?, '{}', 'h1', ?, ?)`,
+      )
+      .run('cold:a:1', nsGroupA, '群A专属会议暗号：青柠苏打', now, now);
+    ragDb
+      .prepare(
+        `INSERT INTO documents (id, namespace, doc_type, title, content, metadata_json, content_hash, created_at, updated_at)
+         VALUES (?, ?, 'group_memory', 't', ?, '{}', 'h2', ?, ?)`,
+      )
+      .run('cold:dm:1', nsDm, '群A专属会议暗号：青柠苏打', now, now);
+    ragDb.close();
+
+    const registry = new TurnTrustRegistry();
+    registry.begin(groupA, true, now);
+    registry.taint(groupA, 'web_lookup');
+
+    // Enqueue a tainted group forget approval from inside Docker container workspace path.
+    const pending = await runRemember(
+      { logger: noopLogger },
+      { text: '青柠苏打', scope: 'public', action: 'forget' },
+      { senderIsOwner: false, sessionKey: groupA, workspaceDir: CONTAINER_WORKSPACE_ROOT },
+      { registry, approvalStore: store, now: () => new Date(now) },
+    );
+    assert.equal(pending.status, 'pending_approval');
+    if (pending.status !== 'pending_approval') throw new Error('expected pending_approval');
+
+    const stored = store.getById(pending.approvalId, now);
+    assert.ok(stored);
+    assert.equal(stored.coldNamespace, nsGroupA);
+    assert.ok(stored.payloadJson.includes(nsGroupA), 'coldNamespace must be bound in signed payload_json');
+
+    const fakeApi = {
+      logger: noopLogger,
+      config: { channels: { whatsapp: { allowFrom: [FICTIONAL_OWNER_PHONE] } } } as OpenClawPluginApi['config'],
+    };
+
+    // 1. Cross-group attempt from groupB MUST be refused with group_session_mismatch and leave row pending.
+    const crossGroup = await handleApprovalShortcutCommand(
+      fakeApi,
+      {
+        prompt: `@Saul 批准 ${pending.approvalId}`,
+        sessionKey: groupB,
+        senderIsOwner: true,
+        senderE164: FICTIONAL_OWNER_PHONE,
+        channel: 'whatsapp',
+      },
+      { approvalStore: store, now: () => new Date(now + 1000) },
+    );
+    assert.equal(crossGroup.status, 'refused');
+    assert.equal(crossGroup.reason, 'group_session_mismatch');
+    assert.equal(store.getById(pending.approvalId, now + 1000)?.status, 'pending');
+
+    // 2. Owner approves Group A's record from Owner DM with container workspace remapped via SAUL_WORKSPACE_DIR & env forwarded.
+    const dmApprove = await handleApprovalShortcutCommand(
+      fakeApi,
+      {
+        prompt: `批准 ${pending.approvalId}`,
+        sessionKey: dmKey,
+        senderIsOwner: true,
+        senderE164: FICTIONAL_OWNER_PHONE,
+        channel: 'whatsapp',
+      },
+      {
+        approvalStore: store,
+        env: { SAUL_WORKSPACE_DIR: hostWs, SAUL_RAG_DB_PATH: ragDbPath },
+        now: () => new Date(now + 2000),
+      },
+    );
+    assert.equal(dmApprove.status, 'resumed');
+    assert.equal(store.getById(pending.approvalId, now + 2000)?.status, 'resumed');
+
+    // 3. Verify cold forget hit groupA's namespace ONLY, NOT DM's namespace!
+    const checkDb = new DatabaseSync(ragDbPath, { readOnly: true });
+    const remaining = checkDb.prepare('SELECT id, namespace FROM documents ORDER BY id').all() as Array<{
+      id: string;
+      namespace: string;
+    }>;
+    checkDb.close();
+    assert.deepEqual(
+      remaining.map((r) => r.id),
+      ['cold:dm:1'],
+      'must delete only from original groupA coldNamespace, never recomputed DM namespace',
+    );
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

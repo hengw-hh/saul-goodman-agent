@@ -30,6 +30,7 @@ export interface ApprovalPayload {
   action: MemoryAction;
   text: string;
   relativePath: string | null;
+  coldNamespace?: string | null;
 }
 
 export interface ApprovalRecord {
@@ -43,6 +44,7 @@ export interface ApprovalRecord {
   action: MemoryAction;
   workspaceDir: string;
   relativePath: string | null;
+  coldNamespace: string | null;
   payloadJson: string;
   payloadHash: string;
   preview: string;
@@ -80,6 +82,7 @@ export interface CreatePendingApprovalInput {
   action: MemoryAction;
   workspaceDir: string;
   relativePath?: string | null;
+  coldNamespace?: string | null;
   text: string;
   ttlMs?: number;
   nowMs?: number;
@@ -145,6 +148,7 @@ export function canonicalizeApprovalPayload(payload: ApprovalPayload): {
     action: payload.action,
     text: payload.text,
     relativePath: payload.relativePath ?? null,
+    ...(payload.coldNamespace !== undefined ? { coldNamespace: payload.coldNamespace ?? null } : {}),
   });
   return {
     payloadJson,
@@ -203,6 +207,7 @@ interface RawApprovalRow {
   action: string;
   workspace_dir: string;
   relative_path: string | null;
+  cold_namespace?: string | null;
   payload_json: string;
   payload_hash: string;
   preview: string;
@@ -235,6 +240,7 @@ function rowToRecord(row: RawApprovalRow): ApprovalRecord {
     action: row.action === 'forget' ? 'forget' : 'add',
     workspaceDir: row.workspace_dir,
     relativePath: row.relative_path ?? null,
+    coldNamespace: row.cold_namespace ?? null,
     payloadJson: row.payload_json,
     payloadHash: row.payload_hash,
     preview: row.preview,
@@ -264,6 +270,7 @@ export function initApprovalSchema(db: DatabaseSync): void {
       action TEXT NOT NULL,
       workspace_dir TEXT NOT NULL,
       relative_path TEXT,
+      cold_namespace TEXT,
       payload_json TEXT NOT NULL,
       payload_hash TEXT NOT NULL,
       preview TEXT NOT NULL,
@@ -278,6 +285,10 @@ export function initApprovalSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_approvals_status_exp ON saul_approvals(status, expires_at);
     CREATE INDEX IF NOT EXISTS idx_approvals_session_hash ON saul_approvals(session_key_hash, payload_hash, status);
   `);
+  const cols = db.prepare('PRAGMA table_info(saul_approvals)').all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === 'cold_namespace')) {
+    db.exec('ALTER TABLE saul_approvals ADD COLUMN cold_namespace TEXT;');
+  }
 }
 
 export interface SaulApprovalStoreOptions {
@@ -331,11 +342,13 @@ export class SaulApprovalStore {
 
     const sessionKeyHash = hashApprovalActor(input.sessionKey);
     const relativePath = input.relativePath ?? null;
+    const coldNamespace = input.coldNamespace ?? null;
     const { payloadJson, payloadHash } = canonicalizeApprovalPayload({
       scope: input.scope,
       action: input.action,
       text: input.text,
       relativePath,
+      coldNamespace,
     });
 
     const existing = db
@@ -356,9 +369,9 @@ export class SaulApprovalStore {
     const insertStmt = db.prepare(
       `INSERT INTO saul_approvals (
         id, status, session_key_hash, chat_kind, owner_required, taint_source,
-        scope, action, workspace_dir, relative_path, payload_json, payload_hash,
+        scope, action, workspace_dir, relative_path, cold_namespace, payload_json, payload_hash,
         preview, created_at, expires_at
-      ) VALUES (?, 'pending', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, 'pending', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     let lastErr: unknown;
@@ -374,6 +387,7 @@ export class SaulApprovalStore {
           input.action,
           input.workspaceDir,
           relativePath,
+          coldNamespace,
           payloadJson,
           payloadHash,
           preview,

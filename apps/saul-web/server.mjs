@@ -3,7 +3,7 @@
 // Serves the static strip-mall law office UI and proxies chat to the OpenClaw gateway.
 // The gateway token stays server-side: it is never written into any response body or header.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -20,7 +20,7 @@ const SESSION_KEY_RE = /^[A-Za-z0-9:_.\-]{1,160}$/u;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_MESSAGES = 60;
 const MAX_CONTENT_CHARS = 32_000;
-const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
+const ALLOWED_ROLES = new Set(['user', 'assistant']);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -99,6 +99,7 @@ export function resolveConfig(options = {}) {
   return {
     host: options.host ?? env.SAUL_WEB_HOST ?? '127.0.0.1',
     port: Number.isFinite(port) ? port : 18800,
+    allowNonLoopbackHost: Boolean(options.allowNonLoopbackHost),
     openclawUrl,
     controlUiUrl: options.controlUiUrl ?? env.OPENCLAW_CONTROL_UI_URL ?? `${openclawUrl}/`,
     publicDir: options.publicDir ?? join(HERE, 'public'),
@@ -150,8 +151,28 @@ export function resolveConfig(options = {}) {
       const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 54329;
       return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(db)}`;
     },
+    getRuntimeEnv() {
+      const merged = { ...readEnvFileSafe(envFile), ...env };
+      if (!usable(merged.SAUL_POSTGRES_HOST)) {
+        merged.SAUL_POSTGRES_HOST = '127.0.0.1';
+      }
+      return merged;
+    },
+    workspaceDir: usable(options.workspaceDir) ?? usable(env.SAUL_WORKSPACE_DIR),
     resumeApproval:
-      typeof options.resumeApproval === 'function' ? options.resumeApproval : defaultResumeApproval,
+      typeof options.resumeApproval === 'function'
+        ? options.resumeApproval
+        : (row) => {
+            const runtimeEnv = { ...readEnvFileSafe(envFile), ...env };
+            if (!usable(runtimeEnv.SAUL_POSTGRES_HOST)) {
+              runtimeEnv.SAUL_POSTGRES_HOST = '127.0.0.1';
+            }
+            return defaultResumeApproval(row, {
+              env: runtimeEnv,
+              workspaceDirOverride: usable(options.workspaceDir) ?? usable(env.SAUL_WORKSPACE_DIR),
+              fallbackWorkspaceDir: join(REPO_ROOT, '.local', 'workspace'),
+            });
+          },
     parseDocument:
       typeof options.parseDocument === 'function' ? options.parseDocument : defaultParseDocument,
     docMaxBytes: clampInt(options.docMaxBytes ?? env.SAUL_DOC_MAX_BYTES, DOC_MAX_BYTES, 256 * 1024, 20 * 1024 * 1024),
@@ -239,6 +260,15 @@ function sanitizeMessages(input) {
   return out;
 }
 
+/** Enforce loopback-only Host header to block localhost DNS Rebinding attacks. */
+export function isAllowedHostHeader(header) {
+  if (typeof header !== 'string') return false;
+  const trimmed = header.trim().toLowerCase();
+  if (/^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/u.test(trimmed)) return true;
+  if (/^\[::1\](?::\d{1,5})?$/u.test(trimmed)) return true;
+  return false;
+}
+
 /** Same-origin guard: the server injects a bearer token, so refuse cross-site callers. */
 function isSameOrigin(req) {
   const origin = req.headers.origin;
@@ -313,14 +343,13 @@ async function handleChat(req, res, config) {
   }
   const messages = sanitizeMessages(body.messages);
   if (!messages) {
-    return sendError(res, 400, 'invalid_messages', 'messages 必须是非空数组，元素为 { role: system|user|assistant, content: string }。');
+    return sendError(res, 400, 'invalid_messages', 'messages 必须是非空数组，元素为 { role: user|assistant, content: string }。');
   }
   let upstreamMessages = messages;
   if (body.historyMode === 'session_delta') {
     const lastUserIdx = messages.findLastIndex((m) => m.role === 'user');
     if (lastUserIdx >= 0) {
-      const leadingSystem = messages.slice(0, lastUserIdx).filter((m) => m.role === 'system');
-      upstreamMessages = [...leadingSystem, messages[lastUserIdx]];
+      upstreamMessages = [messages[lastUserIdx]];
     }
   }
   const sessionKey = body.sessionKey ?? DEFAULT_SESSION_KEY;
@@ -432,13 +461,20 @@ async function serveStatic(req, res, config, pathname) {
   try {
     const info = await stat(file);
     if (!info.isFile()) throw new Error('not a file');
-    const data = await readFile(file);
+    let data = await readFile(file);
     const type = MIME[extname(file).toLowerCase()] ?? 'application/octet-stream';
+    const isIndexHtml = rel === 'index.html';
+    if (isIndexHtml && config._csrfToken) {
+      const html = data.toString('utf8');
+      const metaTag = `  <meta name="saul-csrf-token" content="${config._csrfToken}" />\n`;
+      const injected = html.includes('</head>') ? html.replace('</head>', `${metaTag}</head>`) : `${metaTag}${html}`;
+      data = Buffer.from(injected, 'utf8');
+    }
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       'Content-Type': type,
       'Content-Length': data.length,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': isIndexHtml ? 'no-store' : 'no-cache',
     });
     res.end(req.method === 'HEAD' ? undefined : data);
   } catch {
@@ -1448,6 +1484,11 @@ function hasSameOriginBrowserHeader(req) {
   return false;
 }
 
+function extractCsrfToken(req) {
+  const raw = String(req.headers['x-saul-csrf-token'] ?? '').trim();
+  return raw || undefined;
+}
+
 function authorizeApprovalRequest(req, config) {
   if (!isSameOrigin(req)) {
     return { ok: false, status: 403, code: 'cross_origin_forbidden', message: '跨站请求被拒绝：审批接口仅限本机同源调用。' };
@@ -1470,19 +1511,29 @@ function authorizeApprovalRequest(req, config) {
     return { ok: false, status: 401, code: 'auth_required', message: '缺少 Gateway Token 鉴权头。' };
   }
   if (hasSameOriginBrowserHeader(req)) {
-    return { ok: true, actor: 'web_ui_owner' };
+    const providedCsrf = extractCsrfToken(req);
+    if (providedCsrf && config._csrfToken && safeEqualTokens(providedCsrf, config._csrfToken)) {
+      return { ok: true, actor: 'web_ui_owner' };
+    }
+    if (providedCsrf) {
+      return { ok: false, status: 401, code: 'invalid_csrf_token', message: '审批 CSRF 令牌无效，请刷新页面后重试。' };
+    }
   }
   return { ok: false, status: 401, code: 'auth_required', message: '请提供 Gateway Token 或从本机 Saul Web 页面发起审批。' };
 }
 
-async function defaultResumeApproval(row) {
+async function defaultResumeApproval(row, resumeOpts = {}) {
   try {
     const modUrl = pathToFileURL(join(REPO_ROOT, 'plugins', 'saul', 'dist', 'approvals-runtime.js')).href;
     const mod = await import(modUrl);
     if (typeof mod.resumeApprovedMemoryWrite !== 'function') {
       return { ok: false, error: 'approvals_runtime_unavailable' };
     }
-    return await mod.resumeApprovedMemoryWrite(row);
+    return await mod.resumeApprovedMemoryWrite(row, {
+      ...(resumeOpts.env ? { env: resumeOpts.env } : {}),
+      ...(resumeOpts.workspaceDirOverride ? { workspaceDirOverride: resumeOpts.workspaceDirOverride } : {}),
+      ...(resumeOpts.fallbackWorkspaceDir ? { fallbackWorkspaceDir: resumeOpts.fallbackWorkspaceDir } : {}),
+    });
   } catch (err) {
     const code = err?.code === 'ERR_MODULE_NOT_FOUND' ? 'approvals_runtime_unavailable' : 'resume_error';
     return { ok: false, error: code, message: String(err?.message ?? err).slice(0, 200) };
@@ -1893,8 +1944,12 @@ export function createSaulWebServer(options = {}) {
   const config = resolveConfig(options);
   config._webTtftSamples = [];
   config._activeDocParses = 0;
+  config._csrfToken = randomBytes(32).toString('hex');
   const server = createHttpServer(async (req, res) => {
     try {
+      if (!config.allowNonLoopbackHost && !isAllowedHostHeader(req.headers.host)) {
+        return sendError(res, 403, 'forbidden_host', '拒绝非本机环回 Host 访问。');
+      }
       const url = new URL(req.url ?? '/', 'http://localhost');
       const { pathname } = url;
       if (pathname === '/api/health') {
@@ -1966,6 +2021,7 @@ export function createSaulWebServer(options = {}) {
     void config._pgApprovalStore?.close?.().catch(() => {});
   });
   server.saulConfig = config;
+  server.csrfToken = config._csrfToken;
   return server;
 }
 

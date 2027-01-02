@@ -13,6 +13,7 @@ import {
 import {
   SaulApprovalStore,
   clampApprovalTtlMs,
+  hashApprovalActor,
   type ApprovalDecisionChannel,
   type ApprovalRecord,
   type TaintSource,
@@ -471,6 +472,12 @@ export async function runRemember(
         const nowDate = dependencies.now ? dependencies.now() : new Date();
         const taintSource = registry.getTaintSource(context.sessionKey);
         const relativePath = isGroup ? groupMemoryRelativePath(context.sessionKey) : null;
+        const coldNamespace =
+          isGroup && context.sessionKey
+            ? groupRagNamespace(context.sessionKey)
+            : scope === 'private'
+              ? 'private:owner'
+              : null;
         const { record, deduplicated } = await store.createPending({
           sessionKey: context.sessionKey,
           chatKind: kind,
@@ -479,6 +486,7 @@ export async function runRemember(
           action,
           workspaceDir: context.workspaceDir,
           relativePath,
+          coldNamespace,
           text: cleaned.text,
           ttlMs: resolveApprovalTtlMs(dependencies),
           nowMs: nowDate.getTime(),
@@ -796,8 +804,14 @@ export async function handleApprovalShortcutCommand(
     };
   }
 
-  // 2. Preserve strict DM/group isolation: group chat may NEVER decide a private approval.
-  const chatCheck = canDecideApprovalInChat(kind, existing.scope);
+  // 2. Preserve strict DM/group & cross-group isolation:
+  //    - Group chats may NEVER decide a private approval.
+  //    - Group chats may ONLY decide public approvals belonging to that exact group session.
+  const chatCheck = canDecideApprovalInChat(kind, existing.scope, {
+    approvalChatKind: existing.chatKind,
+    approvalSessionKeyHash: existing.sessionKeyHash,
+    currentSessionKeyHash: hashApprovalActor(input.sessionKey),
+  });
   if (!chatCheck.allowed) {
     const refuseReason = chatCheck.reason ?? 'group_cannot_decide_private';
     saulTelemetry.recordSpan({
@@ -819,6 +833,18 @@ export async function handleApprovalShortcutCommand(
         ownerOnly: true,
       },
     });
+    const refusalPrepend =
+      refuseReason === 'group_session_mismatch'
+        ? [
+            `【系统确定性审批校验结果】`,
+            `审批单 ${existing.id} 不属于当前群聊，按跨群隔离规则禁止在无关群聊中审批，审批单状态未改变。`,
+            `请告知 Owner 回到原所属群聊、私聊或 Saul Web 控制台再处理该审批单。`,
+          ].join('\n')
+        : [
+            `【系统确定性审批校验结果】`,
+            `审批单 ${existing.id} 属于私聊私有记忆（scope=private），按隐私隔离规则禁止在群聊中审批或泄露摘要，审批单状态未改变。`,
+            `请告知 Owner 切回私聊或 Saul Web 控制台再处理该私有审批单。`,
+          ].join('\n');
     return {
       matched: true,
       handled: true,
@@ -828,11 +854,7 @@ export async function handleApprovalShortcutCommand(
       status: 'refused',
       reason: refuseReason,
       record: existing,
-      prependContext: [
-        `【系统确定性审批校验结果】`,
-        `审批单 ${existing.id} 属于私聊私有记忆（scope=private），按隐私隔离规则禁止在群聊中审批或泄露摘要，审批单状态未改变。`,
-        `请告知 Owner 切回私聊或 Saul Web 控制台再处理该私有审批单。`,
-      ].join('\n'),
+      prependContext: refusalPrepend,
     };
   }
 
@@ -840,12 +862,8 @@ export async function handleApprovalShortcutCommand(
 
   if (parsed.action === 'approve') {
     const markProvenance = await (dependencies.markProvenance ?? loadProvenanceMarker)();
-    const coldNamespace =
-      existing.chatKind === 'group' && existing.relativePath
-        ? groupRagNamespace(input.sessionKey)
-        : existing.scope === 'private'
-          ? 'private:owner'
-          : undefined;
+    // Never recompute group coldNamespace from input.sessionKey (Owner may approve a group item from DM);
+    // resumeApprovedMemoryWrite reads the payload-signed coldNamespace bound to the original session.
     const outcome = await approveAndResumeById(
       store,
       {
@@ -860,7 +878,6 @@ export async function handleApprovalShortcutCommand(
         env: dependencies.env,
         now: () => nowDate,
         markProvenance,
-        coldNamespace,
       },
     );
 

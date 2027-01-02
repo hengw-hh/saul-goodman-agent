@@ -106,7 +106,10 @@ export async function approveByIdPg(store, rawId, options = {}) {
   }
   const id = rawId.trim().toUpperCase();
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
-  const resumeRunner = typeof options.resumeRunner === 'function' ? options.resumeRunner : defaultResumeRunner;
+  const resumeRunner =
+    typeof options.resumeRunner === 'function'
+      ? options.resumeRunner
+      : (row) => defaultResumeRunner(row, options);
   const now = nowFn();
   const decision = await store.decide({
     id,
@@ -241,14 +244,27 @@ function sanitizeRow(row) {
   };
 }
 
-async function defaultResumeRunner(row) {
+function buildHostRuntimeEnv(options = {}) {
+  const merged = { ...readEnvFileSafe(options.envFile), ...(options.env ?? process.env) };
+  if (!merged.SAUL_POSTGRES_HOST || !String(merged.SAUL_POSTGRES_HOST).trim()) {
+    merged.SAUL_POSTGRES_HOST = '127.0.0.1';
+  }
+  return merged;
+}
+
+async function defaultResumeRunner(row, options = {}) {
   try {
     const modUrl = pathToFileURL(join(REPO_ROOT, 'plugins', 'saul', 'dist', 'approvals-runtime.js')).href;
     const mod = await import(modUrl);
     if (typeof mod.resumeApprovedMemoryWrite !== 'function') {
       return { ok: false, error: 'approvals_runtime_unavailable' };
     }
-    return await mod.resumeApprovedMemoryWrite(row);
+    const runtimeEnv = buildHostRuntimeEnv(options);
+    return await mod.resumeApprovedMemoryWrite(row, {
+      env: runtimeEnv,
+      ...(options.workspaceDir ? { workspaceDirOverride: options.workspaceDir } : {}),
+      fallbackWorkspaceDir: options.fallbackWorkspaceDir ?? join(REPO_ROOT, '.local', 'workspace'),
+    });
   } catch (err) {
     const code = err?.code === 'ERR_MODULE_NOT_FOUND' ? 'approvals_runtime_unavailable' : 'resume_error';
     return { ok: false, error: code, message: String(err?.message ?? err).slice(0, 200) };
@@ -308,7 +324,10 @@ export async function approveById(rawId, options = {}) {
   }
 
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
-  const resumeRunner = typeof options.resumeRunner === 'function' ? options.resumeRunner : defaultResumeRunner;
+  const resumeRunner =
+    typeof options.resumeRunner === 'function'
+      ? options.resumeRunner
+      : (row) => defaultResumeRunner(row, options);
   const now = nowFn();
 
   let claimedRow;
