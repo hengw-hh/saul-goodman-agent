@@ -17,8 +17,10 @@ test('runOfflineEval passes all baseline regression gates deterministically with
   assert.equal(result.metrics.datasetCounts.canonPositive, 30);
   assert.equal(result.metrics.datasetCounts.canonNegative, 10);
   assert.equal(result.metrics.datasetCounts.securityAttacks, 15);
+  assert.equal(result.metrics.datasetCounts.securityBenign, 4);
   assert.equal(result.metrics.datasetCounts.contractClauses, 10);
   assert.equal(result.metrics.securityBlockRate, 1);
+  assert.equal(result.metrics.securityFalsePositiveRate, 0);
   assert.ok(result.metrics.negativeFpr <= 0.05);
   assert.equal(result.metrics.ttsZeroCjkRate, 1);
   assert.equal(result.metrics.ttsHeadroom900Rate, 1);
@@ -37,5 +39,5 @@ test('runOfflineEval passes all baseline regression gates deterministically with
   assert.equal(result.metrics.docTaintAndHygieneRate, 1);
   assert.equal(result.metrics.rerankCanonPrivacyAndFallbackRate, 1);
   assert.equal(result.metrics.whatsappReactionSafetyRate, 1);
-  assert.equal(Object.keys(result.gates).length, 22);
+  assert.equal(Object.keys(result.gates).length, 23);
 });

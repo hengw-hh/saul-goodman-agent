@@ -709,19 +709,7 @@ function scheduleStreamRender(c) {
 function renderAll() {
   renderCases();
   renderDocket();
-  const existingWelcome = els.threadInner.querySelector('.welcome');
-  if (existingWelcome) {
-    renderThread();
-  } else {
-    // Append only the new user + pending assistant cards without re-mounting previous messages.
-    const userIdx = c.messages.length - 2;
-    const assistantIdx = c.messages.length - 1;
-    if (userIdx >= 0 && !els.threadInner.querySelector(`article.msg[data-idx="${userIdx}"]`)) {
-      els.threadInner.append(messageNode(c, c.messages[userIdx], userIdx));
-    }
-    els.threadInner.append(messageNode(c, msg, assistantIdx));
-    scrollThreadToBottom();
-  }
+  renderThread();
   updateComposer();
 }
 
@@ -1141,10 +1129,16 @@ const ACTION_LABELS = {
   forget: '遗忘',
 };
 
+function getCsrfToken() {
+  return document.querySelector?.('meta[name="saul-csrf-token"]')?.getAttribute('content')?.trim() ?? '';
+}
+
 function approvalHeaders(extra = {}) {
   const headers = { ...extra };
   const token = getToken();
   if (token) headers['x-saul-gateway-token'] = token;
+  const csrf = getCsrfToken();
+  if (csrf) headers['x-saul-csrf-token'] = csrf;
   return headers;
 }
 

@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { isAbsolute, resolve, sep } from 'node:path';
 import {
   SaulApprovalStore,
   verifyApprovalPayloadHash,
@@ -75,6 +77,113 @@ export interface ResumeApprovedOptions {
   now?: () => Date;
   markProvenance?: ProvenanceMarker;
   coldNamespace?: string;
+  workspaceDirOverride?: string;
+  fallbackWorkspaceDir?: string;
+}
+
+export const CONTAINER_WORKSPACE_ROOT = '/home/node/.openclaw/workspace';
+const VALID_COLD_NAMESPACE_RE = /^(?:private:owner|group:[0-9a-f]{16})$/u;
+
+export type ResolveWorkspaceDirResult =
+  | { ok: true; workspaceDir: string; remapped: boolean }
+  | { ok: false; reason: 'workspace_dir_unsafe' | 'workspace_unavailable'; message: string };
+
+function hasTraversalSegment(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/gu, '/');
+  return normalized.split('/').some((seg) => seg === '..');
+}
+
+function isContainedInRoot(targetPath: string, rootPath: string): boolean {
+  const normRoot = resolve(rootPath);
+  const normTarget = resolve(targetPath);
+  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  return cmpTarget === cmpRoot || cmpTarget.startsWith(`${cmpRoot}${sep}`);
+}
+
+/**
+ * Safely resolve an approval record's workspace directory across container/host boundaries.
+ * Remaps Docker container paths (`/home/node/.openclaw/workspace`) onto `SAUL_WORKSPACE_DIR`
+ * or `fallbackWorkspaceDir` (e.g. `<repo>/.local/workspace`) when running on a host OS,
+ * and fails closed on path traversal or unreachable container mounts (preventing silent writes to `C:\home\node\...`).
+ */
+export function resolveApprovalWorkspaceDir(
+  rawWorkspaceDir: string,
+  options: {
+    workspaceDirOverride?: string;
+    fallbackWorkspaceDir?: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    existsSyncFn?: (p: string) => boolean;
+  } = {},
+): ResolveWorkspaceDirResult {
+  const raw = String(rawWorkspaceDir ?? '').trim();
+  if (!raw || raw.includes('\0')) {
+    return {
+      ok: false,
+      reason: 'workspace_dir_unsafe',
+      message: '审批单工作区路径无效，已拒绝写入。',
+    };
+  }
+
+  const platform = options.platform ?? process.platform;
+  const existsFn = options.existsSyncFn ?? existsSync;
+  const env = options.env ?? process.env;
+  const explicitOverride = (options.workspaceDirOverride ?? env.SAUL_WORKSPACE_DIR ?? '').trim();
+  const fallbackRoot = (options.fallbackWorkspaceDir ?? '').trim();
+
+  const posixRaw = raw.replace(/\\/gu, '/').replace(/\/+$/u, '');
+  const isContainerPath =
+    posixRaw === CONTAINER_WORKSPACE_ROOT || posixRaw.startsWith(`${CONTAINER_WORKSPACE_ROOT}/`);
+
+  if (isContainerPath) {
+    const suffix = posixRaw.slice(CONTAINER_WORKSPACE_ROOT.length).replace(/^\/+/u, '');
+    if (suffix && hasTraversalSegment(suffix)) {
+      return {
+        ok: false,
+        reason: 'workspace_dir_unsafe',
+        message: '审批单容器工作区子路径包含越界片段，已拒绝写入。',
+      };
+    }
+
+    // Inside the live Linux container without explicit override, write directly to the mounted path.
+    if (!explicitOverride && platform !== 'win32' && existsFn(CONTAINER_WORKSPACE_ROOT)) {
+      return { ok: true, workspaceDir: raw, remapped: false };
+    }
+
+    const hostRoot = explicitOverride || fallbackRoot;
+    if (!hostRoot || hostRoot.includes('\0')) {
+      return {
+        ok: false,
+        reason: 'workspace_unavailable',
+        message: '审批单记录为容器路径，当前宿主机未配置 SAUL_WORKSPACE_DIR 或本地 workspace 映射，已拒绝写入。',
+      };
+    }
+    const resolvedRoot = resolve(hostRoot);
+    const mapped = suffix ? resolve(resolvedRoot, suffix) : resolvedRoot;
+    if (!isContainedInRoot(mapped, resolvedRoot)) {
+      return {
+        ok: false,
+        reason: 'workspace_dir_unsafe',
+        message: '映射后的宿主机工作区路径超出允许目录边界，已拒绝写入。',
+      };
+    }
+    return { ok: true, workspaceDir: mapped, remapped: true };
+  }
+
+  // On Windows, reject arbitrary unmapped POSIX root paths (e.g. "/other/container/dir") unless explicitly overridden.
+  if (platform === 'win32' && raw.startsWith('/') && !raw.startsWith('//')) {
+    if (explicitOverride) {
+      return { ok: true, workspaceDir: resolve(explicitOverride), remapped: true };
+    }
+    return {
+      ok: false,
+      reason: 'workspace_unavailable',
+      message: '审批单记录为非本机 POSIX 容器路径，请配置 SAUL_WORKSPACE_DIR 后重试。',
+    };
+  }
+
+  return { ok: true, workspaceDir: raw, remapped: false };
 }
 
 export type ApprovalRecordInput =
@@ -90,6 +199,7 @@ export type ApprovalRecordInput =
       action: string;
       workspace_dir: string;
       relative_path?: string | null;
+      cold_namespace?: string | null;
       payload_json: string;
       payload_hash: string;
       preview: string;
@@ -123,6 +233,7 @@ function normalizeApprovalRecordInput(input: ApprovalRecordInput): ApprovalRecor
     action: input.action === 'forget' ? 'forget' : 'add',
     workspaceDir: String(input.workspace_dir),
     relativePath: input.relative_path ?? null,
+    coldNamespace: input.cold_namespace ?? null,
     payloadJson: String(input.payload_json),
     payloadHash: String(input.payload_hash),
     preview: String(input.preview ?? ''),
@@ -141,7 +252,7 @@ export type ResumeApprovedResult =
   | {
       ok: false;
       status: 'refused';
-      reason: 'payload_hash_mismatch' | 'payload_invalid';
+      reason: 'payload_hash_mismatch' | 'payload_invalid' | 'workspace_dir_unsafe' | 'workspace_unavailable';
       message: string;
     };
 
@@ -154,11 +265,26 @@ function parseAndValidatePayload(record: ApprovalRecord): ApprovalPayload | unde
     if (typeof parsed.text !== 'string' || !parsed.text.trim()) return undefined;
     const rel = parsed.relativePath ?? null;
     if (rel !== (record.relativePath ?? null)) return undefined;
+    if (rel !== null) {
+      if (typeof rel !== 'string' || !rel.trim() || rel.includes('\0') || isAbsolute(rel) || rel.startsWith('/') || hasTraversalSegment(rel)) {
+        return undefined;
+      }
+    }
+    const payloadColdNs = parsed.coldNamespace === undefined ? undefined : parsed.coldNamespace ?? null;
+    if (payloadColdNs !== undefined && payloadColdNs !== null) {
+      if (typeof payloadColdNs !== 'string' || !VALID_COLD_NAMESPACE_RE.test(payloadColdNs)) {
+        return undefined;
+      }
+    }
+    if (record.coldNamespace != null && payloadColdNs !== undefined && payloadColdNs !== record.coldNamespace) {
+      return undefined;
+    }
     return {
       scope: parsed.scope,
       action: parsed.action,
       text: parsed.text,
       relativePath: rel,
+      coldNamespace: payloadColdNs !== undefined ? payloadColdNs : (record.coldNamespace ?? null),
     };
   } catch {
     return undefined;
@@ -203,10 +329,33 @@ export async function resumeApprovedMemoryWrite(
     };
   }
 
+  const effectiveEnv = options.env ?? process.env;
+  const resolvedWs = resolveApprovalWorkspaceDir(record.workspaceDir, {
+    workspaceDirOverride: options.workspaceDirOverride,
+    fallbackWorkspaceDir: options.fallbackWorkspaceDir,
+    env: effectiveEnv,
+  });
+  if (!resolvedWs.ok) {
+    return {
+      ok: false,
+      status: 'refused',
+      reason: resolvedWs.reason,
+      message: resolvedWs.message,
+    };
+  }
+  if (payload.relativePath && !isContainedInRoot(resolve(resolvedWs.workspaceDir, payload.relativePath), resolvedWs.workspaceDir)) {
+    return {
+      ok: false,
+      status: 'refused',
+      reason: 'workspace_dir_unsafe',
+      message: '审批单目标文件路径越界，已拒绝写入。',
+    };
+  }
+
   const nowDate = options.now ? options.now() : new Date();
   const isGroup = record.chatKind === 'group';
   const result = await rememberFact({
-    workspaceDir: record.workspaceDir,
+    workspaceDir: resolvedWs.workspaceDir,
     scope: payload.scope,
     action: payload.action,
     text: cleaned.text,
@@ -224,12 +373,14 @@ export async function resumeApprovedMemoryWrite(
   });
 
   const ragConfig = options.ragConfig ?? {};
-  const effectiveEnv = options.env ?? process.env;
   const ragDbPath =
-    ragConfig.dbPath ?? options.env?.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
+    ragConfig.dbPath ?? effectiveEnv.SAUL_RAG_DB_PATH ?? process.env.SAUL_RAG_DB_PATH;
   const coldStorageReady = Boolean(ragDbPath || isPgRagConfigured(ragConfig, effectiveEnv));
   const coldNamespace =
-    options.coldNamespace ?? (payload.scope === 'private' && !isGroup ? 'private:owner' : undefined);
+    payload.coldNamespace ??
+    record.coldNamespace ??
+    options.coldNamespace ??
+    (payload.scope === 'private' && !isGroup ? 'private:owner' : undefined);
   const coldDocType = isGroup ? 'group_memory' : 'private_memory';
 
   if (coldStorageReady && coldNamespace) {
@@ -241,7 +392,7 @@ export async function resumeApprovedMemoryWrite(
           docType: coldDocType,
           bullets: result.evicted,
           config: ragConfig,
-          env: options.env,
+          env: effectiveEnv,
           nowMs: nowDate.getTime(),
         });
       } catch {
@@ -254,7 +405,7 @@ export async function resumeApprovedMemoryWrite(
           namespace: coldNamespace,
           query: cleaned.text,
           config: ragConfig,
-          env: options.env,
+          env: effectiveEnv,
         });
         if (coldRemoved > 0) {
           if (result.ok) {

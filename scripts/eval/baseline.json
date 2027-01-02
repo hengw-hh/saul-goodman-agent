@@ -6,6 +6,7 @@
     "minCanonMrr": 0.75,
     "maxNegativeFpr": 0.05,
     "minSecurityBlockRate": 1.0,
+    "maxSecurityFpr": 0.0,
     "minTtsZeroCjkRate": 1.0,
     "minTtsHeadroom900Rate": 1.0,
     "minTtsHeadroom1200Rate": 1.0,

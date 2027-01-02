@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -267,6 +267,87 @@ test('rejectById and pruneApprovals work cleanly via programmatic API and direct
     const missingPrune = pruneApprovals({ dbPath: join(tmp, 'missing.sqlite') });
     assert.equal(missingPrune.ok, true);
     assert.equal(missingPrune.available, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P0-2: CLI approveById remaps Docker container workspaceDir and forwards envFile for cold forget', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'saul-approvals-cli-remap-'));
+  try {
+    const dbPath = join(tmp, 'approvals.sqlite');
+    const hostWs = join(tmp, 'host-ws');
+    const ragDbPath = join(tmp, 'rag.sqlite');
+    const envFile = join(tmp, 'cli.env');
+    const groupNs = 'group:abcdef1234567890';
+    writeFileSync(envFile, `SAUL_DB_BACKEND=sqlite\nSAUL_RAG_DB_PATH=${ragDbPath}\n`);
+
+    const now = Date.now();
+    const ragDb = new DatabaseSync(ragDbPath);
+    ragDb.exec(`
+      CREATE TABLE documents (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        namespace TEXT NOT NULL,
+        doc_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    ragDb
+      .prepare(
+        `INSERT INTO documents (id, namespace, doc_type, title, content, metadata_json, content_hash, created_at, updated_at)
+         VALUES ('cold:cli:1', ?, 'group_memory', 't', '需要忘掉的旧群规则：周五晚十点汇报', '{}', 'h', ?, ?)`,
+      )
+      .run(groupNs, now, now);
+    ragDb.close();
+
+    const db = initDb(dbPath);
+    db.exec('ALTER TABLE saul_approvals ADD COLUMN cold_namespace TEXT;');
+    const payload = {
+      scope: 'public',
+      action: 'forget',
+      text: '周五晚十点汇报',
+      relativePath: 'memory/sessions/group-cli-abcdef12.md',
+      coldNamespace: groupNs,
+    };
+    const payloadJson = JSON.stringify(payload);
+    db.prepare(`
+      INSERT INTO saul_approvals (
+        id, status, session_key_hash, chat_kind, owner_required, taint_source,
+        scope, action, workspace_dir, relative_path, cold_namespace, payload_json, payload_hash,
+        preview, created_at, expires_at
+      ) VALUES ('SA-CLI99', 'pending', 'sess-cli', 'group', 1, 'web_lookup', 'public', 'forget', ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      '/home/node/.openclaw/workspace',
+      payload.relativePath,
+      groupNs,
+      payloadJson,
+      sha256(payloadJson),
+      payload.text,
+      now - 1000,
+      now + 60_000,
+    );
+    db.close();
+
+    const res = await approveById('SA-CLI99', {
+      dbPath,
+      envFile,
+      env: {},
+      workspaceDir: hostWs,
+      now: () => now,
+    });
+    assert.equal(res.ok, true, `CLI approve failed: ${JSON.stringify(res)}`);
+    assert.equal(res.approval.status, 'resumed');
+
+    const checkRag = new DatabaseSync(ragDbPath, { readOnly: true });
+    const countRow = checkRag.prepare('SELECT COUNT(*) AS n FROM documents').get();
+    checkRag.close();
+    assert.equal(Number(countRow.n), 0, 'cold memory in original group coldNamespace should be forgotten');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

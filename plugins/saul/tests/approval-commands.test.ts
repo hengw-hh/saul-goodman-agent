@@ -182,12 +182,44 @@ test('isAuthorizedOwnerApprover enforces strict Owner allowlist and fails closed
   );
 });
 
-test('canDecideApprovalInChat prevents group chats from deciding private approvals', () => {
+test('canDecideApprovalInChat prevents group chats from deciding private or cross-group approvals', () => {
   assert.deepEqual(canDecideApprovalInChat('group', 'private'), {
     allowed: false,
     reason: 'group_cannot_decide_private',
   });
   assert.deepEqual(canDecideApprovalInChat('group', 'public'), { allowed: true });
+  assert.deepEqual(
+    canDecideApprovalInChat('group', 'public', {
+      approvalChatKind: 'group',
+      approvalSessionKeyHash: 'aaaa1111bbbb2222',
+      currentSessionKeyHash: 'aaaa1111bbbb2222',
+    }),
+    { allowed: true },
+  );
+  assert.deepEqual(
+    canDecideApprovalInChat('group', 'public', {
+      approvalChatKind: 'group',
+      approvalSessionKeyHash: 'aaaa1111bbbb2222',
+      currentSessionKeyHash: 'cccc3333dddd4444',
+    }),
+    { allowed: false, reason: 'group_session_mismatch' },
+  );
+  assert.deepEqual(
+    canDecideApprovalInChat('group', 'public', {
+      approvalChatKind: 'direct',
+      approvalSessionKeyHash: 'dmhash1111222233',
+      currentSessionKeyHash: 'cccc3333dddd4444',
+    }),
+    { allowed: false, reason: 'group_session_mismatch' },
+  );
+  assert.deepEqual(
+    canDecideApprovalInChat('direct', 'public', {
+      approvalChatKind: 'group',
+      approvalSessionKeyHash: 'aaaa1111bbbb2222',
+      currentSessionKeyHash: 'dmhash1111222233',
+    }),
+    { allowed: true },
+  );
   assert.deepEqual(canDecideApprovalInChat('direct', 'private'), { allowed: true });
   assert.deepEqual(canDecideApprovalInChat('direct', 'public'), { allowed: true });
   assert.deepEqual(canDecideApprovalInChat('other', 'public'), {

@@ -255,7 +255,12 @@ export {
   sanitizeApprovalRecord,
   verifyApprovalPayloadHash,
 } from './approval-store.js';
-export { approveAndResumeById, resumeApprovedMemoryWrite } from './approvals-runtime.js';
+export {
+  approveAndResumeById,
+  CONTAINER_WORKSPACE_ROOT,
+  resolveApprovalWorkspaceDir,
+  resumeApprovedMemoryWrite,
+} from './approvals-runtime.js';
 export {
   canDecideApprovalInChat,
   isAuthorizedOwnerApprover,

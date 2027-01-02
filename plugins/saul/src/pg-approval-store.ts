@@ -29,6 +29,7 @@ interface RawPgApprovalRow {
   action: string;
   workspace_dir: string;
   relative_path: string | null;
+  cold_namespace?: string | null;
   payload_json: string;
   payload_hash: string;
   preview: string;
@@ -61,6 +62,7 @@ function rowToRecord(row: RawPgApprovalRow): ApprovalRecord {
     action: row.action === 'forget' ? 'forget' : 'add',
     workspaceDir: String(row.workspace_dir),
     relativePath: row.relative_path ?? null,
+    coldNamespace: row.cold_namespace ?? null,
     payloadJson: String(row.payload_json),
     payloadHash: String(row.payload_hash),
     preview: String(row.preview),
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS saul_approvals (
   action TEXT NOT NULL,
   workspace_dir TEXT NOT NULL,
   relative_path TEXT,
+  cold_namespace TEXT,
   payload_json TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
   preview TEXT NOT NULL,
@@ -97,6 +100,7 @@ CREATE TABLE IF NOT EXISTS saul_approvals (
   resumed_at BIGINT,
   result_summary TEXT
 );
+ALTER TABLE saul_approvals ADD COLUMN IF NOT EXISTS cold_namespace TEXT;
 CREATE INDEX IF NOT EXISTS idx_approvals_status_exp ON saul_approvals(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_session_hash ON saul_approvals(session_key_hash, payload_hash, status);
 `.trim();
@@ -166,11 +170,13 @@ export class PgApprovalStore {
 
     const sessionKeyHash = hashApprovalActor(input.sessionKey);
     const relativePath = input.relativePath ?? null;
+    const coldNamespace = input.coldNamespace ?? null;
     const { payloadJson, payloadHash } = canonicalizeApprovalPayload({
       scope: input.scope,
       action: input.action,
       text: input.text,
       relativePath,
+      coldNamespace,
     });
 
     const existing = await pool.query<RawPgApprovalRow>(
@@ -194,9 +200,9 @@ export class PgApprovalStore {
         const inserted = await pool.query<RawPgApprovalRow>(
           `INSERT INTO saul_approvals (
             id, status, session_key_hash, chat_kind, owner_required, taint_source,
-            scope, action, workspace_dir, relative_path, payload_json, payload_hash,
+            scope, action, workspace_dir, relative_path, cold_namespace, payload_json, payload_hash,
             preview, created_at, expires_at
-          ) VALUES ($1, 'pending', $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          ) VALUES ($1, 'pending', $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
           RETURNING *`,
           [
             id,
@@ -207,6 +213,7 @@ export class PgApprovalStore {
             input.action,
             input.workspaceDir,
             relativePath,
+            coldNamespace,
             payloadJson,
             payloadHash,
             preview,

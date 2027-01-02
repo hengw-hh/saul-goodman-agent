@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -129,7 +129,17 @@ async function startApp(opts = {}) {
     ...opts,
   });
   const port = await listen(server);
-  return { base: `http://127.0.0.1:${port}`, stop: () => close(server) };
+  return { base: `http://127.0.0.1:${port}`, csrfToken: server.csrfToken, stop: () => close(server) };
+}
+
+async function fetchCsrfFromIndex(base) {
+  const res = await fetch(`${base}/`);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const m = /<meta\s+name="saul-csrf-token"\s+content="([0-9a-f]{32,})"\s*\/>/iu.exec(html);
+  assert.ok(m, 'GET / must inject saul-csrf-token meta tag');
+  assert.ok(!html.includes(TOKEN), 'GET / must never leak gateway token');
+  return m[1];
 }
 
 before(() => {
@@ -171,9 +181,24 @@ test('auth guards: missing auth 401, wrong token 401, cross-origin 403, missing 
     assert.equal(res.status, 403);
     assert.equal((await res.json()).error.code, 'cross_origin_forbidden');
 
-    // Same-origin browser UI request -> 200 with graceful missing DB
+    // Same-origin browser UI request WITHOUT CSRF token -> 401 auth_required (P0-3)
     res = await fetch(`${app.base}/api/approvals`, {
       headers: { Origin: app.base },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'auth_required');
+
+    // Same-origin browser UI request with WRONG CSRF token -> 401 invalid_csrf_token
+    res = await fetch(`${app.base}/api/approvals`, {
+      headers: { Origin: app.base, 'x-saul-csrf-token': 'forged-csrf-token' },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'invalid_csrf_token');
+
+    // Same-origin browser UI request WITH valid CSRF token injected via GET / -> 200
+    const csrf = await fetchCsrfFromIndex(app.base);
+    res = await fetch(`${app.base}/api/approvals`, {
+      headers: { Origin: app.base, 'x-saul-csrf-token': csrf },
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-security-policy'), SECURITY_HEADERS['Content-Security-Policy']);
@@ -187,7 +212,7 @@ test('auth guards: missing auth 401, wrong token 401, cross-origin 403, missing 
   app = await startApp({ approvalDbPath: dbPath, token: undefined });
   try {
     const res = await fetch(`${app.base}/api/approvals`, {
-      headers: { Origin: app.base },
+      headers: { Origin: app.base, 'x-saul-csrf-token': app.csrfToken },
     });
     assert.equal(res.status, 401);
     assert.equal((await res.json()).error.code, 'token_missing');
@@ -195,11 +220,11 @@ test('auth guards: missing auth 401, wrong token 401, cross-origin 403, missing 
     await app.stop();
   }
 
-  // requireExplicitApprovalToken=true rejects Origin-only browser requests
+  // requireExplicitApprovalToken=true rejects Origin+CSRF browser requests
   app = await startApp({ approvalDbPath: dbPath, requireExplicitApprovalToken: true });
   try {
     const res = await fetch(`${app.base}/api/approvals`, {
-      headers: { Origin: app.base },
+      headers: { Origin: app.base, 'x-saul-csrf-token': app.csrfToken },
     });
     assert.equal(res.status, 401);
     assert.equal((await res.json()).error.code, 'auth_required');
@@ -392,9 +417,17 @@ test('POST /reject marks rejected and blocks replay with 409', async () => {
 
   const app = await startApp({ approvalDbPath: dbPath });
   try {
-    const res = await fetch(`${app.base}/api/approvals/SA-REJ02/reject`, {
+    // Reject without CSRF token -> 401
+    const noCsrf = await fetch(`${app.base}/api/approvals/SA-REJ02/reject`, {
       method: 'POST',
       headers: { Origin: app.base },
+    });
+    assert.equal(noCsrf.status, 401);
+
+    const csrf = await fetchCsrfFromIndex(app.base);
+    const res = await fetch(`${app.base}/api/approvals/SA-REJ02/reject`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'x-saul-csrf-token': csrf },
     });
     assert.equal(res.status, 200);
     const json = await res.json();
@@ -405,10 +438,72 @@ test('POST /reject marks rejected and blocks replay with 409', async () => {
 
     const replay = await fetch(`${app.base}/api/approvals/SA-REJ02/reject`, {
       method: 'POST',
-      headers: { Origin: app.base },
+      headers: { Origin: app.base, 'x-saul-csrf-token': csrf },
     });
     assert.equal(replay.status, 409);
     assert.equal((await replay.json()).error.code, 'already_decided_or_expired');
+  } finally {
+    await app.stop();
+  }
+});
+
+test('P0-2: defaultResumeApproval remaps Docker container workspaceDir and forwards infra/.env for host Web approvals', async () => {
+  const dbPath = join(tmp, 'container-remap.sqlite');
+  const hostWs = join(tmp, 'remapped-host-ws');
+  const envFile = join(tmp, 'web-runtime.env');
+  const ragDbPath = join(tmp, 'web-rag.sqlite');
+  const groupNs = 'group:1234567890abcdef';
+  writeFileSync(envFile, `SAUL_RAG_DB_PATH=${ragDbPath}\nSAUL_DB_BACKEND=sqlite\n`);
+
+  const db = new DatabaseSync(dbPath);
+  createSchema(db);
+  db.exec('ALTER TABLE saul_approvals ADD COLUMN cold_namespace TEXT;');
+  const payload = {
+    scope: 'public',
+    action: 'add',
+    text: '跨容器审批落盘宿主机测试偏好',
+    relativePath: 'memory/sessions/group-test-12345678.md',
+    coldNamespace: groupNs,
+  };
+  const payloadJson = JSON.stringify(payload);
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO saul_approvals (
+      id, status, session_key_hash, chat_kind, owner_required, taint_source,
+      scope, action, workspace_dir, relative_path, cold_namespace, payload_json, payload_hash,
+      preview, created_at, expires_at
+    ) VALUES (?, 'pending', ?, 'group', 1, 'web_lookup', 'public', 'add', ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    'SA-HOST2',
+    'sesshashgroup123',
+    '/home/node/.openclaw/workspace',
+    payload.relativePath,
+    groupNs,
+    payloadJson,
+    sha256(payloadJson),
+    payload.text,
+    now - 1000,
+    now + 60_000,
+  );
+  db.close();
+
+  const app = await startApp({
+    approvalDbPath: dbPath,
+    workspaceDir: hostWs,
+    envFile,
+  });
+  try {
+    const csrf = await fetchCsrfFromIndex(app.base);
+    const res = await fetch(`${app.base}/api/approvals/SA-HOST2/approve`, {
+      method: 'POST',
+      headers: { Origin: app.base, 'x-saul-csrf-token': csrf },
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.approval.status, 'resumed');
+    const written = readFileSync(join(hostWs, payload.relativePath), 'utf8');
+    assert.match(written, /跨容器审批落盘宿主机测试偏好/u);
   } finally {
     await app.stop();
   }
